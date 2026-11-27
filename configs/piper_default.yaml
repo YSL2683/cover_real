@@ -1,0 +1,97 @@
+# AgileX PiPER Single-Arm + Main Fixed (Orbbec) + Wrist (RealSense D405) Default Configuration
+task_name: piper_task
+control_freq: 20.0
+max_episode_steps: 300
+max_step_delta_deg: 12.0
+
+# Joint limits in degrees: [j1..j6, gripper]
+joint_limits_min_deg: [-150.0, 0.0, -170.0, -100.0, -75.0, -110.0, -5.0]
+joint_limits_max_deg: [150.0, 180.0, 0.0, 100.0, 75.0, 120.0, 80.0]
+
+robot:
+  type: piper
+  can_name: can_slave
+  use_interpolation: true
+  interpolation_freq: 180.0
+  gripper_mode: scaled
+
+teleop:
+  type: piper_leader
+  can_name: can_master
+
+cameras:
+  main:
+    type: orbbec
+    serial_number_or_index: ""
+    width: 1280
+    height: 720
+    fps: 30
+  wrist:
+    type: realsense
+    serial_number: ""
+    width: 640
+    height: 480
+    fps: 30
+    rotation: 180
+    use_depth: true
+
+bc:
+  policy: diffusion          # "diffusion" or "act"
+  steps: 50000
+  batch_size: 64
+  save_freq: 10000
+  ddim_steps: 10             # Fast real-time inference budget (<30ms on GPU)
+  n_obs_steps: 2
+  horizon: 16
+  n_action_steps: 8
+
+e2c:
+  mode: decoupled            # "decoupled" (main + wrist) or "unified"
+  z_dim: 8
+  epochs: 500
+  batch_size: 128
+  mse_tol: 0.01
+
+ipc:
+  host: "127.0.0.1"
+  port: 6120
+
+agent:
+  actor_lr: 1.0e-6
+  critic_lr: 1.0e-4
+  critic_target_tau: 0.005
+  actor:
+    action_scale: 0.1
+    actor_last_layer_init_scale: 0.0
+    action_l2_reg_weight: 5.0e-5
+  critic:
+    num_q: 10
+    min_q_heads: 2
+
+algo:
+  batch_size: 256
+  buffer_size: 100000
+  learning_starts: 600       # ~3-5 real-robot warmup episodes
+  critic_warmup_steps: 1000
+  actor_lr_warmup_steps: 500
+  gamma: 0.99
+  n_step: 3
+  target_utd: 4.0
+  actor_update_cadence: 4
+  offline_fraction: 0.5
+  random_action_noise_scale: 0.08
+  use_base_policy_for_warmup: true
+  stddev_max: 0.05
+  stddev_min: 0.05
+  reward_type: reward_pbrs_no_mask_nstep_weighted_time
+  p_reward: 0.1
+  reward_beta: 1.0
+  reward_alpha: 0.98
+  reward_w_m: 0.3
+  reward_w_w: 0.7
+  e2c_mode: decoupled
+  z_dim: 8
+  freeze_e2c: true
+  weight_publish_interval: 50
+  checkpoint_interval: 1000
+  pause_update_during_episode: false
