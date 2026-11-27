@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+/data/
+/outputs/
+/checkpoints/
+/scratch/
+/wandb/
+*.pt
+*.npz
+*.memmap
