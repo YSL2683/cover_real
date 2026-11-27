@@ -1,0 +1,110 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+
+@dataclass
+class VitEncoderConfig:
+    depth: int = 1
+    embed_dim: int = 128
+    embed_norm: int = 0
+    embed_style: str = "embed2"
+    num_heads: int = 4
+    patch_size: int = 8
+
+
+@dataclass
+class CriticLossCfg:
+    type: str = "mse"
+    n_bins: int = 51
+    v_min: float = 0.0
+    v_max: float = 1.0
+    sigma: float = -1.0
+
+
+@dataclass
+class CriticConfig:
+    drop: float = 0.0
+    feature_dim: int = 128
+    fuse_patch: int = 1
+    hidden_dim: int = 1024
+    orth: int = 1
+    spatial_emb: int = 1024
+    num_q: int = 10
+    loss: CriticLossCfg = field(default_factory=CriticLossCfg)
+    policy_gradient_type: str = "ensemble_mean"
+    num_layers: int = 2
+    use_layer_norm: bool = True
+    min_q_heads: int = 2
+
+
+@dataclass
+class ActorConfig:
+    feature_dim: int = 128
+    hidden_dim: int = 1024
+    dropout: float = 0.0
+    orth: int = 1
+    spatial_emb: int = 0
+    actor_last_layer_init_scale: float | None = 0.0
+    actor_last_layer_init_distribution: str = "normal"
+    actor_intermediate_layer_init_distribution: str = "default"
+    action_l2_reg_weight: float = 5e-5
+    action_scale: float = 0.1
+    num_layers: int = 2
+    use_layer_norm: bool = True
+
+
+@dataclass
+class QAgentConfig:
+    device: str = "cuda"
+    actor_lr: float = 1e-6
+    critic_lr: float = 1e-4
+    critic_target_tau: float = 0.005
+    stddev_clip: float = 0.3
+    use_prop: int = 1
+    enc_type: str = "vit"
+    vit: VitEncoderConfig = field(default_factory=VitEncoderConfig)
+    critic: CriticConfig = field(default_factory=CriticConfig)
+    actor: ActorConfig = field(default_factory=ActorConfig)
+    critic_grad_clip_norm: float = 1.0
+    actor_grad_clip_norm: float = 1.0
+    freeze_encoder: bool = False
+    clip_q_target_to_reward_range: bool = False
+    q_target_clip_max: float | None = None
+    target_action_noise: bool = True
+
+
+@dataclass
+class RLAlgoConfig:
+    batch_size: int = 256
+    buffer_size: int = 100_000
+    learning_starts: int = 500
+    critic_warmup_steps: int = 1_000
+    actor_lr_warmup_steps: int = 500
+    gamma: float = 0.99
+    n_step: int = 3
+    target_utd: float = 4.0
+    actor_update_cadence: int = 4
+    offline_fraction: float = 0.5
+
+    random_action_noise_scale: float = 0.08
+    use_base_policy_for_warmup: bool = True
+    stddev_max: float = 0.05
+    stddev_min: float = 0.05
+    stddev_step: int = 100_000
+    progressive_clipping_steps: int = 0
+
+    reward_type: str = "reward_pbrs_no_mask_nstep_weighted_time"
+    p_reward: float = 0.1
+    reward_beta: float = 1.0
+    reward_alpha: float = 0.98
+    reward_w_m: float = 0.3
+    reward_w_w: float = 0.7
+    e2c_mode: str = "decoupled"
+    z_dim: int = 8
+    freeze_e2c: bool = True
+    ref_horizon: float = 30.0
+
+    weight_publish_interval: int = 50
+    checkpoint_interval: int = 1_000
+    pause_update_during_episode: bool = False
