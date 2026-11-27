@@ -1,5 +1,9 @@
 #!/usr/bin/env python
-"""Stage 4: Decoupled RL Learner Process (Offline+Online ReplayBuffers, LaNE PBRS, Residual TD3)."""
+"""Stage 4: Decoupled RL Learner Process (Offline+Online ReplayBuffers, LaNE PBRS, Residual TD3).
+
+Runs on either Single PC or dedicated high-GPU Server PC (`--host 0.0.0.0`).
+Serves BasePolicy + Normalization stats + latest Actor weights over TCP RPC to stateless Robot PCs.
+"""
 from __future__ import annotations
 
 import os
@@ -30,6 +34,8 @@ def main():
     parser.add_argument("--bc-ckpt", type=str, default=None)
     parser.add_argument("--e2c-dir", type=str, default=None)
     parser.add_argument("--work-dir", type=str, default=None)
+    parser.add_argument("--host", type=str, default=None, help="Bind IP (default: ipc.bind_host or 0.0.0.0)")
+    parser.add_argument("--port", type=int, default=None, help="TCP port (default: ipc.port or 6120)")
     parser.add_argument("--max-grad-steps", type=int, default=200_000)
     parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--wandb-project", type=str, default=None)
@@ -46,8 +52,9 @@ def main():
 
     agent_cfg, algo_cfg = build_rl_configs(cfg, device=args.device)
     ipc_cfg = cfg.get("ipc", {})
-    server = EpisodeServer(host=ipc_cfg.get("host", "127.0.0.1"), port=int(ipc_cfg.get("port", 6120)))
-    server.start()
+    bind_host = args.host or ipc_cfg.get("bind_host", "0.0.0.0")
+    port = int(args.port if args.port is not None else ipc_cfg.get("port", 6120))
+    server = EpisodeServer(host=bind_host, port=port)
 
     wb = None
     if args.wandb_project:
@@ -56,7 +63,6 @@ def main():
         wb = wandb
         wb.init(project=args.wandb_project, name=args.wandb_name, config=cfg, dir=str(work_dir))
 
-    print(f"[Learner] Listening on {server.address}, weights -> {weight_path}")
     learner = LearnerEngine(
         dataset_dir=dataset_dir,
         bc_ckpt_path=bc_ckpt,
@@ -68,6 +74,8 @@ def main():
         e2c_dir=e2c_dir if e2c_dir.exists() else None,
         ddim_steps=cfg.get("bc", {}).get("ddim_steps"),
     )
+    server.start()
+    print(f"[Learner] Listening on {server.address}, weights -> {weight_path}")
     print(f"[Learner] Initialized offline_rb={len(learner.offline_rb)} transitions. Waiting for Actor episodes...")
 
     try:

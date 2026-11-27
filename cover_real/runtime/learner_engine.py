@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import threading
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 import torch
 from tensordict import TensorDict
@@ -9,7 +10,7 @@ from tensordict import TensorDict
 from cover_real.constants import BASE_ACTION_KEY, CAMERA_KEYS, IMAGE_SIZE, MAIN_CAM_KEY, STATE_KEY, WRIST_CAM_KEY
 from cover_real.data.episode_dataset import EpisodeDataset
 from cover_real.lane.reward_shaper import LaNERewardShaper
-from cover_real.policies import load_policy
+from cover_real.policies import load_policy_from_payload
 from cover_real.rl.buffers import compute_episode_multistep, make_replay_buffer, populate_offline_buffer
 from cover_real.rl.config import QAgentConfig, RLAlgoConfig
 from cover_real.rl.normalization import ActionScaler, StateStandardizer
@@ -19,7 +20,7 @@ from cover_real.runtime.ipc import AtomicWeightStore, EpisodeServer
 
 
 class LearnerEngine:
-    """Decoupled RL Learner owning Offline+Online ReplayBuffers, LaNERewardShaper, and UTD-throttled QAgent."""
+    """Decoupled RL Learner serving both local (1-PC) and remote stateless (2-PC) Actors."""
 
     def __init__(
         self,
@@ -29,7 +30,7 @@ class LearnerEngine:
         agent_cfg: QAgentConfig,
         algo_cfg: RLAlgoConfig,
         server: EpisodeServer,
-        weight_store: AtomicWeightStore,
+        weight_store: AtomicWeightStore | None = None,
         work_dir: str | Path,
         e2c_dir: str | Path | None = None,
         ddim_steps: int | None = None,
@@ -54,7 +55,18 @@ class LearnerEngine:
             dataset.stats["action"], action_scale=agent_cfg.actor.action_scale, device=self.device
         )
         self.state_standardizer = StateStandardizer.from_dataset_stats(dataset.stats[STATE_KEY], device=self.device)
-        base_policy = load_policy(bc_ckpt_path, device=self.device, ddim_steps=ddim_steps)
+
+        bc_payload_cpu = torch.load(Path(bc_ckpt_path), map_location="cpu", weights_only=False)
+        self._bootstrap_payload: dict[str, Any] = {
+            "ok": True,
+            "bc_payload": bc_payload_cpu,
+            "dataset_stats": dataset.stats,
+            "robot_type": dataset.robot_type,
+            "state_dim": self.state_dim,
+            "action_dim": self.action_dim,
+            "ddim_steps": ddim_steps,
+        }
+        base_policy = load_policy_from_payload(bc_payload_cpu, device=self.device, ddim_steps=ddim_steps)
 
         self.online_batch_size = int(algo_cfg.batch_size * (1.0 - algo_cfg.offline_fraction))
         self.offline_batch_size = algo_cfg.batch_size - self.online_batch_size
@@ -75,7 +87,7 @@ class LearnerEngine:
             base_policy=base_policy,
             device=self.device,
         )
-        del base_policy  # Free BasePolicy VRAM on Learner after offline buffer labeling!
+        del base_policy
 
         self.online_rb = make_replay_buffer(
             max_size=algo_cfg.buffer_size,
@@ -126,30 +138,99 @@ class LearnerEngine:
         self.actor_is_running = False
         self.stddev_schedule = f"linear({algo_cfg.stddev_max},{algo_cfg.stddev_min},{algo_cfg.stddev_step})"
 
+        self._weights_lock = threading.Lock()
+        self._weight_seq = 0
+        self._latest_weights_payload: dict[str, Any] = {}
         self._publish_weights()
+
+        self.server.set_rpc_handler("get_bootstrap", self._rpc_get_bootstrap)
+        self.server.set_rpc_handler("get_weights", self._rpc_get_weights)
+
+    def _rpc_get_bootstrap(self, _: dict[str, Any]) -> dict[str, Any]:
+        with self._weights_lock:
+            weights_copy = dict(self._latest_weights_payload)
+        return {**self._bootstrap_payload, "weights": weights_copy}
+
+    def _rpc_get_weights(self, req: dict[str, Any]) -> dict[str, Any]:
+        since_seq = int(req.get("since_seq", 0))
+        with self._weights_lock:
+            cur_seq = self._weight_seq
+            warmup_done = (self.online_steps >= self.algo_cfg.learning_starts) and self.critic_warmed_up
+            if cur_seq > since_seq:
+                return {
+                    "ok": True,
+                    "updated": True,
+                    "seq": cur_seq,
+                    "actor_state": self._latest_weights_payload["actor_state"],
+                    "online_steps": self.online_steps,
+                    "grad_steps": self.grad_steps,
+                    "warmup_done": warmup_done,
+                }
+            return {
+                "ok": True,
+                "updated": False,
+                "seq": cur_seq,
+                "online_steps": self.online_steps,
+                "grad_steps": self.grad_steps,
+                "warmup_done": warmup_done,
+            }
 
     def _publish_weights(self) -> None:
         warmup_done = (self.online_steps >= self.algo_cfg.learning_starts) and self.critic_warmed_up
-        self.weight_store.publish(
-            self.agent.actor_state_dict(),
-            online_steps=self.online_steps,
-            grad_steps=self.grad_steps,
-            warmup_done=warmup_done,
-        )
+        actor_sd = self.agent.actor_state_dict()
+        with self._weights_lock:
+            self._weight_seq += 1
+            seq = self._weight_seq
+            self._latest_weights_payload = {
+                "seq": seq,
+                "actor_state": actor_sd,
+                "online_steps": self.online_steps,
+                "grad_steps": self.grad_steps,
+                "warmup_done": warmup_done,
+            }
+        if self.weight_store is not None:
+            self.weight_store.publish(
+                actor_sd,
+                online_steps=self.online_steps,
+                grad_steps=self.grad_steps,
+                warmup_done=warmup_done,
+                seq=seq,
+            )
 
     def _ingest_episode(self, msg: dict) -> None:
         tr = msg["transitions"]
         L = int(tr["action"].shape[0])
         if L == 0:
             return
+
+        # Support compact (L+1) contiguous frame transfer (50% less bandwidth) + legacy per-step format
+        if "frames_main_u8" in tr:
+            obs_state = torch.from_numpy(tr["states"][:-1])
+            nxt_state = torch.from_numpy(tr["states"][1:])
+            obs_base = torch.from_numpy(tr["base_actions"][:-1])
+            nxt_base = torch.from_numpy(tr["base_actions"][1:])
+            obs_m = torch.from_numpy(tr["frames_main_u8"][:-1])
+            nxt_m = torch.from_numpy(tr["frames_main_u8"][1:])
+            obs_w = torch.from_numpy(tr["frames_wrist_u8"][:-1])
+            nxt_w = torch.from_numpy(tr["frames_wrist_u8"][1:])
+        else:
+            obs_state = torch.from_numpy(tr["obs_state"])
+            nxt_state = torch.from_numpy(tr["next_obs_state"])
+            obs_base = torch.from_numpy(tr["obs_base_action"])
+            nxt_base = torch.from_numpy(tr["next_obs_base_action"])
+            obs_m = torch.from_numpy(tr["obs_main_u8"])
+            nxt_m = torch.from_numpy(tr["next_obs_main_u8"])
+            obs_w = torch.from_numpy(tr["obs_wrist_u8"])
+            nxt_w = torch.from_numpy(tr["next_obs_wrist_u8"])
+
         ep_td = TensorDict(
             {
                 "obs": TensorDict(
                     {
-                        STATE_KEY: torch.from_numpy(tr["obs_state"]),
-                        BASE_ACTION_KEY: torch.from_numpy(tr["obs_base_action"]),
-                        MAIN_CAM_KEY: torch.from_numpy(tr["obs_main_u8"]),
-                        WRIST_CAM_KEY: torch.from_numpy(tr["obs_wrist_u8"]),
+                        STATE_KEY: obs_state,
+                        BASE_ACTION_KEY: obs_base,
+                        MAIN_CAM_KEY: obs_m,
+                        WRIST_CAM_KEY: obs_w,
                     },
                     batch_size=[L],
                 ),
@@ -158,10 +239,10 @@ class LearnerEngine:
                     {
                         "obs": TensorDict(
                             {
-                                STATE_KEY: torch.from_numpy(tr["next_obs_state"]),
-                                BASE_ACTION_KEY: torch.from_numpy(tr["next_obs_base_action"]),
-                                MAIN_CAM_KEY: torch.from_numpy(tr["next_obs_main_u8"]),
-                                WRIST_CAM_KEY: torch.from_numpy(tr["next_obs_wrist_u8"]),
+                                STATE_KEY: nxt_state,
+                                BASE_ACTION_KEY: nxt_base,
+                                MAIN_CAM_KEY: nxt_m,
+                                WRIST_CAM_KEY: nxt_w,
                             },
                             batch_size=[L],
                         ),

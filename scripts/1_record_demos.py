@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Stage 1: Record teleoperated real-robot demonstrations into unified .npz + meta.json dataset.
+"""Stage 1: Record teleoperated real-robot demonstrations locally or stream to Server PC (`0_run_data_server.py`).
 
 Operator Controls:
   c = Start recording episode
@@ -32,14 +32,60 @@ from cover_real.constants import MAIN_CAM_KEY, ROBOT_DIMS, STATE_KEY, WRIST_CAM_
 from cover_real.data.episode_dataset import EpisodeRecorder
 from cover_real.envs.real_env import RealRobotEnv
 from cover_real.robots import MockRobot, create_robot
+from cover_real.runtime.ipc import EpisodeClient
 from cover_real.runtime.operator_ui import CameraDisplay, KeyListener
 from cover_real.teleop import MockTeleop, create_teleop
+
+
+class _RemoteDemoBuffer:
+    """In-memory single-episode buffer on Robot PC that streams saved episodes to Server PC."""
+
+    def __init__(self, client: EpisodeClient):
+        self.client = client
+        status = self.client.request({"type": "get_status"})
+        self.num_saved_episodes = int(status["num_saved_episodes"])
+        self._states: list[np.ndarray] = []
+        self._actions: list[np.ndarray] = []
+        self._main: list[np.ndarray] = []
+        self._wrist: list[np.ndarray] = []
+
+    @property
+    def current_length(self) -> int:
+        return len(self._states)
+
+    def add_step(self, *, state: np.ndarray, main_img: np.ndarray, wrist_img: np.ndarray, action: np.ndarray) -> None:
+        self._states.append(np.asarray(state, dtype=np.float32).copy())
+        self._actions.append(np.asarray(action, dtype=np.float32).copy())
+        self._main.append(np.asarray(main_img, dtype=np.uint8).copy())
+        self._wrist.append(np.asarray(wrist_img, dtype=np.uint8).copy())
+
+    def discard_episode(self) -> None:
+        self._states.clear()
+        self._actions.clear()
+        self._main.clear()
+        self._wrist.clear()
+
+    def save_episode(self) -> int:
+        resp = self.client.request(
+            {
+                "type": "save_demo_episode",
+                "states": np.stack(self._states, axis=0),
+                "actions": np.stack(self._actions, axis=0),
+                "main_imgs": np.stack(self._main, axis=0),
+                "wrist_imgs": np.stack(self._wrist, axis=0),
+            }
+        )
+        self.discard_episode()
+        self.num_saved_episodes = int(resp["num_saved_episodes"])
+        return int(resp["episode_id"])
 
 
 def main():
     parser = argparse.ArgumentParser(description="Record real-robot demonstrations via teleoperation.")
     parser.add_argument("--config", type=str, default="configs/piper_default.yaml")
-    parser.add_argument("--dataset-dir", type=str, default=None, help="Override output dataset directory")
+    parser.add_argument("--dataset-dir", type=str, default=None, help="Local dataset dir (ignored if --server-host set)")
+    parser.add_argument("--server-host", type=str, default=None, help="Stream demos to remote 0_run_data_server.py IP")
+    parser.add_argument("--server-port", type=int, default=None, help="Remote DataServer TCP port (default: ipc.port)")
     parser.add_argument("--num-episodes", type=int, default=50)
     parser.add_argument("--no-display", action="store_true")
     parser.add_argument("--mock", action="store_true", help="Use mock robot/cameras/teleop for dry-run testing")
@@ -48,7 +94,6 @@ def main():
     cfg = load_yaml_config(args.config)
     robot_type = cfg["robot"]["type"]
     dim = ROBOT_DIMS.get(robot_type, 7)
-    dataset_dir = Path(args.dataset_dir or (REPO_ROOT / "data" / cfg["task_name"]))
     fps = float(cfg["control_freq"])
     dt = 1.0 / fps
 
@@ -72,7 +117,15 @@ def main():
         max_step_delta_deg=cfg.get("max_step_delta_deg", 15.0),
         joint_limits_deg=limits,
     )
-    recorder = EpisodeRecorder(dataset_dir, robot_type=robot_type, fps=fps, state_dim=dim, action_dim=dim)
+
+    if args.server_host:
+        port = int(args.server_port if args.server_port is not None else cfg.get("ipc", {}).get("port", 6120))
+        recorder = _RemoteDemoBuffer(EpisodeClient(host=args.server_host, port=port))
+        out_desc = f"remote://{args.server_host}:{port}"
+    else:
+        dataset_dir = Path(args.dataset_dir or (REPO_ROOT / "data" / cfg["task_name"]))
+        recorder = EpisodeRecorder(dataset_dir, robot_type=robot_type, fps=fps, state_dim=dim, action_dim=dim)
+        out_desc = str(dataset_dir)
 
     env.connect()
     teleop.connect()
@@ -80,7 +133,7 @@ def main():
     keys.start()
     display = CameraDisplay(enabled=not args.no_display, window_name="cover_real Demo Recorder")
 
-    print(f"\n[Recorder] Output: {dataset_dir} (existing={recorder.num_saved_episodes}, target={args.num_episodes})")
+    print(f"\n[Recorder] Output: {out_desc} (existing={recorder.num_saved_episodes}, target={args.num_episodes})")
     print("Controls: [c] start episode | [s] save & re-home | [x] discard & re-home | [q] quit\n")
 
     recording = False

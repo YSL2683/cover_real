@@ -1,8 +1,9 @@
-# AgileX Nero Single-Arm (7-DoF + Gripper) + Main Fixed + Wrist Camera Default Configuration
+# AgileX Nero Single-Arm (7-DoF + Gripper) + Dual InnoMaker USB UVC Cameras (Main Fixed + Wrist Mounted)
 task_name: nero_task
 control_freq: 30.0
 max_episode_steps: 450
 max_step_delta_deg: 12.0
+fp16_base: false           # Set true on small-VRAM Robot PC GPUs (e.g. RTX 2060/3060)
 
 # Joint limits in degrees: [j1..j7, gripper (0..112 deg)]
 joint_limits_min_deg: [-155.0, -10.0, -170.0, -10.0, -155.0, -100.0, -170.0, 0.0]
@@ -19,22 +20,33 @@ teleop:
   type: nero_xr
   hand: left
 
+# Run `python scripts/check_cameras.py` to list stable `/dev/v4l/by-path/*-video-index0` paths
+# so identical InnoMaker USB cameras never swap indices across reboots.
 cameras:
   main:
-    type: opencv
+    type: innomaker
     index_or_path: "/dev/v4l/by-path/pci-0000:0e:00.0-usb-0:2:1.0-video-index0"
-    width: 1280
+    width: 640
     height: 480
     fps: 30
     fourcc: MJPG
-    crop: [8, 40, 594, 480]  # Left stereo eye workspace crop (matches manipulation_pipeline)
+    rotation: 0
+    auto_exposure: false
+    exposure: 150
+    auto_wb: false
+    wb_temperature: 4600
   wrist:
-    type: opencv
+    type: innomaker
     index_or_path: "/dev/v4l/by-path/pci-0000:10:00.4-usb-0:2:1.0-video-index0"
     width: 640
     height: 480
-    fps: 120
+    fps: 30
     fourcc: MJPG
+    rotation: 180
+    auto_exposure: false
+    exposure: 150
+    auto_wb: false
+    wb_temperature: 4600
 
 bc:
   policy: diffusion          # "diffusion" or "act"
@@ -54,7 +66,8 @@ e2c:
   mse_tol: 0.01
 
 ipc:
-  host: "127.0.0.1"
+  bind_host: "0.0.0.0"       # Server PC bind address (accepts both 127.0.0.1 and remote Robot PC LAN)
+  host: "127.0.0.1"          # Default client target IP (override on Robot PC via --server-host <SERVER_IP>)
   port: 6120
 
 agent:

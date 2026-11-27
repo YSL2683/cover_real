@@ -7,7 +7,7 @@ import threading
 from collections import deque
 from multiprocessing.connection import Client, Listener
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import torch
 
@@ -15,9 +15,9 @@ DEFAULT_AUTHKEY = b"cover_real_ipc_v1"
 
 
 class EpisodeServer:
-    """Non-blocking localhost IPC server receiving completed episodes & status events from Actor."""
+    """Bidirectional TCP IPC server supporting async episode ingestion + synchronous RPC handlers."""
 
-    def __init__(self, host: str = "127.0.0.1", port: int = 6120, authkey: bytes = DEFAULT_AUTHKEY):
+    def __init__(self, host: str = "0.0.0.0", port: int = 6120, authkey: bytes = DEFAULT_AUTHKEY):
         self.host = host
         self.port = int(port)
         self.authkey = authkey
@@ -25,6 +25,14 @@ class EpisodeServer:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._queue: queue.Queue[dict[str, Any]] = queue.Queue()
+        self._rpc_handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
+            "ping": lambda _: {"ok": True},
+        }
+        self._rpc_lock = threading.Lock()
+
+    def set_rpc_handler(self, msg_type: str, handler: Callable[[dict[str, Any]], dict[str, Any]]) -> None:
+        with self._rpc_lock:
+            self._rpc_handlers[msg_type] = handler
 
     @property
     def address(self) -> tuple[str, int]:
@@ -34,6 +42,8 @@ class EpisodeServer:
         return (str(addr[0]), int(addr[1]))
 
     def start(self) -> None:
+        if self._listener is not None:
+            return
         self._listener = Listener((self.host, self.port), authkey=self.authkey)
         self._stop.clear()
         self._thread = threading.Thread(target=self._accept_loop, daemon=True)
@@ -54,9 +64,20 @@ class EpisodeServer:
                     msg = conn.recv()
                 except EOFError:
                     break
-                if isinstance(msg, dict):
-                    if msg.get("type") == "_shutdown":
-                        break
+                if not isinstance(msg, dict):
+                    continue
+                mtype = msg.get("type")
+                if mtype == "_shutdown":
+                    break
+                with self._rpc_lock:
+                    handler = self._rpc_handlers.get(mtype)
+                if handler is not None:
+                    try:
+                        resp = handler(msg)
+                    except Exception as e:
+                        resp = {"ok": False, "error": str(e)}
+                    conn.send(resp)
+                else:
                     self._queue.put(msg)
         except Exception:
             pass
@@ -78,10 +99,10 @@ class EpisodeServer:
     def stop(self) -> None:
         self._stop.set()
         if self._listener is not None:
-            # Wake up blocking accept() cleanly
             try:
                 host, port = self.address
-                with socket.create_connection((host, port), timeout=0.2):
+                connect_host = "127.0.0.1" if host in ("0.0.0.0", "") else host
+                with socket.create_connection((connect_host, port), timeout=0.2):
                     pass
             except Exception:
                 pass
@@ -96,7 +117,7 @@ class EpisodeServer:
 
 
 class EpisodeClient:
-    """Reconnect-tolerant IPC client on Actor that buffers unsent episodes if Learner is temporarily offline."""
+    """Reconnect-tolerant TCP IPC client supporting async episode streaming + synchronous RPC calls."""
 
     def __init__(
         self,
@@ -126,9 +147,20 @@ class EpisodeClient:
                 self._pending.append(msg)
             return False
 
+    def request(self, msg: dict[str, Any]) -> dict[str, Any]:
+        conn = Client((self.host, self.port), authkey=self.authkey)
+        try:
+            conn.send(msg)
+            resp = conn.recv()
+            if isinstance(resp, dict) and resp.get("ok") is False and "error" in resp:
+                raise RuntimeError(f"Remote RPC error: {resp['error']}")
+            return resp
+        finally:
+            conn.close()
+
 
 class AtomicWeightStore:
-    """Lock-free atomic weight & Learner-status exchange on single-PC filesystem via os.replace."""
+    """Lock-free atomic weight & Learner-status exchange on local filesystem via os.replace."""
 
     def __init__(self, path: str | Path):
         self.path = Path(path)
@@ -142,8 +174,9 @@ class AtomicWeightStore:
         online_steps: int,
         grad_steps: int,
         warmup_done: bool,
+        seq: int | None = None,
     ) -> None:
-        self._publish_seq += 1
+        self._publish_seq = int(seq) if seq is not None else (self._publish_seq + 1)
         tmp = self.path.with_suffix(self.path.suffix + f".tmp.{os.getpid()}")
         prev_ns = self.path.stat().st_mtime_ns if self.path.exists() else 0
         payload = {

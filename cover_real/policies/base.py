@@ -100,11 +100,14 @@ def save_policy(policy: nn.Module, path: str | Path) -> None:
     tmp.replace(path)
 
 
-def load_policy(path: str | Path, device: str | torch.device = "cpu", ddim_steps: int | None = None) -> nn.Module:
+def load_policy_from_payload(
+    payload: dict[str, Any],
+    device: str | torch.device = "cpu",
+    ddim_steps: int | None = None,
+) -> nn.Module:
     from cover_real.policies.act import ACTConfig, ACTPolicy
     from cover_real.policies.diffusion import DiffusionConfig, DiffusionPolicy
 
-    payload = torch.load(Path(path), map_location=device, weights_only=False)
     policy_type = payload["policy_type"]
     cfg_dict = dict(payload["config"])
 
@@ -139,3 +142,8 @@ def load_policy(path: str | Path, device: str | torch.device = "cpu", ddim_steps
     policy.eval()
     policy.reset()
     return policy
+
+
+def load_policy(path: str | Path, device: str | torch.device = "cpu", ddim_steps: int | None = None) -> nn.Module:
+    payload = torch.load(Path(path), map_location=device, weights_only=False)
+    return load_policy_from_payload(payload, device=device, ddim_steps=ddim_steps)

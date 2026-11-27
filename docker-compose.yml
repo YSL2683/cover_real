@@ -1,0 +1,140 @@
+name: cover-real
+
+x-gpu-deploy: &gpu-deploy
+  resources:
+    reservations:
+      devices:
+        - driver: nvidia
+          count: all
+          capabilities: [gpu]
+
+services:
+  # ===========================================================================
+  # SERVER PC SERVICES (Data management, BC/E2C pretraining, RL Learner)
+  # ===========================================================================
+  data-server:
+    build:
+      context: .
+      target: learner
+    image: cover-real:learner
+    profiles: ["data"]
+    network_mode: host
+    volumes:
+      - ./data:/workspace/data
+      - ./configs:/workspace/configs:ro
+    command: >
+      python3 scripts/0_run_data_server.py
+      --config ${CONFIG:-configs/piper_default.yaml}
+      --host 0.0.0.0
+      --port ${IPC_PORT:-6120}
+
+  bc-train:
+    build:
+      context: .
+      target: learner
+    image: cover-real:learner
+    profiles: ["bc"]
+    ipc: host
+    deploy: *gpu-deploy
+    volumes:
+      - ./data:/workspace/data:ro
+      - ./checkpoints:/workspace/checkpoints
+      - ./configs:/workspace/configs:ro
+      - ${HOME}/.cache/torch:/root/.cache/torch
+    command: >
+      python3 scripts/2_train_bc.py
+      --config ${CONFIG:-configs/piper_default.yaml}
+
+  e2c-train:
+    build:
+      context: .
+      target: learner
+    image: cover-real:learner
+    profiles: ["e2c"]
+    ipc: host
+    deploy: *gpu-deploy
+    volumes:
+      - ./data:/workspace/data:ro
+      - ./checkpoints:/workspace/checkpoints
+      - ./configs:/workspace/configs:ro
+      - ${HOME}/.cache/torch:/root/.cache/torch
+    command: >
+      python3 scripts/3_train_e2c.py
+      --config ${CONFIG:-configs/piper_default.yaml}
+
+  learner:
+    build:
+      context: .
+      target: learner
+    image: cover-real:learner
+    profiles: ["learner", "single-pc"]
+    network_mode: host
+    ipc: host
+    deploy: *gpu-deploy
+    environment:
+      - WANDB_API_KEY=${WANDB_API_KEY:-}
+    volumes:
+      - ./data:/workspace/data:ro
+      - ./checkpoints:/workspace/checkpoints:ro
+      - ./outputs:/workspace/outputs
+      - ./configs:/workspace/configs:ro
+      - ${HOME}/.cache/torch:/root/.cache/torch
+    command: >
+      python3 scripts/4_run_learner.py
+      --config ${CONFIG:-configs/piper_default.yaml}
+      --host 0.0.0.0
+      --port ${IPC_PORT:-6120}
+
+  # ===========================================================================
+  # ROBOT PC SERVICES (SocketCAN + InnoMaker USB UVC Cameras + X11 Operator UI)
+  # Stateless: streams demos & episodes over LAN to SERVER_HOST (no local data/checkpoints needed)
+  # ===========================================================================
+  recorder:
+    build:
+      context: .
+      target: actor
+    image: cover-real:actor
+    profiles: ["record"]
+    network_mode: host
+    privileged: true
+    stdin_open: true
+    tty: true
+    environment:
+      - DISPLAY=${DISPLAY:-:0}
+      - QT_X11_NO_MITSHM=1
+    volumes:
+      - /dev:/dev
+      - /sys/class/video4linux:/sys/class/video4linux:ro
+      - /tmp/.X11-unix:/tmp/.X11-unix:rw
+      - ./configs:/workspace/configs:ro
+      - ./data:/workspace/data
+    command: >
+      python3 scripts/1_record_demos.py
+      --config ${CONFIG:-configs/piper_default.yaml}
+      --server-host ${SERVER_HOST:-127.0.0.1}
+      --server-port ${IPC_PORT:-6120}
+
+  actor:
+    build:
+      context: .
+      target: actor
+    image: cover-real:actor
+    profiles: ["actor", "single-pc"]
+    network_mode: host
+    privileged: true
+    stdin_open: true
+    tty: true
+    deploy: *gpu-deploy
+    environment:
+      - DISPLAY=${DISPLAY:-:0}
+      - QT_X11_NO_MITSHM=1
+    volumes:
+      - /dev:/dev
+      - /sys/class/video4linux:/sys/class/video4linux:ro
+      - /tmp/.X11-unix:/tmp/.X11-unix:rw
+      - ./configs:/workspace/configs:ro
+    command: >
+      python3 scripts/5_run_actor.py
+      --config ${CONFIG:-configs/piper_default.yaml}
+      --server-host ${SERVER_HOST:-127.0.0.1}
+      --server-port ${IPC_PORT:-6120}

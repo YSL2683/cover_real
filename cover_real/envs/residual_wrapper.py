@@ -18,10 +18,12 @@ class ResidualEnvWrapper:
         action_scaler: ActionScaler,
         state_standardizer: StateStandardizer,
         device: str | torch.device = "cpu",
+        fp16_base: bool = False,
     ):
         self.env = env
         self.base_policy = base_policy
         self.device = torch.device(device)
+        self.fp16_base = bool(fp16_base) and self.device.type == "cuda"
         self.base_policy.to(self.device)
         self.base_policy.eval()
         self.action_scaler = action_scaler.to(self.device)
@@ -36,7 +38,11 @@ class ResidualEnvWrapper:
             WRIST_CAM_KEY: raw_obs[WRIST_CAM_KEY].unsqueeze(0).to(self.device),
         }
         with torch.no_grad():
-            base_act_deg = self.base_policy.select_action(batched).squeeze(0)
+            if self.fp16_base:
+                with torch.autocast(device_type="cuda", dtype=torch.float16):
+                    base_act_deg = self.base_policy.select_action(batched).squeeze(0).float()
+            else:
+                base_act_deg = self.base_policy.select_action(batched).squeeze(0)
         return self.action_scaler.scale(base_act_deg).cpu()
 
     def _augment_obs(self, raw_obs: dict[str, torch.Tensor], base_naction: torch.Tensor) -> dict[str, torch.Tensor]:

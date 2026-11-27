@@ -1,13 +1,14 @@
 from cover_real.cameras.base_camera import BaseCamera
 from cover_real.cameras.mock_camera import MockCamera
-from cover_real.cameras.opencv_camera import OpenCVCamera
+from cover_real.cameras.opencv_camera import OpenCVCamera, discover_v4l2_cameras
 from cover_real.cameras.orbbec_camera import OrbbecCamera
 from cover_real.cameras.realsense_camera import RealSenseCamera
 
 CAMERA_REGISTRY = {
+    "opencv": OpenCVCamera,
+    "innomaker": OpenCVCamera,  # Alias for InnoMaker UVC USB cameras
     "orbbec": OrbbecCamera,
     "realsense": RealSenseCamera,
-    "opencv": OpenCVCamera,
     "mock": MockCamera,
 }
 
@@ -27,4 +28,5 @@ __all__ = [
     "OrbbecCamera",
     "RealSenseCamera",
     "create_camera",
+    "discover_v4l2_cameras",
 ]
