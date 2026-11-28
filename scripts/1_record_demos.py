@@ -1,11 +1,12 @@
 #!/usr/bin/env python
-"""Stage 1: Record teleoperated real-robot demonstrations locally or stream to Server PC (`0_run_data_server.py`).
+"""Stage 2–3: Record teleoperated PiPER demonstrations locally via Pico VR (`PiperXRTeleop`).
 
 Operator Controls:
-  c = Start recording episode
-  s = Stop & SAVE episode, then return arm to eval_init pose
-  x = Stop & DISCARD episode, then return arm to eval_init pose
-  q = Quit cleanly
+  [c] / Pico Right Stick -> : Start recording episode
+  [s] / Pico Right Stick -> : Stop & SAVE episode, then safe-reset arm
+  [x] / Pico Right Stick <- : Stop & DISCARD episode, then safe-reset arm
+  [d] (in IDLE)             : Delete last saved episode
+  [q] / Pico Y              : Quit cleanly
 """
 from __future__ import annotations
 
@@ -28,79 +29,31 @@ import numpy as np
 
 from cover_real.cameras import MockCamera, create_camera
 from cover_real.config_loader import load_yaml_config
-from cover_real.constants import MAIN_CAM_KEY, ROBOT_DIMS, STATE_KEY, WRIST_CAM_KEY
+from cover_real.constants import MAIN_CAM_KEY, PIPER_ACTION_DIM, STATE_KEY, WRIST_CAM_KEY
 from cover_real.data.episode_dataset import EpisodeRecorder
 from cover_real.envs.real_env import RealRobotEnv
 from cover_real.robots import MockRobot, create_robot
-from cover_real.runtime.ipc import EpisodeClient
-from cover_real.runtime.operator_ui import CameraDisplay, KeyListener
+from cover_real.runtime.operator_ui import KeyListener
 from cover_real.teleop import MockTeleop, create_teleop
 
 
-class _RemoteDemoBuffer:
-    """In-memory single-episode buffer on Robot PC that streams saved episodes to Server PC."""
-
-    def __init__(self, client: EpisodeClient):
-        self.client = client
-        status = self.client.request({"type": "get_status"})
-        self.num_saved_episodes = int(status["num_saved_episodes"])
-        self._states: list[np.ndarray] = []
-        self._actions: list[np.ndarray] = []
-        self._main: list[np.ndarray] = []
-        self._wrist: list[np.ndarray] = []
-
-    @property
-    def current_length(self) -> int:
-        return len(self._states)
-
-    def add_step(self, *, state: np.ndarray, main_img: np.ndarray, wrist_img: np.ndarray, action: np.ndarray) -> None:
-        self._states.append(np.asarray(state, dtype=np.float32).copy())
-        self._actions.append(np.asarray(action, dtype=np.float32).copy())
-        self._main.append(np.asarray(main_img, dtype=np.uint8).copy())
-        self._wrist.append(np.asarray(wrist_img, dtype=np.uint8).copy())
-
-    def discard_episode(self) -> None:
-        self._states.clear()
-        self._actions.clear()
-        self._main.clear()
-        self._wrist.clear()
-
-    def save_episode(self) -> int:
-        resp = self.client.request(
-            {
-                "type": "save_demo_episode",
-                "states": np.stack(self._states, axis=0),
-                "actions": np.stack(self._actions, axis=0),
-                "main_imgs": np.stack(self._main, axis=0),
-                "wrist_imgs": np.stack(self._wrist, axis=0),
-            }
-        )
-        self.discard_episode()
-        self.num_saved_episodes = int(resp["num_saved_episodes"])
-        return int(resp["episode_id"])
-
-
 def main():
-    parser = argparse.ArgumentParser(description="Record real-robot demonstrations via teleoperation.")
-    parser.add_argument("--config", type=str, default="configs/piper_default.yaml")
-    parser.add_argument("--dataset-dir", type=str, default=None, help="Local dataset dir (ignored if --server-host set)")
-    parser.add_argument("--server-host", type=str, default=None, help="Stream demos to remote 0_run_data_server.py IP")
-    parser.add_argument("--server-port", type=int, default=None, help="Remote DataServer TCP port (default: ipc.port)")
+    parser = argparse.ArgumentParser(description="Record real-robot PiPER demonstrations via Pico VR teleop.")
+    parser.add_argument("--config", type=str, default="configs/piper_pico_vr.yaml")
+    parser.add_argument("--dataset-dir", type=str, default=None)
     parser.add_argument("--num-episodes", type=int, default=50)
-    parser.add_argument("--no-display", action="store_true")
     parser.add_argument("--mock", action="store_true", help="Use mock robot/cameras/teleop for dry-run testing")
     args = parser.parse_args()
 
     cfg = load_yaml_config(args.config)
     robot_type = cfg["robot"]["type"]
-    dim = ROBOT_DIMS.get(robot_type, 7)
     fps = float(cfg["control_freq"])
     dt = 1.0 / fps
 
     if args.mock:
-        robot = MockRobot(action_dim=dim)
+        robot = MockRobot(action_dim=PIPER_ACTION_DIM)
         cams = {"main": MockCamera(640, 480, 90), "wrist": MockCamera(640, 480, 140)}
-        teleop = MockTeleop(action_dim=dim)
+        teleop = MockTeleop(action_dim=PIPER_ACTION_DIM)
     else:
         robot = create_robot(cfg["robot"])
         cams = {k: create_camera(v) for k, v in cfg["cameras"].items()}
@@ -114,34 +67,33 @@ def main():
         robot=robot,
         cameras=cams,
         control_freq=fps,
-        max_step_delta_deg=cfg.get("max_step_delta_deg", 15.0),
+        max_step_delta_deg=cfg.get("max_step_delta_deg", 12.0),
         joint_limits_deg=limits,
     )
 
-    if args.server_host:
-        port = int(args.server_port if args.server_port is not None else cfg.get("ipc", {}).get("port", 6120))
-        recorder = _RemoteDemoBuffer(EpisodeClient(host=args.server_host, port=port))
-        out_desc = f"remote://{args.server_host}:{port}"
-    else:
-        dataset_dir = Path(args.dataset_dir or (REPO_ROOT / "data" / cfg["task_name"]))
-        recorder = EpisodeRecorder(dataset_dir, robot_type=robot_type, fps=fps, state_dim=dim, action_dim=dim)
-        out_desc = str(dataset_dir)
+    dataset_dir = Path(args.dataset_dir or (REPO_ROOT / "data" / cfg["task_name"]))
+    recorder = EpisodeRecorder(
+        dataset_dir,
+        robot_type=robot_type,
+        fps=fps,
+        state_dim=PIPER_ACTION_DIM,
+        action_dim=PIPER_ACTION_DIM,
+    )
 
     env.connect()
     teleop.connect()
     keys = KeyListener()
     keys.start()
-    display = CameraDisplay(enabled=not args.no_display, window_name="cover_real Demo Recorder")
 
-    print(f"\n[Recorder] Output: {out_desc} (existing={recorder.num_saved_episodes}, target={args.num_episodes})")
-    print("Keyboard Controls : [c] start episode | [s] save & re-home | [x] discard & re-home | [q] quit")
+    print(f"\n[Recorder] Output: {dataset_dir} (existing={recorder.num_saved_episodes}, target={args.num_episodes})")
+    print("Keyboard Controls : [c] start | [s] save & reset | [x] discard & reset | [d] delete last | [q] quit")
     if hasattr(teleop, "poll_event"):
         print("Pico VR Controls  : [Right Stick ->] start / save | [Right Stick <-] discard | [Y] quit")
     print()
 
     recording = False
     step = 0
-    obs, info = env.reset(move_to_init=not args.mock)
+    obs, info = env.safe_reset(open_gripper_first=True, move_to_init=not args.mock)
 
     try:
         while recorder.num_saved_episodes < args.num_episodes:
@@ -161,23 +113,24 @@ def main():
                 recording = True
                 step = 0
                 print(f">>> Recording episode #{recorder.num_saved_episodes}...")
+            elif k == "d" and not recording:
+                deleted = recorder.delete_last_episode()
+                if deleted is not None:
+                    print(f"✗ Deleted episode #{deleted} (remaining={recorder.num_saved_episodes}).")
             elif k == "s" and recording:
                 recording = False
                 if recorder.current_length >= 2:
                     ep_id = recorder.save_episode()
-                    print(f"✓ Saved episode #{ep_id} ({step} steps). Returning to init pose...")
+                    print(f"✓ Saved episode #{ep_id} ({step} steps). Returning safely to eval_init...")
                 else:
                     recorder.discard_episode()
                     print("! Episode too short (<2 steps), discarded.")
-                obs, info = env.reset(move_to_init=not args.mock)
+                obs, info = env.safe_reset(open_gripper_first=True, move_to_init=not args.mock)
             elif k == "x" and recording:
                 recording = False
                 recorder.discard_episode()
-                print("✗ Discarded current episode. Returning to init pose...")
-                obs, info = env.reset(move_to_init=not args.mock)
-
-            status = f"REC ep={recorder.num_saved_episodes}" if recording else "IDLE (press c)"
-            display.update(info["raw_display"], step, status)
+                print("✗ Discarded current episode. Returning safely to eval_init...")
+                obs, info = env.safe_reset(open_gripper_first=True, move_to_init=not args.mock)
 
             if recording:
                 act_deg = teleop.get_action(current_state=obs[STATE_KEY].numpy())
@@ -196,7 +149,6 @@ def main():
                 if rem > 0:
                     time.sleep(rem)
     finally:
-        display.stop()
         keys.stop()
         teleop.disconnect()
         env.disconnect()

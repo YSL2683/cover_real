@@ -190,7 +190,9 @@ def test_single_arm_piper_xr_teleop_clutch_deadzone_closed_loop_and_vr_buttons()
             }
         )
         assert isinstance(teleop, PiperXRTeleop)
+        assert not teleop.is_connected()
         teleop.connect()
+        assert teleop.is_connected()
 
         # 1) Clutch disengaged (grip=0.0 <= 0.9) + trigger inside deadzone (0.05 < 0.1)
         fake_xrt.grip = 0.0
@@ -215,6 +217,12 @@ def test_single_arm_piper_xr_teleop_clutch_deadzone_closed_loop_and_vr_buttons()
         fake_xrt.pose = [0.0, 0.0, -0.2, 0.0, 0.0, 0.0, 1.0]
         act2 = teleop.get_action()
         assert act2[0] > 0.5  # Positive world X displacement solved into positive joint1 degrees
+        status = teleop.get_status()
+        assert status["connected"] is True
+        assert status["clutch_engaged"] is True
+        assert status["hand"] == "right"
+        assert status["grip"] == 0.95
+        assert status["trigger"] == 0.5
 
         # 4) VR Controller episode recording buttons (rising-edge detection)
         assert teleop.poll_event(recording=False) is None

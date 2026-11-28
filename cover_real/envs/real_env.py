@@ -120,6 +120,18 @@ class RealRobotEnv:
             self.robot.reset_filter()
         return self.get_obs()
 
+    def safe_reset(
+        self,
+        open_gripper_first: bool = True,
+        move_to_init: bool = True,
+        duration: float = 4.0,
+    ) -> tuple[dict[str, torch.Tensor], dict]:
+        self.robot.reset_filter()
+        if move_to_init:
+            self.robot.safe_reset_pose(open_gripper_first=open_gripper_first, duration=duration)
+            self.robot.reset_filter()
+        return self.get_obs()
+
     def step(
         self,
         action_deg: np.ndarray | torch.Tensor,

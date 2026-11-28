@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import numpy as np
 import torch
 from torch import nn
 
@@ -10,7 +9,7 @@ from cover_real.rl.normalization import ActionScaler, StateStandardizer
 
 
 class ResidualEnvWrapper:
-    """Combines frozen Base BC Policy with RealRobotEnv for Residual RL and HIL-SERL human intervention."""
+    """Combines frozen Diffusion Base Policy with RealRobotEnv for Residual RL."""
 
     def __init__(
         self,
@@ -69,6 +68,23 @@ class ResidualEnvWrapper:
         info["raw_state"] = raw_obs[STATE_KEY].numpy()
         return self._augment_obs(raw_obs, base_naction), info
 
+    def safe_reset(
+        self,
+        open_gripper_first: bool = True,
+        move_to_init: bool = True,
+        duration: float = 4.0,
+    ) -> tuple[dict[str, torch.Tensor], dict]:
+        raw_obs, info = self.env.safe_reset(
+            open_gripper_first=open_gripper_first,
+            move_to_init=move_to_init,
+            duration=duration,
+        )
+        self.base_policy.reset()
+        base_naction = self._infer_base_naction(raw_obs)
+        self._last_base_naction = base_naction
+        info["raw_state"] = raw_obs[STATE_KEY].numpy()
+        return self._augment_obs(raw_obs, base_naction), info
+
     def step(
         self,
         residual_naction: torch.Tensor,
@@ -82,20 +98,6 @@ class ResidualEnvWrapper:
         res_cpu = residual_naction.detach().cpu().reshape(self.action_dim)
         combined_naction = torch.clamp(self._last_base_naction + res_cpu, -1.0, 1.0)
         target_deg = self.action_scaler.unscale(combined_naction.to(self.device)).cpu().numpy()
-
-        raw_next_obs, info = self.env.step(target_deg, skip_sleep=skip_sleep, obs_at=obs_at)
-        return self._finalize_step(raw_next_obs, info)
-
-    def step_intervention(
-        self,
-        target_deg: np.ndarray,
-        *,
-        skip_sleep: bool = False,
-        obs_at: float | None = None,
-    ) -> tuple[dict[str, torch.Tensor], dict]:
-        """Execute a Human-in-the-Loop teleop command (deg) while keeping BasePolicy obs window warm."""
-        if self._last_base_naction is None:
-            raise RuntimeError("ResidualEnvWrapper.reset() must be called before step_intervention().")
 
         raw_next_obs, info = self.env.step(target_deg, skip_sleep=skip_sleep, obs_at=obs_at)
         return self._finalize_step(raw_next_obs, info)

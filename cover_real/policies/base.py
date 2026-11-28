@@ -105,38 +105,22 @@ def load_policy_from_payload(
     device: str | torch.device = "cpu",
     ddim_steps: int | None = None,
 ) -> nn.Module:
-    from cover_real.policies.act import ACTConfig, ACTPolicy
     from cover_real.policies.diffusion import DiffusionConfig, DiffusionPolicy
 
     policy_type = payload["policy_type"]
-    cfg_dict = dict(payload["config"])
+    if policy_type != "diffusion":
+        raise ValueError(f"Unsupported policy_type in checkpoint: {policy_type!r} (expected 'diffusion')")
 
-    if policy_type == "diffusion":
-        if "down_dims" in cfg_dict and isinstance(cfg_dict["down_dims"], list):
-            cfg_dict["down_dims"] = tuple(cfg_dict["down_dims"])
-        if "crop_shape" in cfg_dict and isinstance(cfg_dict["crop_shape"], list):
-            cfg_dict["crop_shape"] = tuple(cfg_dict["crop_shape"])
-        if "image_keys" in cfg_dict and isinstance(cfg_dict["image_keys"], list):
-            cfg_dict["image_keys"] = tuple(cfg_dict["image_keys"])
-        if "image_shape" in cfg_dict and isinstance(cfg_dict["image_shape"], list):
-            cfg_dict["image_shape"] = tuple(cfg_dict["image_shape"])
-        if "optimizer_betas" in cfg_dict and isinstance(cfg_dict["optimizer_betas"], list):
-            cfg_dict["optimizer_betas"] = tuple(cfg_dict["optimizer_betas"])
-        cfg = DiffusionConfig(**cfg_dict)
-        policy = DiffusionPolicy(cfg, dataset_stats=None)
-        policy.load_state_dict(payload["state_dict"])
-        if ddim_steps is not None:
-            policy.set_ddim_steps(ddim_steps)
-    elif policy_type == "act":
-        if "image_keys" in cfg_dict and isinstance(cfg_dict["image_keys"], list):
-            cfg_dict["image_keys"] = tuple(cfg_dict["image_keys"])
-        if "image_shape" in cfg_dict and isinstance(cfg_dict["image_shape"], list):
-            cfg_dict["image_shape"] = tuple(cfg_dict["image_shape"])
-        cfg = ACTConfig(**cfg_dict)
-        policy = ACTPolicy(cfg, dataset_stats=None)
-        policy.load_state_dict(payload["state_dict"])
-    else:
-        raise ValueError(f"Unknown policy_type in checkpoint: {policy_type!r}")
+    cfg_dict = dict(payload["config"])
+    for tuple_key in ("down_dims", "crop_shape", "image_keys", "image_shape", "optimizer_betas"):
+        if tuple_key in cfg_dict and isinstance(cfg_dict[tuple_key], list):
+            cfg_dict[tuple_key] = tuple(cfg_dict[tuple_key])
+
+    cfg = DiffusionConfig(**cfg_dict)
+    policy = DiffusionPolicy(cfg, dataset_stats=None)
+    policy.load_state_dict(payload["state_dict"])
+    if ddim_steps is not None:
+        policy.set_ddim_steps(ddim_steps)
 
     policy.to(device)
     policy.eval()

@@ -15,14 +15,16 @@ from cover_real.rl.config import QAgentConfig, RLAlgoConfig
 from cover_real.rl.normalization import ActionScaler, StateStandardizer
 from cover_real.rl.q_agent import ActorInferenceAgent
 from cover_real.rl.utils import schedule
-from cover_real.runtime.ipc import DEFAULT_AUTHKEY, AtomicWeightStore, EpisodeClient
+from cover_real.runtime.ipc import DEFAULT_AUTHKEY, EpisodeClient
 
 
 class ActorRunner:
-    """HIL-SERL / Agentlace-inspired Real-Robot Actor:
-    - Zero-jitter ZMQ SUB weight updates (`< 2us` memory swap, optional mid-episode hot-swap)
-    - Sub-episode non-blocking LZ4 chunk streaming (`episode_chunk` + `episode_commit`/`episode_abort`)
-    - Live Human-in-the-Loop (`[i]` toggle) teleoperation takeover routed to Learner's `intvn_rb`
+    """Real-Robot Residual Actor (ResFiT + AgentLace Hybrid):
+    - Zero-jitter fixed-policy rollouts during active episodes (Diffusion Base + Residual Actor)
+    - Boundary-only weight synchronization from Learner's ZMQ PUB / RPC channel (between episodes)
+    - Single-packet LZ4 episodic dispatch to Server PC upon human judgment (`success`/`failed`)
+    - Zero-pollution local drop on `discarded`
+    - Selectable warmup modes (`hybrid` / `noisy_base` / `pure_base`) + `eval` & `base_eval`
     """
 
     def __init__(
@@ -32,19 +34,11 @@ class ActorRunner:
         agent_cfg: QAgentConfig,
         algo_cfg: RLAlgoConfig,
         client: EpisodeClient,
-        weight_store: AtomicWeightStore | None = None,
-        teleop: Any | None = None,
-        stream_chunk_size: int = 20,
-        sync_weights_in_episode: bool = True,
     ):
         self.env = wrapped_env
         self.agent_cfg = agent_cfg
         self.algo_cfg = algo_cfg
         self.client = client
-        self.weight_store = weight_store
-        self.teleop = teleop
-        self.stream_chunk_size = int(stream_chunk_size)
-        self.sync_weights_in_episode = bool(sync_weights_in_episode)
         self.action_dim = wrapped_env.action_dim
 
         self.infer_agent = ActorInferenceAgent(
@@ -55,13 +49,22 @@ class ActorRunner:
             cfg=agent_cfg,
             residual_actor=True,
         )
-        self.last_weight_mtime: int = 0
+        self._init_runtime_state()
+        self.sync_weights(allow_rpc_fallback=True)
+
+    def _init_runtime_state(self) -> None:
         self.weight_seq: int = 0
         self.warmup_done: bool = False
         self.learner_online_steps: int = 0
+        self.learner_online_episodes: int = 0
         self.learner_grad_steps: int = 0
-        self.stddev_schedule = f"linear({algo_cfg.stddev_max},{algo_cfg.stddev_min},{algo_cfg.stddev_step})"
-        self.sync_weights(allow_rpc_fallback=self.weight_store is None)
+        self.warmup_mode: str = self.algo_cfg.warmup_mode
+        self.warmup_pure_base_episodes: int = int(self.algo_cfg.warmup_pure_base_episodes)
+        self.random_action_noise_scale: float = float(self.algo_cfg.random_action_noise_scale)
+        self.moving_avg_sr: float = 0.0
+        self.best_ma_sr: float = 0.0
+        self.stddev_schedule = f"linear({self.algo_cfg.stddev_max},{self.algo_cfg.stddev_min},{self.algo_cfg.stddev_step})"
+        self._active_ep: dict[str, Any] | None = None
 
     @classmethod
     def from_remote_learner(
@@ -76,13 +79,10 @@ class ActorRunner:
         ddim_steps: int | None = None,
         fp16_base: bool = False,
         broadcast_port: int | None = None,
-        teleop: Any | None = None,
-        stream_chunk_size: int = 20,
-        sync_weights_in_episode: bool = True,
         authkey: bytes = DEFAULT_AUTHKEY,
         connect_timeout_s: float = 30.0,
     ) -> ActorRunner:
-        """Bootstrap BasePolicy, Normalization stats, and ZMQ SUB weight channel from a remote Learner PC."""
+        """Bootstrap BasePolicy, Normalization stats, and ZMQ SUB weight channel from a Learner."""
         client = EpisodeClient(host=host, port=port, broadcast_port=broadcast_port, authkey=authkey)
         deadline = time.time() + connect_timeout_s
         last_err = None
@@ -118,10 +118,6 @@ class ActorRunner:
         runner.agent_cfg = agent_cfg
         runner.algo_cfg = algo_cfg
         runner.client = client
-        runner.weight_store = None
-        runner.teleop = teleop
-        runner.stream_chunk_size = int(stream_chunk_size)
-        runner.sync_weights_in_episode = bool(sync_weights_in_episode)
         runner.action_dim = wrapped_env.action_dim
         runner.infer_agent = ActorInferenceAgent(
             obs_shape=(3, *IMAGE_SIZE),
@@ -131,37 +127,34 @@ class ActorRunner:
             cfg=agent_cfg,
             residual_actor=True,
         )
-        runner.last_weight_mtime = 0
-        runner.weight_seq = 0
-        runner.warmup_done = False
-        runner.learner_online_steps = 0
-        runner.learner_grad_steps = 0
-        runner.stddev_schedule = f"linear({algo_cfg.stddev_max},{algo_cfg.stddev_min},{algo_cfg.stddev_step})"
+        runner._init_runtime_state()
 
         init_w = boot.get("weights")
         if init_w and "actor_state" in init_w:
             runner._apply_weight_payload(init_w)
         return runner
 
-    def _apply_weight_payload(self, payload: dict[str, Any]) -> None:
-        self.infer_agent.load_actor_state_dict(payload["actor_state"])
-        self.weight_seq = int(payload.get("seq", self.weight_seq + 1))
+    def _update_metadata_from_payload(self, payload: dict[str, Any]) -> None:
         self.warmup_done = bool(payload.get("warmup_done", self.warmup_done))
         self.learner_online_steps = int(payload.get("online_steps", self.learner_online_steps))
+        self.learner_online_episodes = int(payload.get("online_episodes", self.learner_online_episodes))
         self.learner_grad_steps = int(payload.get("grad_steps", self.learner_grad_steps))
+        self.warmup_mode = str(payload.get("warmup_mode", self.warmup_mode))
+        self.warmup_pure_base_episodes = int(payload.get("warmup_pure_base_episodes", self.warmup_pure_base_episodes))
+        self.random_action_noise_scale = float(
+            payload.get("random_action_noise_scale", self.random_action_noise_scale)
+        )
+        self.moving_avg_sr = float(payload.get("moving_avg_sr", self.moving_avg_sr))
+        self.best_ma_sr = float(payload.get("best_ma_sr", self.best_ma_sr))
+
+    def _apply_weight_payload(self, payload: dict[str, Any]) -> None:
+        if "actor_state" in payload:
+            self.infer_agent.load_actor_state_dict(payload["actor_state"])
+        self.weight_seq = int(payload.get("seq", self.weight_seq + 1))
+        self._update_metadata_from_payload(payload)
 
     def sync_weights(self, *, allow_rpc_fallback: bool = True) -> bool:
-        # 1) Optional 1-PC local atomic file exchange (`os.replace`)
-        if self.weight_store is not None:
-            self.client.pop_latest_weights()
-            payload, new_mtime = self.weight_store.maybe_load_newer(self.last_weight_mtime)
-            if payload is None:
-                return False
-            self._apply_weight_payload(payload)
-            self.last_weight_mtime = new_mtime
-            return True
-
-        # 2) Primary HIL-SERL / Agentlace path: O(1) non-blocking ZMQ SUB broadcast buffer (< 2us)
+        """Synchronize latest Learner weights & warmup state at episode boundaries."""
         changed = False
         pub_w = self.client.pop_latest_weights()
         if pub_w is not None and int(pub_w.get("seq", 0)) > self.weight_seq:
@@ -171,29 +164,39 @@ class ActorRunner:
         if not allow_rpc_fallback:
             return changed
 
-        # 3) Between-episode check over persistent ZMQ REQ socket (covers firewalled PUB port / in-flight race)
         try:
             resp = self.client.request({"type": "get_weights", "since_seq": self.weight_seq}, timeout_ms=1000)
         except Exception:
             return changed
 
-        self.warmup_done = bool(resp.get("warmup_done", self.warmup_done))
-        self.learner_online_steps = int(resp.get("online_steps", self.learner_online_steps))
-        self.learner_grad_steps = int(resp.get("grad_steps", self.learner_grad_steps))
+        self._update_metadata_from_payload(resp)
         if resp.get("updated", False):
             self._apply_weight_payload(resp)
             changed = True
         return changed
 
-    def _select_residual_action(self, obs: dict[str, torch.Tensor], *, eval_mode: bool) -> torch.Tensor:
-        if eval_mode:
-            return self.infer_agent.act(obs, eval_mode=True, stddev=0.0, cpu=True)
-
+    def _resolve_episode_mode(self, rollout_kind: str) -> str:
+        if rollout_kind not in ("train", "eval", "base_eval"):
+            raise ValueError(f"Unknown rollout_kind {rollout_kind!r}; expected 'train', 'eval', or 'base_eval'")
+        if rollout_kind == "base_eval":
+            return "base_eval"
+        if rollout_kind == "eval":
+            return "eval"
         if not self.warmup_done:
-            noise = (torch.rand(self.action_dim) * 2.0 - 1.0) * self.algo_cfg.random_action_noise_scale
-            if self.algo_cfg.use_base_policy_for_warmup:
-                return noise
-            return noise - obs[BASE_ACTION_KEY]
+            if self.warmup_mode == "pure_base" or (
+                self.warmup_mode == "hybrid" and self.learner_online_episodes < self.warmup_pure_base_episodes
+            ):
+                return "warmup_pure"
+            return "warmup_noisy"
+        return "rl"
+
+    def _select_residual_action(self, obs: dict[str, torch.Tensor], *, episode_mode: str) -> torch.Tensor:
+        if episode_mode in ("base_eval", "warmup_pure"):
+            return torch.zeros(self.action_dim, dtype=torch.float32)
+        if episode_mode == "eval":
+            return self.infer_agent.act(obs, eval_mode=True, stddev=0.0, cpu=True)
+        if episode_mode == "warmup_noisy":
+            return (torch.rand(self.action_dim) * 2.0 - 1.0) * self.random_action_noise_scale
 
         stddev = schedule(self.stddev_schedule, self.learner_online_steps)
         act = self.infer_agent.act(obs, eval_mode=False, stddev=stddev, cpu=True)
@@ -202,143 +205,177 @@ class ActorRunner:
             act = act * factor
         return act
 
-    @staticmethod
-    def _pack_slice(
-        states: list[np.ndarray],
-        base_acts: list[np.ndarray],
-        main_frames: list[np.ndarray],
-        wrist_frames: list[np.ndarray],
-        actions: list[np.ndarray],
-        intervened: list[bool],
-        start: int,
-        end: int,
-    ) -> dict[str, np.ndarray]:
-        if end <= start:
-            return {"action": np.empty((0,), dtype=np.float32)}
-        return {
-            "states": np.stack(states[start:end], axis=0),
-            "base_actions": np.stack(base_acts[start:end], axis=0),
-            "frames_main_u8": np.stack(main_frames[start:end], axis=0),
-            "frames_wrist_u8": np.stack(wrist_frames[start:end], axis=0),
-            "action": np.stack(actions[start:end], axis=0),
-            "intervened": np.asarray(intervened[start:end], dtype=bool),
+    def begin_episode(
+        self,
+        *,
+        rollout_kind: str = "train",
+        move_to_init: bool = False,
+        reset_duration: float = 4.0,
+    ) -> dict[str, Any]:
+        """Sync weights at episode boundary, reset env if requested, and start buffering rollout."""
+        if self._active_ep is not None:
+            raise RuntimeError("An episode is already active; call finalize_episode() first.")
+
+        self.sync_weights(allow_rpc_fallback=True)
+        episode_mode = self._resolve_episode_mode(rollout_kind)
+        obs, info = self.env.safe_reset(open_gripper_first=True, move_to_init=move_to_init, duration=reset_duration)
+        curr_u8 = info["uint8_images"]
+
+        self.client.send({"type": "actor_status", "running": True}, buffer_on_fail=False)
+        self._active_ep = {
+            "ep_id": uuid.uuid4().hex,
+            "rollout_kind": rollout_kind,
+            "episode_mode": episode_mode,
+            "eval_mode": rollout_kind in ("eval", "base_eval"),
+            "obs": obs,
+            "info": info,
+            "states": [obs[STATE_KEY].numpy().copy()],
+            "base_acts": [obs[BASE_ACTION_KEY].numpy().copy()],
+            "main_frames": [curr_u8[MAIN_CAM_KEY].copy()],
+            "wrist_frames": [curr_u8[WRIST_CAM_KEY].copy()],
+            "actions": [],
         }
+        return {"episode_mode": episode_mode, "rollout_kind": rollout_kind, "obs": obs, "info": info}
+
+    def step_once(
+        self,
+        *,
+        obs_at: float | None = None,
+        skip_sleep: bool = False,
+    ) -> tuple[dict[str, torch.Tensor], dict, int]:
+        """Execute one zero-jitter fixed-policy control step and buffer transition in Actor RAM."""
+        if self._active_ep is None:
+            raise RuntimeError("No active episode; call begin_episode() first.")
+        ep = self._active_ep
+        res_act = self._select_residual_action(ep["obs"], episode_mode=ep["episode_mode"])
+        next_obs, next_info = self.env.step(res_act, skip_sleep=skip_sleep, obs_at=obs_at)
+        next_u8 = next_info["uint8_images"]
+
+        ep["actions"].append(next_info["scaled_action"].numpy().copy())
+        ep["states"].append(next_obs[STATE_KEY].numpy().copy())
+        ep["base_acts"].append(next_obs[BASE_ACTION_KEY].numpy().copy())
+        ep["main_frames"].append(next_u8[MAIN_CAM_KEY].copy())
+        ep["wrist_frames"].append(next_u8[WRIST_CAM_KEY].copy())
+        ep["obs"] = next_obs
+        ep["info"] = next_info
+        return next_obs, next_info, len(ep["actions"])
+
+    def finalize_episode(self, outcome: str) -> dict[str, Any]:
+        """Commit (`success`/`failed`/`timeout`) or drop (`discarded`) buffered episode via async ZMQ."""
+        if self._active_ep is None:
+            raise RuntimeError("No active episode to finalize.")
+        ep = self._active_ep
+        self._active_ep = None
+
+        try:
+            num_steps = len(ep["actions"])
+            if outcome == "discarded" or num_steps == 0:
+                return {
+                    "outcome": "discarded",
+                    "steps": 0,
+                    "eval_mode": ep["eval_mode"],
+                    "episode_mode": ep["episode_mode"],
+                }
+
+            success = outcome == "success"
+            if ep["eval_mode"]:
+                self.client.send(
+                    {
+                        "type": "episode_eval",
+                        "success": success,
+                        "outcome": outcome,
+                        "mode": ep["episode_mode"],
+                        "steps": num_steps,
+                    }
+                )
+                return {
+                    "outcome": outcome,
+                    "steps": num_steps,
+                    "eval_mode": True,
+                    "episode_mode": ep["episode_mode"],
+                }
+
+            dones = np.zeros(num_steps, dtype=bool)
+            dones[-1] = True
+            rewards = np.zeros(num_steps, dtype=np.float32)
+            if success:
+                rewards[-1] = 1.0
+            base_arr = np.stack(ep["base_acts"], axis=0)
+            base_arr[-1] = 0.0
+
+            self.client.send(
+                {
+                    "type": "episode",
+                    "episode_id": ep["ep_id"],
+                    "success": success,
+                    "outcome": outcome,
+                    "mode": ep["episode_mode"],
+                    "transitions": {
+                        "states": np.stack(ep["states"], axis=0),
+                        "base_actions": base_arr,
+                        "frames_main_u8": np.stack(ep["main_frames"], axis=0),
+                        "frames_wrist_u8": np.stack(ep["wrist_frames"], axis=0),
+                        "action": np.stack(ep["actions"], axis=0),
+                        "done": dones,
+                        "reward": rewards,
+                    },
+                }
+            )
+            return {
+                "outcome": outcome,
+                "steps": num_steps,
+                "eval_mode": False,
+                "episode_mode": ep["episode_mode"],
+            }
+        finally:
+            self.client.send({"type": "actor_status", "running": False}, buffer_on_fail=False)
 
     def run_episode(
         self,
         *,
         key_poll: Callable[[], str | None],
-        max_steps: int = 400,
+        max_steps: int = 450,
         eval_mode: bool = False,
+        rollout_kind: str | None = None,
         move_to_init: bool = True,
         reset_duration: float = 4.0,
         display_cb: Callable[[dict, int, str], None] | None = None,
-    ) -> dict:
-        self.sync_weights(allow_rpc_fallback=True)
-        obs, info = self.env.reset(move_to_init=move_to_init, duration=reset_duration)
-        curr_u8 = info["uint8_images"]
-
-        ep_id = uuid.uuid4().hex
-        self.client.send({"type": "actor_status", "running": True}, buffer_on_fail=False)
-
-        states_list = [obs[STATE_KEY].numpy().copy()]
-        base_acts_list = [obs[BASE_ACTION_KEY].numpy().copy()]
-        main_frames = [curr_u8[MAIN_CAM_KEY].copy()]
-        wrist_frames = [curr_u8[WRIST_CAM_KEY].copy()]
-        actions_list: list[np.ndarray] = []
-        intervened_list: list[bool] = []
-        sent_cursor = 0
-        intervening = False
-
-        outcome = "timeout"
+    ) -> dict[str, Any]:
+        kind = rollout_kind if rollout_kind is not None else ("eval" if eval_mode else "train")
+        started = self.begin_episode(
+            rollout_kind=kind,
+            move_to_init=move_to_init,
+            reset_duration=reset_duration,
+        )
+        ep_mode = started["episode_mode"]
         dt = self.env.env.dt
+        outcome = "timeout"
+        completed = False
 
         try:
             for step in range(max_steps):
                 t0 = time.perf_counter()
-                if self.sync_weights_in_episode:
-                    self.sync_weights(allow_rpc_fallback=False)
+                if display_cb is not None and self._active_ep is not None and "raw_display" in self._active_ep["info"]:
+                    display_cb(self._active_ep["info"]["raw_display"], step, ep_mode.upper())
 
-                mode_tag = (
-                    "EVAL"
-                    if eval_mode
-                    else ("HIL_INTVN" if intervening else ("RL" if self.warmup_done else "WARMUP"))
-                )
-                if display_cb is not None and "raw_display" in info:
-                    display_cb(info["raw_display"], step, mode_tag)
-
-                if intervening and self.teleop is not None and not eval_mode:
-                    act_deg = self.teleop.get_action(current_state=info["raw_state"])
-                    next_obs, next_info = self.env.step_intervention(act_deg, obs_at=t0 + dt)
-                    step_intvn = True
-                else:
-                    res_act = self._select_residual_action(obs, eval_mode=eval_mode)
-                    next_obs, next_info = self.env.step(res_act, obs_at=t0 + dt)
-                    step_intvn = False
-
-                next_u8 = next_info["uint8_images"]
-                actions_list.append(next_info["scaled_action"].numpy().copy())
-                intervened_list.append(step_intvn)
-                states_list.append(next_obs[STATE_KEY].numpy().copy())
-                base_acts_list.append(next_obs[BASE_ACTION_KEY].numpy().copy())
-                main_frames.append(next_u8[MAIN_CAM_KEY].copy())
-                wrist_frames.append(next_u8[WRIST_CAM_KEY].copy())
-
-                obs, info = next_obs, next_info
-
-                cur_len = len(actions_list)
-                if not eval_mode and self.stream_chunk_size > 0 and (cur_len - sent_cursor) >= self.stream_chunk_size:
-                    chunk = self._pack_slice(
-                        states_list, base_acts_list, main_frames, wrist_frames, actions_list, intervened_list, sent_cursor, cur_len
-                    )
-                    self.client.send({"type": "episode_chunk", "episode_id": ep_id, "chunk": chunk})
-                    sent_cursor = cur_len
+                self.step_once(obs_at=t0 + dt)
 
                 key = key_poll()
-                if key == "i" and self.teleop is not None and not eval_mode:
-                    intervening = not intervening
-                    if intervening and hasattr(self.teleop, "reset_reference"):
-                        self.teleop.reset_reference()
-                elif key == "s":
+                if key == "s":
                     outcome = "success"
                     break
-                elif key == "f":
+                if key == "f":
                     outcome = "failed"
                     break
-                elif key == "x":
+                if key == "x":
                     outcome = "discarded"
                     break
+            res = self.finalize_episode(outcome)
+            completed = True
+            return res
         finally:
-            self.client.send({"type": "actor_status", "running": False}, buffer_on_fail=False)
-
-        num_steps = len(actions_list)
-        if outcome == "discarded" or num_steps == 0:
-            if sent_cursor > 0:
-                self.client.send({"type": "episode_abort", "episode_id": ep_id})
-            return {"outcome": "discarded", "steps": 0, "intervened_steps": 0, "eval_mode": eval_mode}
-
-        success = outcome == "success"
-        intvn_count = int(sum(intervened_list))
-        if eval_mode:
-            self.client.send({"type": "episode_eval", "success": success, "steps": num_steps})
-            return {"outcome": outcome, "steps": num_steps, "intervened_steps": 0, "eval_mode": True}
-
-        tail = self._pack_slice(
-            states_list, base_acts_list, main_frames, wrist_frames, actions_list, intervened_list, sent_cursor, num_steps
-        )
-        self.client.send(
-            {
-                "type": "episode_commit",
-                "episode_id": ep_id,
-                "success": success,
-                "outcome": outcome,
-                "tail": tail,
-                "terminal_state": states_list[-1],
-                "terminal_main_u8": main_frames[-1],
-                "terminal_wrist_u8": wrist_frames[-1],
-            }
-        )
-        return {"outcome": outcome, "steps": num_steps, "intervened_steps": intvn_count, "eval_mode": False}
+            if not completed and self._active_ep is not None:
+                self.finalize_episode("discarded")
 
     def close(self) -> None:
         self.client.close()

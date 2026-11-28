@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "cover_real"
 version = "0.1.0"
-description = "Decoupled Actor-Learner Residual Off-Policy RL with LaNE Visual PBRS for AgileX Real Robots (PiPER & Nero)"
+description = "Decoupled Actor-Learner Residual Off-Policy RL with LaNE Visual PBRS for AgileX PiPER + Dual InnoMaker + Pico VR"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -21,12 +21,12 @@ dependencies = [
     "tqdm>=4.65",
     "pyzmq>=25.0",
     "lz4>=4.3",
+    "huggingface-hub>=0.20",
 ]
 
 [project.optional-dependencies]
 piper = ["piper_sdk", "placo"]
-nero = ["pyAgxArm", "placo"]
-cameras = ["pyrealsense2", "pyorbbecsdk"]
+sim = ["mujoco>=3.1"]
 logging = ["wandb", "tensorboard"]
 dev = ["pytest>=7.0"]
 
@@ -34,4 +34,15 @@ dev = ["pytest>=7.0"]
 include = ["cover_real*"]
 
 [tool.setuptools.package-data]
-cover_real = ["assets/*.urdf"]
+cover_real = [
+    "assets/*.urdf",
+    "assets/agx_arm_urdf/LICENSE",
+    "assets/agx_arm_urdf/piper/urdf/*",
+    "assets/agx_arm_urdf/piper/meshes/*.stl",
+    "assets/agx_arm_urdf/agx_gripper/urdf/*",
+    "assets/agx_arm_urdf/agx_gripper/meshes/*.stl",
+    "web/static/*",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]

@@ -1,0 +1,769 @@
+from __future__ import annotations
+
+import copy
+import queue
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+
+from cover_real.cameras import MockCamera, create_camera, discover_v4l2_cameras
+from cover_real.config_loader import build_rl_configs
+from cover_real.constants import MAIN_CAM_KEY, PIPER_ACTION_DIM, STATE_KEY, WRIST_CAM_KEY
+from cover_real.data.episode_dataset import EpisodeRecorder
+from cover_real.data.hf_hub import upload_dataset_to_hub
+from cover_real.envs.real_env import RealRobotEnv
+from cover_real.robots import MockRobot, create_robot
+from cover_real.runtime.actor_runner import ActorRunner
+from cover_real.teleop import MockTeleop, create_teleop
+
+VALID_ROBOT_STATES = (
+    "DISCONNECTED",
+    "IDLE_READY",
+    "TELEOP_FREE",
+    "DEMO_RECORDING",
+    "RL_RUNNING",
+    "AWAITING_JUDGMENT",
+    "RESETTING",
+    "ESTOP",
+)
+
+
+def _encode_rgb_jpeg(rgb: np.ndarray, quality: int = 75) -> bytes:
+    bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    ok, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
+    return buf.tobytes() if ok else b""
+
+
+def _make_placeholder_jpeg(label: str) -> bytes:
+    img = np.zeros((240, 320, 3), dtype=np.uint8)
+    img[:] = (24, 28, 36)
+    cv2.putText(img, label, (22, 125), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (148, 163, 184), 2)
+    return _encode_rgb_jpeg(img, quality=70)
+
+
+@dataclass
+class _Command:
+    name: str
+    kwargs: dict[str, Any] = field(default_factory=dict)
+    done: threading.Event = field(default_factory=threading.Event)
+    result: dict[str, Any] = field(default_factory=dict)
+
+
+class RobotSessionManager:
+    """Single-thread hardware & state-machine manager for PiPER + Dual InnoMaker + Pico VR + RL Actor."""
+
+    def __init__(
+        self,
+        *,
+        repo_root: str | Path,
+        cfg: dict[str, Any],
+        mock: bool = False,
+        learner_host: str = "127.0.0.1",
+        device: str = "cpu",
+        fp16_base: bool = False,
+    ):
+        self.repo_root = Path(repo_root)
+        self.cfg = copy.deepcopy(cfg)
+        self.mock = bool(mock)
+        self.learner_host = learner_host
+        self.device = device
+        self.fp16_base = bool(fp16_base or cfg.get("fp16_base", False))
+        self.task_name = str(cfg.get("task_name", "piper_task"))
+
+        self.state = "DISCONNECTED"
+        self._state_lock = threading.Lock()
+        self._estop_event = threading.Event()
+        self._stop_event = threading.Event()
+        self._cmd_q: queue.Queue[_Command] = queue.Queue()
+
+        self._env: RealRobotEnv | None = None
+        self._teleop: Any | None = None
+        self._recorder: EpisodeRecorder | None = None
+        self._actor: ActorRunner | None = None
+
+        self._discovered_cameras: list[dict[str, Any]] = []
+        self._latest_state_deg: list[float] = [0.0] * PIPER_ACTION_DIM
+        self._last_error: str | None = None
+        self._last_event: str = "Initialized"
+        self._rl_step: int = 0
+        self._rl_max_steps: int = int(self.cfg.get("max_episode_steps", 450))
+        self._rl_mode: str = "rl"
+        self._rl_rollout_kind: str = "train"
+        self._demo_step: int = 0
+        self._sim_batch_remaining: int = 0
+        self._sim_batch_target: int = 0
+        self._sim_batch_attempts_left: int = 0
+        self._local_rl_history: list[dict[str, Any]] = []
+
+        self._hf_lock = threading.Lock()
+        self._hf_status: dict[str, Any] = {"state": "idle", "message": "", "error": None}
+
+        self._frame_lock = threading.Lock()
+        self._frame_cond = threading.Condition(self._frame_lock)
+        self._placeholder_jpegs = {
+            "main": _make_placeholder_jpeg("MAIN CAM OFFLINE"),
+            "wrist": _make_placeholder_jpeg("WRIST CAM OFFLINE"),
+        }
+        self._latest_jpegs: dict[str, bytes] = dict(self._placeholder_jpegs)
+        self._last_jpeg_encode_ts: float = 0.0
+        self._frame_seq: int = 0
+
+        self._init_recorder()
+        self._thread = threading.Thread(target=self._control_loop, daemon=True)
+        self._thread.start()
+
+    @property
+    def dataset_dir(self) -> Path:
+        return self.repo_root / "data" / self.task_name
+
+    def _init_recorder(self) -> None:
+        self._recorder = EpisodeRecorder(
+            self.dataset_dir,
+            robot_type=str(self.cfg["robot"]["type"]),
+            fps=float(self.cfg["control_freq"]),
+            state_dim=PIPER_ACTION_DIM,
+            action_dim=PIPER_ACTION_DIM,
+        )
+
+    def _set_state(self, new_state: str, event: str | None = None, error: str | None = None) -> None:
+        assert new_state in VALID_ROBOT_STATES
+        with self._state_lock:
+            self.state = new_state
+            if event is not None:
+                self._last_event = event
+            if error is not None:
+                self._last_error = error
+
+    def _update_frames(self, raw_display: dict[str, np.ndarray], *, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and (now - self._last_jpeg_encode_ts) < 0.066:
+            return
+        encoded = {}
+        for k in ("main", "wrist"):
+            if k in raw_display:
+                encoded[k] = _encode_rgb_jpeg(raw_display[k])
+        if encoded:
+            with self._frame_cond:
+                self._latest_jpegs.update(encoded)
+                self._last_jpeg_encode_ts = now
+                self._frame_seq += 1
+                self._frame_cond.notify_all()
+
+    def get_latest_jpeg(self, cam_name: str) -> bytes:
+        with self._frame_lock:
+            return self._latest_jpegs.get(cam_name, self._placeholder_jpegs.get(cam_name, b""))
+
+    def wait_next_jpeg(self, cam_name: str, last_seq: int, timeout: float = 1.0) -> tuple[bytes, int]:
+        with self._frame_cond:
+            self._frame_cond.wait_for(lambda: self._frame_seq > last_seq or self._stop_event.is_set(), timeout=timeout)
+            return self._latest_jpegs.get(cam_name, self._placeholder_jpegs.get(cam_name, b"")), self._frame_seq
+
+    def _enqueue(self, name: str, timeout: float = 30.0, **kwargs) -> dict[str, Any]:
+        cmd = _Command(name=name, kwargs=kwargs)
+        self._cmd_q.put(cmd)
+        if not cmd.done.wait(timeout=timeout):
+            return {"ok": False, "error": f"Command '{name}' timed out after {timeout}s"}
+        return cmd.result
+
+    def discover_cameras(self) -> dict[str, Any]:
+        if self.mock:
+            cams = [
+                {"path": "mock://main", "device": "mock0", "name": "Mock InnoMaker Main", "width": 640, "height": 480, "fps": 30},
+                {"path": "mock://wrist", "device": "mock1", "name": "Mock InnoMaker Wrist", "width": 640, "height": 480, "fps": 30},
+            ]
+        else:
+            cams = discover_v4l2_cameras()
+        with self._state_lock:
+            self._discovered_cameras = cams
+        return {"ok": True, "cameras": cams}
+
+    def update_camera_config(self, cam_key: str, updates: dict[str, Any]) -> dict[str, Any]:
+        return self._enqueue("update_camera_config", cam_key=cam_key, updates=updates)
+
+    def connect(self) -> dict[str, Any]:
+        return self._enqueue("connect")
+
+    def disconnect(self) -> dict[str, Any]:
+        return self._enqueue("disconnect")
+
+    def teleop_start(self) -> dict[str, Any]:
+        return self._enqueue("teleop_start")
+
+    def teleop_stop(self) -> dict[str, Any]:
+        return self._enqueue("teleop_stop")
+
+    def demo_start(self) -> dict[str, Any]:
+        return self._enqueue("demo_start")
+
+    def demo_save(self) -> dict[str, Any]:
+        return self._enqueue("demo_save")
+
+    def demo_discard(self) -> dict[str, Any]:
+        return self._enqueue("demo_discard")
+
+    def demo_delete_last(self) -> dict[str, Any]:
+        return self._enqueue("demo_delete_last")
+
+    def demo_collect_sim_batch(self, num_episodes: int = 10) -> dict[str, Any]:
+        return self._enqueue("demo_collect_sim_batch", num_episodes=num_episodes)
+
+    def rl_connect_learner(self, host: str | None = None, port: int | None = None) -> dict[str, Any]:
+        return self._enqueue("rl_connect_learner", timeout=35.0, host=host, port=port)
+
+    def rl_start_episode(self, rollout_kind: str = "train") -> dict[str, Any]:
+        return self._enqueue("rl_start_episode", rollout_kind=rollout_kind)
+
+    def rl_stop_to_judge(self) -> dict[str, Any]:
+        return self._enqueue("rl_stop_to_judge")
+
+    def rl_judge(self, outcome: str) -> dict[str, Any]:
+        return self._enqueue("rl_judge", outcome=outcome)
+
+    def safe_reset(self) -> dict[str, Any]:
+        return self._enqueue("safe_reset")
+
+    def estop(self) -> dict[str, Any]:
+        self._estop_event.set()
+        return self._enqueue("estop")
+
+    def clear_estop(self) -> dict[str, Any]:
+        self._estop_event.clear()
+        return self._enqueue("clear_estop")
+
+    def hf_upload(self, repo_id: str, *, private: bool = False, token: str | None = None) -> dict[str, Any]:
+        if not repo_id:
+            return {"ok": False, "error": "repo_id is required"}
+        with self._hf_lock:
+            if self._hf_status.get("state") == "running":
+                return {"ok": False, "error": "Upload already running"}
+            self._hf_status = {"state": "running", "action": "upload", "repo_id": repo_id, "message": "Uploading...", "error": None}
+
+        def _worker():
+            try:
+                res = upload_dataset_to_hub(self.dataset_dir, repo_id, token=token or None, private=private)
+                with self._hf_lock:
+                    self._hf_status = {
+                        "state": "done",
+                        "action": "upload",
+                        "repo_id": repo_id,
+                        "url": res["url"],
+                        "message": f"Uploaded {res['num_episodes']} episodes -> {res['url']}",
+                        "error": None,
+                    }
+            except Exception as e:
+                with self._hf_lock:
+                    self._hf_status = {"state": "error", "action": "upload", "repo_id": repo_id, "message": "", "error": str(e)}
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return {"ok": True, "started": True}
+
+    def _exec_cmd(self, cmd: _Command) -> dict[str, Any]:
+        name = cmd.name
+        kw = cmd.kwargs
+
+        if name == "update_camera_config":
+            cam_key = kw["cam_key"]
+            if cam_key not in self.cfg["cameras"]:
+                return {"ok": False, "error": f"Unknown camera key {cam_key!r}"}
+            if self.state != "DISCONNECTED":
+                return {"ok": False, "error": "Disconnect hardware before editing camera parameters."}
+            cam_cfg = self.cfg["cameras"][cam_key]
+            for k in ("index_or_path", "exposure", "wb_temperature", "rotation"):
+                if k in kw["updates"] and kw["updates"][k] is not None:
+                    cam_cfg[k] = kw["updates"][k]
+            return {"ok": True, "camera": cam_cfg}
+
+        if name == "connect":
+            if self._env is not None:
+                return {"ok": True, "state": self.state}
+            if self.mock:
+                robot = MockRobot(action_dim=PIPER_ACTION_DIM)
+                cams = {"main": MockCamera(640, 480, 90), "wrist": MockCamera(640, 480, 145)}
+                teleop = MockTeleop(action_dim=PIPER_ACTION_DIM)
+            else:
+                robot = create_robot(self.cfg["robot"])
+                cams = {k: create_camera(v) for k, v in self.cfg["cameras"].items()}
+                teleop = create_teleop(self.cfg["teleop"])
+
+            limits = None
+            if "joint_limits_min_deg" in self.cfg and "joint_limits_max_deg" in self.cfg:
+                limits = (np.array(self.cfg["joint_limits_min_deg"]), np.array(self.cfg["joint_limits_max_deg"]))
+            env = RealRobotEnv(
+                robot=robot,
+                cameras=cams,
+                control_freq=float(self.cfg["control_freq"]),
+                max_step_delta_deg=self.cfg.get("max_step_delta_deg", 12.0),
+                joint_limits_deg=limits,
+            )
+            env.connect()
+            teleop.connect()
+            obs, info = env.safe_reset(open_gripper_first=True, move_to_init=not self.mock, duration=4.0)
+            self._env = env
+            self._teleop = teleop
+            self._latest_state_deg = obs[STATE_KEY].numpy().tolist()
+            self._update_frames(info["raw_display"], force=True)
+            self._estop_event.clear()
+            self._set_state("IDLE_READY", event="Hardware connected & ready", error=None)
+            return {"ok": True, "state": self.state}
+
+        if name == "disconnect":
+            self._sim_batch_remaining = 0
+            self._sim_batch_target = 0
+            self._sim_batch_attempts_left = 0
+            self._cleanup_hardware()
+            self._set_state("DISCONNECTED", event="Hardware disconnected")
+            return {"ok": True, "state": self.state}
+
+        if name == "estop":
+            self._sim_batch_remaining = 0
+            self._sim_batch_target = 0
+            self._sim_batch_attempts_left = 0
+            if self._env is not None:
+                self._env.robot.reset_filter()
+            if self._recorder is not None:
+                self._recorder.discard_episode()
+            if self._actor is not None and self._actor._active_ep is not None:
+                self._actor.finalize_episode("discarded")
+            self._set_state("ESTOP", event="EMERGENCY STOP ACTIVATED")
+            return {"ok": True, "state": self.state}
+
+        if name == "clear_estop":
+            if self.state != "ESTOP":
+                return {"ok": True, "state": self.state}
+            if self._env is not None:
+                self._set_state("IDLE_READY", event="E-STOP cleared", error=None)
+            else:
+                self._set_state("DISCONNECTED", event="E-STOP cleared", error=None)
+            return {"ok": True, "state": self.state}
+
+        if self._estop_event.is_set() or self.state == "ESTOP":
+            return {"ok": False, "error": "System is in ESTOP state. Clear E-STOP first."}
+
+        if self._env is None:
+            return {"ok": False, "error": "Hardware is not connected."}
+
+        if name == "safe_reset":
+            if self.state in ("DEMO_RECORDING", "RL_RUNNING"):
+                return {"ok": False, "error": f"Stop active episode before resetting (state={self.state})"}
+            prev = self.state
+            self._set_state("RESETTING", event="Safe reset in progress...")
+            obs, info = self._env.safe_reset(open_gripper_first=True, move_to_init=not self.mock, duration=4.0)
+            self._latest_state_deg = obs[STATE_KEY].numpy().tolist()
+            self._update_frames(info["raw_display"], force=True)
+            self._set_state("IDLE_READY", event=f"Safe reset completed (from {prev})")
+            return {"ok": True, "state": self.state}
+
+        if name == "teleop_start":
+            if self.state != "IDLE_READY":
+                return {"ok": False, "error": f"Cannot start teleop from {self.state}"}
+            if hasattr(self._teleop, "reset_reference"):
+                self._teleop.reset_reference()
+            self._set_state("TELEOP_FREE", event="Pico VR free teleop active")
+            return {"ok": True, "state": self.state}
+
+        if name == "teleop_stop":
+            if self.state != "TELEOP_FREE":
+                return {"ok": False, "error": f"Not in TELEOP_FREE (state={self.state})"}
+            self._env.robot.reset_filter()
+            self._set_state("IDLE_READY", event="Pico VR teleop stopped")
+            return {"ok": True, "state": self.state}
+
+        if name == "demo_start":
+            if self.state not in ("IDLE_READY", "TELEOP_FREE"):
+                return {"ok": False, "error": f"Cannot start demo recording from {self.state}"}
+            self._recorder.discard_episode()
+            if hasattr(self._teleop, "reset_reference"):
+                self._teleop.reset_reference()
+            self._demo_step = 0
+            self._set_state("DEMO_RECORDING", event=f"Recording demo episode #{self._recorder.num_saved_episodes}")
+            return {"ok": True, "state": self.state}
+
+        if name == "demo_save":
+            if self.state != "DEMO_RECORDING":
+                return {"ok": False, "error": f"Not recording (state={self.state})"}
+            self._sim_batch_remaining = 0
+            self._sim_batch_target = 0
+            self._sim_batch_attempts_left = 0
+            self._set_state("RESETTING", event="Saving demo & resetting arm...")
+            if self._recorder.current_length >= 2:
+                ep_id = self._recorder.save_episode()
+                ev = f"Saved demo episode #{ep_id} ({self._demo_step} steps)"
+            else:
+                self._recorder.discard_episode()
+                ep_id = None
+                ev = "Demo too short (<2 steps), discarded"
+            obs, info = self._env.safe_reset(open_gripper_first=True, move_to_init=not self.mock, duration=4.0)
+            self._latest_state_deg = obs[STATE_KEY].numpy().tolist()
+            self._update_frames(info["raw_display"], force=True)
+            self._set_state("IDLE_READY", event=ev)
+            return {"ok": True, "episode_id": ep_id, "num_saved_episodes": self._recorder.num_saved_episodes}
+
+        if name == "demo_discard":
+            if self.state != "DEMO_RECORDING":
+                return {"ok": False, "error": f"Not recording (state={self.state})"}
+            self._sim_batch_remaining = 0
+            self._sim_batch_target = 0
+            self._sim_batch_attempts_left = 0
+            self._recorder.discard_episode()
+            self._set_state("RESETTING", event="Discarded demo & resetting arm...")
+            obs, info = self._env.safe_reset(open_gripper_first=True, move_to_init=not self.mock, duration=4.0)
+            self._latest_state_deg = obs[STATE_KEY].numpy().tolist()
+            self._update_frames(info["raw_display"], force=True)
+            self._set_state("IDLE_READY", event="Discarded current demo episode")
+            return {"ok": True, "state": self.state}
+
+        if name == "demo_delete_last":
+            if self.state != "IDLE_READY":
+                return {"ok": False, "error": f"Delete allowed only in IDLE_READY (state={self.state})"}
+            deleted = self._recorder.delete_last_episode()
+            return {"ok": True, "deleted_episode": deleted, "num_saved_episodes": self._recorder.num_saved_episodes}
+
+        if name == "demo_collect_sim_batch":
+            if self.state != "IDLE_READY":
+                return {"ok": False, "error": f"Batch collection allowed only in IDLE_READY (state={self.state})"}
+            if self.mock or self.cfg.get("robot", {}).get("type") != "sim_piper":
+                return {"ok": False, "error": "demo_collect_sim_batch requires robot.type == 'sim_piper' (non-mock)"}
+            num_episodes = int(kw.get("num_episodes", 10))
+            if num_episodes < 1:
+                return {"ok": False, "error": "num_episodes must be >= 1"}
+            self._recorder.discard_episode()
+            obs, info = self._env.safe_reset(open_gripper_first=True, move_to_init=True, duration=0.0)
+            self._latest_state_deg = obs[STATE_KEY].numpy().tolist()
+            self._update_frames(info["raw_display"], force=True)
+            if hasattr(self._teleop, "reset_reference"):
+                self._teleop.reset_reference()
+            self._demo_step = 0
+            self._sim_batch_target = num_episodes
+            self._sim_batch_remaining = num_episodes
+            self._sim_batch_attempts_left = max(num_episodes * 3, num_episodes + 5)
+            self._set_state("DEMO_RECORDING", event=f"Sim batch demo collection started (0/{num_episodes})")
+            return {"ok": True, "state": self.state, "target_episodes": num_episodes}
+
+        if name == "rl_connect_learner":
+            if self.state != "IDLE_READY":
+                return {"ok": False, "error": f"Connect to Learner only in IDLE_READY (state={self.state})"}
+            target_host = kw.get("host") or self.learner_host or self.cfg.get("ipc", {}).get("host", "127.0.0.1")
+            if target_host == "0.0.0.0":
+                target_host = "127.0.0.1"
+            self.learner_host = target_host
+            ipc_cfg = self.cfg.get("ipc", {})
+            port = int(kw.get("port") or ipc_cfg.get("port", 6120))
+            bport = ipc_cfg.get("broadcast_port")
+            agent_cfg, algo_cfg = build_rl_configs(self.cfg, device=self.device)
+            if self._actor is not None:
+                self._actor.close()
+                self._actor = None
+            self._actor = ActorRunner.from_remote_learner(
+                real_env=self._env,
+                host=target_host,
+                port=port,
+                broadcast_port=bport,
+                agent_cfg=agent_cfg,
+                algo_cfg=algo_cfg,
+                device=self.device,
+                ddim_steps=self.cfg.get("bc", {}).get("ddim_steps"),
+                fp16_base=self.fp16_base,
+                connect_timeout_s=10.0,
+            )
+            self._set_state("IDLE_READY", event=f"Connected to Learner at {target_host}:{port}")
+            return {"ok": True, "weight_seq": self._actor.weight_seq, "warmup_done": self._actor.warmup_done}
+
+        if name == "rl_start_episode":
+            if self.state != "IDLE_READY":
+                return {"ok": False, "error": f"Cannot start RL rollout from {self.state}"}
+            if self._actor is None:
+                return {"ok": False, "error": "Connect to RL Learner first."}
+            rollout_kind = str(kw.get("rollout_kind", "train"))
+            started = self._actor.begin_episode(rollout_kind=rollout_kind, move_to_init=False)
+            self._rl_step = 0
+            self._rl_max_steps = int(self.cfg.get("max_episode_steps", 450))
+            self._rl_mode = started["episode_mode"]
+            self._rl_rollout_kind = rollout_kind
+            self._set_state("RL_RUNNING", event=f"Rollout started ({self._rl_mode})")
+            return {"ok": True, "state": self.state, "episode_mode": self._rl_mode}
+
+        if name == "rl_stop_to_judge":
+            if self.state != "RL_RUNNING":
+                return {"ok": False, "error": f"Not in RL_RUNNING (state={self.state})"}
+            self._env.robot.reset_filter()
+            self._set_state("AWAITING_JUDGMENT", event="Rollout paused — awaiting human judgment")
+            return {"ok": True, "state": self.state}
+
+        if name == "rl_judge":
+            if self.state not in ("RL_RUNNING", "AWAITING_JUDGMENT"):
+                return {"ok": False, "error": f"No episode awaiting judgment (state={self.state})"}
+            outcome = str(kw.get("outcome", ""))
+            if outcome not in ("success", "failed", "discarded"):
+                return {"ok": False, "error": f"Invalid judgment outcome {outcome!r}"}
+            self._set_state("RESETTING", event=f"Applying judgment '{outcome}' & resetting arm...")
+            res = self._actor.finalize_episode(outcome)
+            if outcome != "discarded" and res.get("steps", 0) > 0:
+                self._local_rl_history.append(
+                    {
+                        "mode": res["episode_mode"],
+                        "outcome": outcome,
+                        "success": outcome == "success",
+                        "steps": res["steps"],
+                    }
+                )
+            obs, info = self._env.safe_reset(open_gripper_first=True, move_to_init=not self.mock, duration=4.0)
+            self._latest_state_deg = obs[STATE_KEY].numpy().tolist()
+            self._update_frames(info["raw_display"], force=True)
+            self._actor.sync_weights(allow_rpc_fallback=True)
+            self._set_state("IDLE_READY", event=f"Episode judged '{outcome}' ({res.get('steps', 0)} steps)")
+            return {"ok": True, "result": res, "state": self.state}
+
+        return {"ok": False, "error": f"Unknown command {name!r}"}
+
+    def _cleanup_hardware(self) -> None:
+        if self._actor is not None:
+            try:
+                if self._actor._active_ep is not None:
+                    self._actor.finalize_episode("discarded")
+                self._actor.close()
+            except Exception:
+                pass
+            self._actor = None
+        if self._teleop is not None:
+            try:
+                self._teleop.disconnect()
+            except Exception:
+                pass
+            self._teleop = None
+        if self._env is not None:
+            try:
+                self._env.disconnect()
+            except Exception:
+                pass
+            self._env = None
+        with self._frame_cond:
+            self._latest_jpegs = dict(self._placeholder_jpegs)
+            self._frame_seq += 1
+            self._frame_cond.notify_all()
+
+    def _control_loop(self) -> None:
+        dt = 1.0 / float(self.cfg.get("control_freq", 30.0))
+        last_idle_sync = 0.0
+
+        while not self._stop_event.is_set():
+            t0 = time.perf_counter()
+
+            # Drain pending control commands synchronously in the hardware thread
+            while True:
+                try:
+                    cmd = self._cmd_q.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    cmd.result = self._exec_cmd(cmd)
+                except Exception as e:
+                    self._set_state(self.state, error=str(e))
+                    cmd.result = {"ok": False, "error": str(e)}
+                finally:
+                    cmd.done.set()
+
+            if self._estop_event.is_set() and self.state not in ("DISCONNECTED", "ESTOP"):
+                self._sim_batch_remaining = 0
+                self._sim_batch_target = 0
+                self._sim_batch_attempts_left = 0
+                if self._env is not None:
+                    self._env.robot.reset_filter()
+                if self._recorder is not None:
+                    self._recorder.discard_episode()
+                if self._actor is not None and self._actor._active_ep is not None:
+                    self._actor.finalize_episode("discarded")
+                self._set_state("ESTOP", event="EMERGENCY STOP ACTIVATED")
+
+            try:
+                if self._env is not None and self.state == "IDLE_READY":
+                    obs, info = self._env.get_obs()
+                    self._latest_state_deg = obs[STATE_KEY].numpy().tolist()
+                    self._update_frames(info["raw_display"])
+                    now_m = time.monotonic()
+                    if self._actor is not None and (now_m - last_idle_sync) >= 0.5:
+                        self._actor.sync_weights(allow_rpc_fallback=True)
+                        last_idle_sync = now_m
+                    time.sleep(max(0.0, min(dt, 0.05) - (time.perf_counter() - t0)))
+                    continue
+
+                if self._env is not None and self.state == "TELEOP_FREE":
+                    obs, info = self._env.get_obs()
+                    act_deg = self._teleop.get_action(current_state=obs[STATE_KEY].numpy())
+                    next_obs, next_info = self._env.step(act_deg, obs_at=t0 + dt)
+                    self._latest_state_deg = next_obs[STATE_KEY].numpy().tolist()
+                    self._update_frames(next_info["raw_display"])
+
+                    if hasattr(self._teleop, "poll_event"):
+                        ev = self._teleop.poll_event(recording=False)
+                        if ev == "c":
+                            self._recorder.discard_episode()
+                            if hasattr(self._teleop, "reset_reference"):
+                                self._teleop.reset_reference()
+                            self._demo_step = 0
+                            self._set_state("DEMO_RECORDING", event=f"VR started demo #{self._recorder.num_saved_episodes}")
+                    continue
+
+                if self._env is not None and self.state == "DEMO_RECORDING":
+                    in_sim_batch = self._sim_batch_remaining > 0
+                    obs, info = self._env.get_obs()
+                    act_deg = self._teleop.get_action(current_state=obs[STATE_KEY].numpy())
+                    if in_sim_batch:
+                        next_obs, next_info = self._env.step(act_deg, skip_sleep=True)
+                    else:
+                        next_obs, next_info = self._env.step(act_deg, obs_at=t0 + dt)
+                    self._recorder.add_step(
+                        state=obs[STATE_KEY].numpy(),
+                        main_img=info["uint8_images"][MAIN_CAM_KEY],
+                        wrist_img=info["uint8_images"][WRIST_CAM_KEY],
+                        action=next_info["executed_action"],
+                    )
+                    self._demo_step += 1
+                    self._latest_state_deg = next_obs[STATE_KEY].numpy().tolist()
+                    self._update_frames(next_info["raw_display"])
+
+                    if in_sim_batch:
+                        max_demo_steps = int(self.cfg.get("max_episode_steps", 260))
+                        ep_done = bool(getattr(self._teleop, "_done", False)) or (self._demo_step >= max_demo_steps)
+                        if ep_done:
+                            health = self._env.robot.get_health()
+                            task_ok = bool(health.get("task", {}).get("task_success", False))
+                            if task_ok and self._recorder.current_length >= 2:
+                                ep_id = self._recorder.save_episode()
+                                self._sim_batch_remaining -= 1
+                                done_cnt = self._sim_batch_target - self._sim_batch_remaining
+                                ev = f"Sim batch saved ep #{ep_id} ({done_cnt}/{self._sim_batch_target}, {self._demo_step} steps)"
+                            else:
+                                self._recorder.discard_episode()
+                                done_cnt = self._sim_batch_target - self._sim_batch_remaining
+                                ev = f"Sim batch discarded ep ({self._demo_step} steps, retrying; {done_cnt}/{self._sim_batch_target})"
+                            self._sim_batch_attempts_left -= 1
+                            obs, info = self._env.safe_reset(open_gripper_first=True, move_to_init=True, duration=0.0)
+                            self._latest_state_deg = obs[STATE_KEY].numpy().tolist()
+                            self._update_frames(info["raw_display"], force=True)
+                            if self._sim_batch_remaining <= 0 or self._sim_batch_attempts_left <= 0:
+                                finished_ok = self._sim_batch_remaining <= 0
+                                self._sim_batch_remaining = 0
+                                self._sim_batch_target = 0
+                                self._sim_batch_attempts_left = 0
+                                err = None if finished_ok else "Sim batch stopped: retry limit exceeded"
+                                self._set_state("IDLE_READY", event=ev, error=err)
+                            else:
+                                if hasattr(self._teleop, "reset_reference"):
+                                    self._teleop.reset_reference()
+                                self._demo_step = 0
+                                self._set_state("DEMO_RECORDING", event=ev)
+                    elif hasattr(self._teleop, "poll_event"):
+                        ev = self._teleop.poll_event(recording=True)
+                        if ev == "s":
+                            self._exec_cmd(_Command("demo_save"))
+                        elif ev == "x":
+                            self._exec_cmd(_Command("demo_discard"))
+                    continue
+
+                if self._env is not None and self._actor is not None and self.state == "RL_RUNNING":
+                    next_obs, next_info, step_cnt = self._actor.step_once(obs_at=t0 + dt)
+                    self._rl_step = step_cnt
+                    self._latest_state_deg = next_info["raw_state"].tolist()
+                    self._update_frames(next_info["raw_display"])
+                    if step_cnt >= self._rl_max_steps:
+                        self._env.robot.reset_filter()
+                        self._set_state("AWAITING_JUDGMENT", event=f"Reached max steps ({step_cnt}) — awaiting judgment")
+                    continue
+
+                if self._env is not None and self.state in ("AWAITING_JUDGMENT", "ESTOP"):
+                    obs, info = self._env.get_obs()
+                    self._latest_state_deg = obs[STATE_KEY].numpy().tolist()
+                    self._update_frames(info["raw_display"])
+                    time.sleep(0.05)
+                    continue
+            except Exception as e:
+                self._set_state(self.state, error=f"Control loop error: {e}")
+
+            time.sleep(0.05)
+
+        self._cleanup_hardware()
+
+    def get_state(self) -> dict[str, Any]:
+        with self._state_lock:
+            state = self.state
+            last_error = self._last_error
+            last_event = self._last_event
+            joints = list(self._latest_state_deg)
+            discovered = list(self._discovered_cameras)
+            rl_step = self._rl_step
+            rl_max = self._rl_max_steps
+            rl_mode = self._rl_mode
+            rl_kind = self._rl_rollout_kind
+            demo_step = self._demo_step
+            sim_batch_remaining = self._sim_batch_remaining
+            sim_batch_target = self._sim_batch_target
+            local_rl_hist = list(self._local_rl_history[-50:])
+
+        robot_health = self._env.robot.get_health() if self._env is not None else {"connected": False, "type": self.cfg["robot"]["type"]}
+        cam_health = (
+            {k: cam.get_health() for k, cam in self._env.cameras.items()}
+            if self._env is not None
+            else {"main": {"connected": False}, "wrist": {"connected": False}}
+        )
+        teleop_health = self._teleop.get_status() if self._teleop is not None else {"connected": False}
+
+        actor_info = {
+            "connected": self._actor is not None,
+            "learner_host": self.learner_host,
+            "weight_seq": self._actor.weight_seq if self._actor is not None else 0,
+            "warmup_done": self._actor.warmup_done if self._actor is not None else False,
+            "warmup_mode": self._actor.warmup_mode if self._actor is not None else self.cfg.get("algo", {}).get("warmup_mode", "hybrid"),
+            "warmup_pure_base_episodes": self._actor.warmup_pure_base_episodes if self._actor is not None else self.cfg.get("algo", {}).get("warmup_pure_base_episodes", 3),
+            "random_action_noise_scale": self._actor.random_action_noise_scale if self._actor is not None else self.cfg.get("algo", {}).get("random_action_noise_scale", 0.04),
+            "learner_online_steps": self._actor.learner_online_steps if self._actor is not None else 0,
+            "learner_online_episodes": self._actor.learner_online_episodes if self._actor is not None else 0,
+            "learner_grad_steps": self._actor.learner_grad_steps if self._actor is not None else 0,
+            "moving_avg_sr": self._actor.moving_avg_sr if self._actor is not None else 0.0,
+            "best_ma_sr": self._actor.best_ma_sr if self._actor is not None else 0.0,
+        }
+        demo_info = {
+            "dataset_dir": str(self.dataset_dir),
+            "num_saved_episodes": self._recorder.num_saved_episodes if self._recorder is not None else 0,
+            "current_length": self._recorder.current_length if self._recorder is not None else 0,
+            "recording_step": demo_step,
+            "sim_batch_remaining": sim_batch_remaining,
+            "sim_batch_target": sim_batch_target,
+        }
+        with self._hf_lock:
+            hf_status = dict(self._hf_status)
+
+        return {
+            "mock": self.mock,
+            "state": state,
+            "estop": self._estop_event.is_set(),
+            "last_error": last_error,
+            "last_event": last_event,
+            "joints_deg": [round(x, 2) for x in joints],
+            "cameras_config": self.cfg.get("cameras", {}),
+            "discovered_cameras": discovered,
+            "health": {
+                "robot": robot_health,
+                "cameras": cam_health,
+                "teleop": teleop_health,
+            },
+            "demo": demo_info,
+            "hf_status": hf_status,
+            "actor": actor_info,
+            "rollout": {
+                "step": rl_step,
+                "max_steps": rl_max,
+                "episode_mode": rl_mode,
+                "rollout_kind": rl_kind,
+            },
+            "local_rl_history": local_rl_hist,
+        }
+
+    def shutdown(self) -> None:
+        self._stop_event.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=3.0)

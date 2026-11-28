@@ -1,0 +1,336 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>cover_real · PiPER Residual RL Control Center</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">cover_real</span>
+      <span id="role-badge" class="pill pill-info">role: standalone</span>
+      <span id="state-badge" class="pill pill-state">DISCONNECTED</span>
+    </div>
+    <div class="watchdogs">
+      <span id="wd-robot" class="wd off">PiPER CAN</span>
+      <span id="wd-main-cam" class="wd off">Main Cam</span>
+      <span id="wd-wrist-cam" class="wd off">Wrist Cam</span>
+      <span id="wd-vr" class="wd off">Pico VR</span>
+      <span id="wd-learner" class="wd off">Server Learner</span>
+    </div>
+    <div class="global-actions">
+      <button id="btn-safe-reset" class="btn btn-warn" onclick="apiPost('/api/robot/safe_reset')">Safe Reset (Home)</button>
+      <button id="btn-estop" class="btn btn-danger" onclick="apiPost('/api/robot/estop')">E-STOP</button>
+      <button id="btn-clear-estop" class="btn btn-secondary hidden" onclick="apiPost('/api/robot/clear_estop')">Clear E-STOP</button>
+    </div>
+  </header>
+
+  <div id="alert-bar" class="alert-bar">Ready</div>
+
+  <!-- Persistent Live Visuals + 7-DoF Joint Telemetry -->
+  <section id="live-monitor" class="monitor-grid">
+    <div class="cam-card">
+      <div class="card-head">
+        <span>Fixed Main Camera (InnoMaker)</span>
+        <span id="main-cam-meta" class="muted">-</span>
+      </div>
+      <img id="img-main" src="/api/video/main" alt="Main Camera" />
+    </div>
+    <div class="cam-card">
+      <div class="card-head">
+        <span>Wrist Camera (InnoMaker)</span>
+        <span id="wrist-cam-meta" class="muted">-</span>
+      </div>
+      <img id="img-wrist" src="/api/video/wrist" alt="Wrist Camera" />
+    </div>
+    <div class="telemetry-card">
+      <div class="card-head">
+        <span>PiPER 7-DoF Joint State (deg)</span>
+        <span id="vr-clutch-badge" class="muted">VR Clutch: OFF</span>
+      </div>
+      <div id="joints-grid" class="joints-grid"></div>
+      <div class="rollout-mini">
+        <div>Mode: <strong id="mini-mode">-</strong></div>
+        <div>Step: <strong id="mini-step">0 / 0</strong></div>
+        <div>Demos: <strong id="mini-demos">0</strong></div>
+        <div>Learner W-Seq: <strong id="mini-wseq">0</strong></div>
+      </div>
+      <div id="sim-task-line" class="sim-task-line hidden">
+        Sim Task: <strong id="sim-stage">-</strong> |
+        Lid: <strong id="sim-lid">-</strong> |
+        Cube in Box: <strong id="sim-cube">-</strong> |
+        Success: <strong id="sim-success">-</strong>
+      </div>
+    </div>
+  </section>
+
+  <!-- Navigation Tabs -->
+  <nav class="tabs">
+    <button class="tab active" data-tab="tab-hw">1. 하드웨어 · 센서</button>
+    <button class="tab" data-tab="tab-data">2–4. Pico VR · 수집 · HF Hub</button>
+    <button class="tab" data-tab="tab-pretrain">5–6. LaNE · Diffusion 학습</button>
+    <button class="tab" data-tab="tab-rl">7–13. Residual RL · 성공률</button>
+  </nav>
+
+  <main class="panels">
+    <!-- TAB 1: Hardware & Sensors -->
+    <section id="tab-hw" class="tab-panel active">
+      <div class="grid-2">
+        <div class="card">
+          <h3>1. PiPER &amp; InnoMaker USB 카메라 연결</h3>
+          <div class="row">
+            <button class="btn btn-primary" onclick="connectRobot()">하드웨어 전체 연결 (PiPER + Cam + VR)</button>
+            <button class="btn btn-secondary" onclick="apiPost('/api/robot/disconnect')">연결 해제</button>
+            <button class="btn btn-secondary" onclick="discoverCameras()">V4L2 카메라 스캔</button>
+          </div>
+          <div id="discovered-cams" class="list-box">스캔 버튼을 눌러 `/dev/v4l/by-path/*` 장치를 확인하세요.</div>
+        </div>
+        <div class="card">
+          <h3>카메라 포트 / 노출 고정 설정 (연결 해제 상태에서 변경)</h3>
+          <div class="form-grid">
+            <div>
+              <label>Main Camera Path/Index</label>
+              <input id="cam-main-path" type="text" placeholder="/dev/v4l/by-path/... or 0" />
+            </div>
+            <div>
+              <label>Main Exposure</label>
+              <input id="cam-main-exp" type="number" value="150" />
+            </div>
+            <div>
+              <label>Wrist Camera Path/Index</label>
+              <input id="cam-wrist-path" type="text" placeholder="/dev/v4l/by-path/... or 2" />
+            </div>
+            <div>
+              <label>Wrist Exposure</label>
+              <input id="cam-wrist-exp" type="number" value="150" />
+            </div>
+          </div>
+          <button class="btn btn-secondary" onclick="applyCameraConfig()">카메라 설정 적용</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: Pico VR Teleop, Demo Recording & HuggingFace Hub -->
+    <section id="tab-data" class="tab-panel">
+      <div class="grid-2">
+        <div class="card">
+          <h3>2–3. Pico VR 텔레오퍼레이션 &amp; 에피소드 수집</h3>
+          <p class="muted">Pico 조작: Grip(&gt;0.9) 클러치 이동 · Trigger 그리퍼 · 우측 스틱 →(시작/저장) · ←(폐기)</p>
+          <div class="row">
+            <button class="btn btn-primary" onclick="apiPost('/api/robot/teleop_start')">자유 텔레옵 시작</button>
+            <button class="btn btn-secondary" onclick="apiPost('/api/robot/teleop_stop')">텔레옵 정지</button>
+          </div>
+          <hr />
+          <div class="row">
+            <button class="btn btn-success" onclick="apiPost('/api/robot/demo_start')">녹화 시작 (Rec)</button>
+            <button class="btn btn-primary" onclick="apiPost('/api/robot/demo_save')">저장 &amp; Safe Reset</button>
+            <button class="btn btn-warn" onclick="apiPost('/api/robot/demo_discard')">현재 녹화 폐기</button>
+            <button class="btn btn-danger" onclick="apiPost('/api/robot/demo_delete_last')">마지막 삭제</button>
+          </div>
+          <div class="stat-row">
+            <div>저장 경로: <code id="demo-dir">-</code></div>
+            <div>저장된 에피소드: <strong id="demo-saved">0</strong></div>
+            <div>현재 녹화 스텝: <strong id="demo-steps">0</strong></div>
+          </div>
+          <div id="sim-batch-box" class="sim-batch-box hidden">
+            <hr />
+            <div class="row">
+              <label for="sim-batch-count" style="margin:0">Sim Expert 자동 수집 에피소드 수:</label>
+              <input id="sim-batch-count" type="number" min="1" max="200" value="10" style="width:90px" />
+              <button class="btn btn-primary" onclick="startSimBatchDemo()">Sim Expert 배치 수집</button>
+              <span id="sim-batch-status" class="muted"></span>
+            </div>
+          </div>
+        </div>
+        <div class="card">
+          <h3>4. HuggingFace Hub 데이터셋 동기화</h3>
+          <div class="form-grid">
+            <div>
+              <label>HF Dataset Repo ID (e.g. user/piper_task)</label>
+              <input id="hf-repo-id" type="text" placeholder="username/piper_task" />
+            </div>
+            <div>
+              <label>HF Token (선택, 로그인되어 있으면 비움)</label>
+              <input id="hf-token" type="password" placeholder="hf_..." />
+            </div>
+          </div>
+          <label class="checkbox-inline"><input id="hf-private" type="checkbox" /> Private Repository</label>
+          <div class="row">
+            <button class="btn btn-primary" onclick="hfUpload()">Robot PC → HF Hub 업로드</button>
+            <button class="btn btn-secondary" onclick="hfDownload()">HF Hub → Server PC 다운로드</button>
+          </div>
+          <div id="hf-status-box" class="list-box">대기 중</div>
+          <div id="server-artifacts-box" class="list-box">Server PC 데이터/체크포인트 상태 로딩 중...</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: LaNE & Diffusion Policy Training -->
+    <section id="tab-pretrain" class="tab-panel">
+      <div class="grid-2">
+        <div class="card">
+          <h3>5. LaNE Visual Encoder 학습 (Server PC)</h3>
+          <div class="form-grid">
+            <div>
+              <label>E2C Mode</label>
+              <select id="lane-mode">
+                <option value="decoupled">decoupled (Main + Wrist 분리)</option>
+                <option value="unified">unified (768D 통합)</option>
+              </select>
+            </div>
+            <div>
+              <label>Latent z_dim</label>
+              <input id="lane-zdim" type="number" value="8" />
+            </div>
+            <div>
+              <label>Epochs</label>
+              <input id="lane-epochs" type="number" value="500" />
+            </div>
+          </div>
+          <div class="row">
+            <button class="btn btn-primary" onclick="startLaneTrain()">LaNE E2C 학습 시작</button>
+            <button class="btn btn-danger" onclick="apiPost('/api/compute/job_stop')">작업 중지</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>6. Base Diffusion Policy 학습 (Server PC)</h3>
+          <div class="form-grid">
+            <div>
+              <label>Training Steps</label>
+              <input id="bc-steps" type="number" value="50000" />
+            </div>
+            <div>
+              <label>Batch Size</label>
+              <input id="bc-batch" type="number" value="64" />
+            </div>
+          </div>
+          <div class="row">
+            <button class="btn btn-primary" onclick="startBcTrain()">Diffusion Policy 학습 시작</button>
+            <button class="btn btn-danger" onclick="apiPost('/api/compute/job_stop')">작업 중지</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card mt-12">
+        <div class="card-head">
+          <span>학습 진행 상태 &amp; 로그</span>
+          <span id="job-progress-text" class="muted">Idle</span>
+        </div>
+        <div class="progress-track"><div id="job-progress-bar" class="progress-fill"></div></div>
+        <pre id="job-logs" class="log-box"></pre>
+      </div>
+    </section>
+
+    <!-- TAB 4: Residual RL + Warmup + Human Judgment + Moving Average SR -->
+    <section id="tab-rl" class="tab-panel">
+      <div class="grid-2">
+        <!-- Learner Control -->
+        <div class="card">
+          <h3>8–9, 12. Server PC Learner &amp; Online Buffer Warmup</h3>
+          <div class="form-grid">
+            <div>
+              <label>Warmup 전략 (12번)</label>
+              <select id="rl-warmup-mode">
+                <option value="hybrid">W1: Hybrid (순수 Base 측정 → 미세노이즈)</option>
+                <option value="noisy_base">W2: Noisy Base (ResFiT 표준 Base+노이즈)</option>
+                <option value="pure_base">W3: Pure Base (무노이즈 Base만 수집)</option>
+              </select>
+            </div>
+            <div>
+              <label>W1 순수 Base 에피소드 수</label>
+              <input id="rl-pure-eps" type="number" value="3" />
+            </div>
+            <div>
+              <label>Warmup Noise Scale</label>
+              <input id="rl-noise-scale" type="number" step="0.01" value="0.04" />
+            </div>
+            <div>
+              <label>learning_starts (steps)</label>
+              <input id="rl-learning-starts" type="number" value="900" />
+            </div>
+            <div>
+              <label>Target UTD Ratio</label>
+              <input id="rl-utd" type="number" step="0.5" value="4.0" />
+            </div>
+            <div>
+              <label>LaNE E2C Mode</label>
+              <select id="rl-e2c-mode">
+                <option value="decoupled">decoupled</option>
+                <option value="unified">unified</option>
+              </select>
+            </div>
+            <div>
+              <label>이동 평균 Window (13번)</label>
+              <input id="rl-ma-window" type="number" value="10" />
+            </div>
+          </div>
+          <label class="checkbox-inline"><input id="rl-resume" type="checkbox" checked /> 기존 Online Buffer &amp; 체크포인트 이어서 학습 (--resume)</label>
+          <div class="row">
+            <button class="btn btn-primary" onclick="startLearner()">Learner 시작</button>
+            <button class="btn btn-danger" onclick="apiPost('/api/compute/learner_stop')">Learner 중지</button>
+            <button class="btn btn-secondary" onclick="applyLiveWarmup(false)">실행 중 Warmup 옵션 반영</button>
+            <button class="btn btn-warn" onclick="applyLiveWarmup(true)">Warmup 즉시 종료 → RL 시작</button>
+          </div>
+        </div>
+
+        <!-- Actor & Human Judgment State Machine -->
+        <div class="card">
+          <h3>7, 10–11. Robot PC Actor &amp; 사람 성공/실패 판정</h3>
+          <div class="row">
+            <input id="rl-learner-host" type="text" placeholder="Server IP (예: 127.0.0.1)" style="max-width:200px" />
+            <button class="btn btn-primary" onclick="connectActorToLearner()">Actor ↔ Learner 연결</button>
+          </div>
+          <hr />
+          <div class="row">
+            <button class="btn btn-success" onclick="startRollout('train')">▶ Train 에피소드 시작 (RL/Warmup)</button>
+            <button class="btn btn-secondary" onclick="startRollout('eval')">Eval 시작 (노이즈 0)</button>
+            <button class="btn btn-secondary" onclick="startRollout('base_eval')">Base-Only Eval</button>
+          </div>
+          <div class="judge-panel">
+            <button class="btn btn-judge btn-success" onclick="judgeEpisode('success')">✓ 성공 (+1.0) [S]</button>
+            <button class="btn btn-judge btn-danger" onclick="judgeEpisode('failed')">✗ 실패 (0.0) [F]</button>
+            <button class="btn btn-judge btn-warn" onclick="judgeEpisode('discarded')">↺ 폐기 (Discard) [X]</button>
+            <button class="btn btn-secondary" onclick="apiPost('/api/robot/rl_stop_to_judge')">정지 → 판정대기</button>
+          </div>
+          <p class="muted">가중치는 에피소드 종료/리셋 경계(`IDLE_READY`)에서만 무지연 스왑됩니다 (ResFiT + AgentLace 하이브리드).</p>
+        </div>
+      </div>
+
+      <!-- KPIs & Real-time Moving Average Chart -->
+      <div class="kpi-grid mt-12">
+        <div class="kpi"><span class="k-label">이동평균 성공률 (MA-W)</span><strong id="kpi-ma-w">0%</strong></div>
+        <div class="kpi"><span class="k-label">이동평균 성공률 (MA-20)</span><strong id="kpi-ma-20">0%</strong></div>
+        <div class="kpi"><span class="k-label">Base Policy 기준 성공률</span><strong id="kpi-base-sr">0%</strong></div>
+        <div class="kpi"><span class="k-label">Eval 성공률</span><strong id="kpi-eval-sr">0%</strong></div>
+        <div class="kpi"><span class="k-label">Best MA (best_actor.pt)</span><strong id="kpi-best-sr">0%</strong></div>
+        <div class="kpi"><span class="k-label">Online / Grad Steps</span><strong id="kpi-steps">0 / 0</strong></div>
+        <div class="kpi"><span class="k-label">Critic / Actor Loss</span><strong id="kpi-losses">- / -</strong></div>
+        <div class="kpi"><span class="k-label">Warmup 진행률</span><strong id="kpi-warmup">0%</strong></div>
+      </div>
+
+      <div class="grid-2 mt-12">
+        <div class="card">
+          <h3>13. 실시간 이동 평균 성공률 추이</h3>
+          <canvas id="sr-chart" width="600" height="220"></canvas>
+        </div>
+        <div class="card">
+          <h3>최근 에피소드 판정 이력</h3>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>#</th><th>Mode</th><th>Outcome</th><th>Steps</th><th>MA-W</th><th>Grad</th></tr>
+              </thead>
+              <tbody id="ep-history-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

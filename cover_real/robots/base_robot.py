@@ -1,14 +1,15 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from typing import Any
 import numpy as np
 
 
 class BaseRobot(ABC):
-    """Unified hardware interface for AgileX single-arm robots."""
+    """Unified hardware interface for single-arm AgileX PiPER."""
 
     ACTION_DIM: int = 7
-    IDLE_GRIPPER_DEG: float = 70.0
+    IDLE_GRIPPER_DEG: float = 101.4
 
     @abstractmethod
     def connect(self) -> None:
@@ -20,7 +21,7 @@ class BaseRobot(ABC):
 
     @abstractmethod
     def get_state(self) -> np.ndarray:
-        """Return (ACTION_DIM,) float32 [joint_1..joint_N, gripper] in degrees."""
+        """Return (ACTION_DIM,) float32 [joint_1..joint_6, gripper] in degrees."""
         pass
 
     @abstractmethod
@@ -33,6 +34,18 @@ class BaseRobot(ABC):
     def move_to_eval_pose(self, duration: float = 4.0) -> None:
         pass
 
+    def safe_reset_pose(self, open_gripper_first: bool = True, duration: float = 4.0) -> None:
+        """Return arm safely to eval_init (opening gripper first if supported)."""
+        del open_gripper_first
+        self.move_to_eval_pose(duration=duration)
+
     @abstractmethod
     def is_connected(self) -> bool:
         pass
+
+    def get_health(self) -> dict[str, Any]:
+        return {
+            "connected": self.is_connected(),
+            "type": self.__class__.__name__,
+            "action_dim": self.ACTION_DIM,
+        }

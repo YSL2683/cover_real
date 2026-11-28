@@ -22,7 +22,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /workspace
 
-# Install PyTorch + TorchVision cu128 wheels first (Blackwell sm_120 + Ampere/Ada/Turing compatible)
 RUN python3 -m pip install --upgrade pip setuptools wheel && \
     python3 -m pip install --index-url https://download.pytorch.org/whl/cu128 torch torchvision
 
@@ -34,32 +33,31 @@ COPY scripts ./scripts
 RUN python3 -m pip install -e .
 
 # ---------------------------------------------------------------------------
-# Target 1: Server PC (Demo Data Server, BC Training, E2C Pretraining, RL Learner)
+# Target 1: Server PC (HF Hub Download, LaNE E2C, Diffusion BC, RL Learner & Web GUI)
 # ---------------------------------------------------------------------------
 FROM base AS learner
 
 RUN python3 -m pip install -e ".[logging,dev]"
 
-CMD ["python3", "scripts/4_run_learner.py", "--config", "configs/piper_default.yaml"]
+CMD ["python3", "scripts/run_web_gui.py", "--role", "server", "--config", "configs/piper_pico_vr.yaml"]
 
 # ---------------------------------------------------------------------------
-# Target 2: Robot PC (InnoMaker V4L2 USB Cameras, SocketCAN AgileX SDKs, Stateless Actor & Teleop)
+# Target 2: Robot PC (InnoMaker V4L2 USB Cameras, SocketCAN PiPER, Pico VR Teleop, RL Actor & Web GUI)
 # ---------------------------------------------------------------------------
 FROM base AS actor
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    cmake \
     can-utils \
     iproute2 \
     v4l-utils \
     usbutils \
-    libsm6 \
-    libxext6 \
-    libxrender1 \
-    libxcb1 \
-    libx11-6 \
-    libx11-xcb1 \
+    libosmesa6 \
+    libegl1 \
+    libglfw3 \
     && rm -rf /var/lib/apt/lists/*
 
-RUN python3 -m pip install python-can -e ".[piper,nero]"
+RUN python3 -m pip install pybind11 python-can "mujoco>=3.1" -e ".[piper,sim]"
 
-CMD ["python3", "scripts/5_run_actor.py", "--config", "configs/piper_default.yaml", "--server-host", "127.0.0.1"]
+CMD ["python3", "scripts/run_web_gui.py", "--role", "robot", "--config", "configs/piper_pico_vr.yaml"]

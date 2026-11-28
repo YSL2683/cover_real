@@ -1,151 +1,345 @@
-# `cover_real`: Decoupled Real-Robot Residual Off-Policy RL with LaNE Visual PBRS
+# `cover_real`: 2-PC Docker 기반 PiPER + InnoMaker + Pico VR Residual RL 프레임워크
 
-**`cover_real`** 은 시연 기반 기저 정책(Diffusion Policy / ACT) 위에 **LaNE 시각 잠재 공간 밀집 보상(PBRS)** 과 **Off-Policy Residual TD3(REDQ 앙상블)** 를 결합하여, **단일 PC** 또는 **2-PC 분산 환경(고성능 학습 서버 + 저사양 로봇 제어 PC)** 및 **Docker**에서 안전하고 빠르게 실로봇 온라인 파인튜닝을 수행하는 자체 완결형 프레임워크입니다.
+**`cover_real`** 은 단일 **AgileX PiPER (7D `deg`) + 듀얼 InnoMaker USB UVC 카메라(`main` fixed, `wrist` eye-in-hand) + Pico VR (`PiperXRTeleop`)** 환경에서 **Diffusion Policy + LaNE(`decoupled`/`unified`) + Residual TD3(`QAgent`)** 를 수행하는 자체 완결형 실로봇 강화학습 프레임워크입니다.
 
-하드웨어 계층은 [SEOULTECH-MoAI-Lab/manipulation_pipeline](https://github.com/SEOULTECH-MoAI-Lab/manipulation_pipeline)의 검증된 **AgileX PiPER (`piper_sdk`)** 및 **AgileX Nero (`pyAgxArm` `v112`)** 제어·보간 계층과 **InnoMaker USB UVC 카메라(V4L2)** 구성을 기반으로 구축되었습니다.
-
----
-
-## 핵심 아키텍처 특징
-
-1. **HIL-SERL / `agentlace` 기반 Dual-Channel ZeroMQ + LZ4 비동기 통신 (1-PC & 2-PC 공통)**
-   - **제어 지터(jitter) 0ms 보장 (`scripts/5_run_actor.py`):** 로봇 제어 스레드에서는 소켓 송수신이나 직렬화/압축을 일절 수행하지 않습니다.
-   - **Channel 1 — 비동기 청크 스트리밍 & RPC (`ZMQ ROUTER/REQ`, 기본 포트 `6120`):** 에피소드 도중 `stream_chunk_size`(기본 20스텝)마다 백그라운드 전용 스레드가 **LZ4 고속 프레임 압축 + 0-RTT SHA256 HMAC**으로 데이터를 분할 전송(`episode_chunk`)하고, 종료 시 꼬리 스텝만 `episode_commit`으로 확정합니다(`x` 폐기 시 `episode_abort`로 즉시 드롭). 시작 시 `get_bootstrap` RPC로 무상태(Stateless) 로봇 PC 부트스트랩을 수행합니다.
-   - **Channel 2 — 비차단 가중치 브로드캐스트 (`ZMQ PUB/SUB`, 기본 포트 `6121`):** Learner가 가중치를 갱신하면 `publish_weights`로 즉시 브로드캐스트하고, Actor 백그라운드 구독 스레드가 최신 프레임만 디코딩해 메모리에 적재합니다. 제어 루프는 `< 2µs` 메모리 포인터 스왑만으로 **에피소드 도중에도 무지연 가중치 핫스왑(`sync_weights_in_episode`)** 을 수행합니다.
-   - **HIL-SERL 실시간 인간 개입 (`--hil-teleop`, `i` 키 토글):** 롤아웃 도중 오퍼레이터가 개입해 교정한 전이는 `online_rb`뿐 아니라 전용 **`intvn_rb`(`intvn_data_store`)** 에도 자동 라우팅되어 RLPD 우선 샘플링에 반영됩니다.
-2. **단일 팔 + 듀얼 InnoMaker USB UVC 카메라 표준 규격**
-   - **지원 로봇:**
-     - **AgileX PiPER (`piper_sdk`):** 6축 + 그리퍼 (`7D`, 단위: `deg`), 180Hz 3차 `TrajectoryStitcher` 보간, **Pico VR 단일팔 6-DoF IK (`PiperXRTeleop`, `configs/piper_pico_vr.yaml`)** 및 `PiperLeader` 마스터 팔 텔레오퍼레이션 모두 지원
-     - **AgileX Nero (`pyAgxArm` `v112`):** 7축 + 그리퍼 (`8D`, 단위: `deg`), 180Hz 5차 웨이포인트 보간 + 안전 복귀 경유점(`recovery_waypoints`), 단일 팔 XR IK(`placo`) 텔레오퍼레이션
-   - **기본 카메라 (`type: innomaker`, `observation.images.main`, `observation.images.wrist`):**
-     - Linux `CAP_V4L2` + `MJPG` 저지연(`BUFFERSIZE=1`) 비동기 스레드 캡처 및 `128×128` RGB 자동 변환
-     - `/dev/v4l/by-path/*-video-index0` USB 물리 포트 경로 지원으로 재부팅 시 동일 모델 카메라 간 인덱스 뒤바뀜 원천 방지
-     - 수동 노출(`auto_exposure: false`, `exposure`) 및 수동 화이트밸런스(`auto_wb: false`, `wb_temperature`) 고정으로 DINOv2 / LaNE PBRS 임베딩 일관성 유지
-     - (`OrbbecCamera`, `RealSenseCamera`도 선택 지원)
-3. **실로봇 안전장치**
-   - 스텝당 최대 관절 변위 클램핑(`max_step_delta_deg`) + 관절 가동범위 클램핑(`joint_limits_*_deg`)
-   - 안전 클램핑 후 **실제 인가된 행동(`executed_action`)** 을 역정규화하여 리플레이 버퍼에 기록
-   - 오퍼레이터 즉시 폐기(`x` 키): 비정상 에피소드는 Actor 메모리에서 즉시 폐기되어 온라인 버퍼를 오염시키지 않음
+기본 운용 방식은 **2-PC Docker Compose (학습용 Server PC + 제어용 Robot PC)** 이며, Robot PC의 통합 **Web GUI (`http://<ROBOT_PC_IP>:8080`)** 브라우저 화면 하나에서 1~13단계 전체 파이프라인을 제어·모니터링합니다.
 
 ---
 
-## InnoMaker USB 카메라 포트 확인 및 노출 고정 (`check_cameras.py`)
+## 1. 2-PC Docker 아키텍처 & 네트워크 구조
 
-동일한 InnoMaker USB 카메라 2대를 연결할 경우 `/dev/video0`, `/dev/video2` 번호가 재부팅마다 바뀔 수 있으므로, 먼저 아래 스크립트로 물리 USB 포트 고정 경로(`/dev/v4l/by-path/...`)를 확인해 `configs/piper_default.yaml` (또는 `nero_default.yaml`)의 `index_or_path`에 기입합니다.
+```text
+┌──────────────────────────────────────────────────────────┐        LAN (TCP 8080, 6120, 6121)        ┌──────────────────────────────────────────────────────────┐
+│                 Robot PC (Docker: web-robot)             │ ◄─────────────────────────────────────────► │                 Server PC (Docker: web-server)           │
+│                                                          │                                             │                                                          │
+│  • PiPER SocketCAN (`can_slave`, 180Hz 보간)             │  1) HTTP Proxy (:8080)                      │  • HF Hub 데이터셋 다운로드 (`data/<task>/`)             │
+│  • InnoMaker USB 카메라 2대 (`/dev/v4l/by-path/*`)       │     `/api/compute/*` 원격 제어/로그/상태     │  • LaNE E2C 사전학습 (`decoupled` / `unified`)           │
+│  • Pico VR (`XRoboToolkit-PC-Service` 호스트 브리지)     │  2) ZMQ ROUTER/REQ (:6120)                  │  • Base Diffusion Policy 학습 (`bc_policy.pt`)           │
+│  • 데모 수집 (`data/<task>/`) → HF Hub 업로드            │     `get_bootstrap`, 에피소드 LZ4 전송       │  • RL Learner 비동기 학습 (`online_rb` + `offline_rb`)   │
+│  • Stateless RL Actor (에피소드 경계 가중치 동기화)      │  3) ZMQ PUB/SUB (:6121)                     │  • `--resume` 영속화 & `best_actor.pt` 자동 저장         │
+│  • 통합 Web GUI (`http://<ROBOT_PC_IP>:8080`)            │     주기적 Actor 가중치 브로드캐스트         │                                                          │
+└──────────────────────────────────────────────────────────┘                                             └──────────────────────────────────────────────────────────┘
+```
 
+| 포트 | 용도 | 열어두어야 할 PC |
+| :---: | :--- | :--- |
+| **TCP `8080`** | Robot Web GUI 및 Server PC Compute 프록시 (`WEB_PORT` / `SERVER_WEB_PORT`) | Server PC (필수), Robot PC |
+| **TCP `6120`** | ZMQ `ROUTER/REQ` (Actor 부트스트랩, 에피소드 LZ4 전송, Warmup/상태 RPC) | Server PC (필수) |
+| **TCP `6121`** | ZMQ `PUB/SUB` (Learner → Actor 가중치 비차단 브로드캐스트) | Server PC (필수) |
+
+---
+
+## 2. 사전 환경 설치 (Server PC & Robot PC 공통)
+
+양쪽 PC 모두 **Ubuntu 22.04 / 24.04** 및 **NVIDIA GPU 드라이버**가 설치되어 있어야 합니다.
+
+### 2.1 NVIDIA 드라이버 및 Docker Engine + Docker Compose v2 설치
 ```bash
-# 연결된 모든 V4L2 USB 카메라의 by-path 경로 및 제품명 조회
-python scripts/check_cameras.py
+# 1) NVIDIA 드라이버 정상 인식 확인
+nvidia-smi
 
-# 설정 파일 기준 main / wrist 카메라 캡처 및 128x128 프리뷰 이미지 저장
-python scripts/check_cameras.py --config configs/piper_default.yaml --save-preview ./cam_preview
+# 2) Docker Engine & Compose Plugin 설치 (Ubuntu 공식 apt 저장소)
+sudo apt-get update
+sudo apt-get install -y ca-certificates curl gnupg
+sudo install -m 0755 -d /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg | sudo gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+sudo chmod a+r /etc/apt/keyrings/docker.gpg
+echo \
+  "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu \
+  $(. /etc/os-release && echo "$VERSION_CODENAME") stable" | \
+  sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+sudo apt-get update
+sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+
+# 3) sudo 없이 docker 실행 권한 부여 (적용 후 재로그인 또는 newgrp docker)
+sudo usermod -aG docker "$USER"
+newgrp docker
+```
+
+### 2.2 NVIDIA Container Toolkit 설치 (Docker GPU 패스스루)
+`Dockerfile`은 `nvidia/cuda:12.8.0-cudnn-runtime-ubuntu22.04` 및 PyTorch `cu128` 기반으로, **RTX 5090(`sm_120`)** 과 **RTX 20/30/40 시리즈**를 모두 지원합니다.
+```bash
+curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey | sudo gpg --dearmor -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg
+curl -s -L https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list | \
+  sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g' | \
+  sudo tee /etc/apt/sources.list.d/nvidia-container-toolkit.list
+sudo apt-get update
+sudo apt-get install -y nvidia-container-toolkit
+sudo nvidia-ctk runtime configure --runtime=docker
+sudo systemctl restart docker
+
+# GPU 패스스루 정상 동작 테스트
+docker run --rm --gpus all nvidia/cuda:12.8.0-base-ubuntu22.04 nvidia-smi
 ```
 
 ---
 
-## 실행 방법 A: 2-PC 분산 실행 (고성능 Server PC + 저사양 Robot PC)
+## 3. Robot PC 하드웨어 사전 세팅
 
-* **Server PC** (예: `192.168.0.10`, 대용량 GPU): `data/`, `checkpoints/`, `outputs/` 중앙 관리 및 학습 전담
-* **Robot PC** (소형 GPU, 로봇 CAN 및 InnoMaker USB 카메라 연결): 텔레오퍼레이션 수집 및 실시간 Actor 제어 전담
-
-### 1. 시연 데이터 원격 수집 (Robot PC → Server PC 직송)
+### 3.1 AgileX PiPER SocketCAN (`can_slave`) 활성화
+USB-to-CAN 어댑터를 Robot PC에 연결한 뒤 호스트에서 CAN 인터페이스를 `1 Mbps`로 올립니다(컨테이너는 `network_mode: host`이므로 호스트의 `can_slave`를 그대로 공유합니다).
 ```bash
-# [Server PC] 중앙 데이터 수신 서버 실행
-python scripts/0_run_data_server.py --config configs/piper_default.yaml --port 6120
-
-# [Robot PC - 마스터 팔 텔레옵] CAN 활성화 후 원격 녹화
-bash scripts/can_setup.sh can_master can_slave
-python scripts/1_record_demos.py --config configs/piper_default.yaml --server-host 192.168.0.10 --num-episodes 50
-
-# [Robot PC - Pico VR 단일팔 텔레옵] (Grip > 0.9 클러치, Trigger 그리퍼, 우측 스틱 -> 시작/저장, <- 폐기, Y 종료)
+# 저장소 루트에서 실행 (기본 인터페이스: can_slave, 1000000 bps)
 bash scripts/can_setup.sh can_slave
-python scripts/1_record_demos.py --config configs/piper_pico_vr.yaml --server-host 192.168.0.10 --num-episodes 50
+
+# CAN 프레임 수신 확인 (정상 시 주기적 데이터 출력, Ctrl+C로 종료)
+candump can_slave | head -n 10
+```
+> *참고:* 재부팅할 때마다 `can_slave`가 내려가므로 부팅 후 1회 실행해야 합니다. 인터페이스 이름이 `can0` 등으로 잡힌 경우 `can_slave`로 udev 이름을 맞추거나 `configs/piper_pico_vr.yaml`의 `robot.can_name`을 수정하세요.
+
+### 3.2 듀얼 InnoMaker USB UVC 카메라 포트 고정
+동일 모델 InnoMaker 카메라 2대를 연결하면 `/dev/video0`, `/dev/video2` 번호가 재부팅마다 바뀔 수 있으므로, 반드시 물리 USB 포트 경로(`/dev/v4l/by-path/*-video-index0`)로 고정합니다.
+
+1. 호스트 또는 `web-robot` 컨테이너에서 카메라 목록을 스캔합니다:
+```bash
+# Docker 이미지 빌드 후 컨테이너에서 카메라 스캔
+docker compose --profile robot-web build
+docker compose --profile robot-web run --rm web-robot \
+  python3 scripts/check_cameras.py
+```
+2. 출력된 `/dev/v4l/by-path/pci-...-video-index0` 경로를 확인해 `configs/piper_pico_vr.yaml`의 `cameras.main.index_or_path`와 `cameras.wrist.index_or_path`에 각각 입력합니다.
+   - `auto_exposure: false`, `exposure: 150`, `auto_wb: false`, `wb_temperature: 4600` 설정이 기본 적용되어 DINOv2 / LaNE PBRS 임베딩의 조명 일관성을 유지합니다.
+   - 필요 시 `rotation` (`0`, `90`, `180`, `270`)을 조정한 뒤 아래 명령으로 `128×128` 프리뷰 이미지를 확인합니다:
+```bash
+docker compose --profile robot-web run --rm web-robot \
+  python3 scripts/check_cameras.py --config configs/piper_pico_vr.yaml --save-preview /tmp/cam_preview
 ```
 
-### 2. 기저 BC 정책 및 LaNE E2C 사전학습 (Server PC)
+### 3.3 Pico VR (`XRoboToolkit-PC-Service` + `xrobotoolkit_sdk`) 세팅
+Pico VR 텔레오퍼레이션은 **Robot PC 호스트에서 실행되는 PC Service**와 **컨테이너 내부 Python 바인딩(`xrobotoolkit_sdk`)** 이 `network_mode: host`를 통해 통신합니다.
+
+1. **Robot PC 호스트에 `XRoboToolkit-PC-Service` 설치 및 실행:**
+   - [XR-Robotics/XRoboToolkit-PC-Service](https://github.com/XR-Robotics/XRoboToolkit-PC-Service) 릴리스에서 Ubuntu 버전에 맞는 `.deb` 설치 후 서비스 프로세스를 실행합니다:
+   ```bash
+   sudo dpkg -i XRoboToolkit-PC-Service_*_amd64.deb
+   sudo apt-get install -f
+
+   # 백그라운드/별도 터미널에서 PC Service 상시 실행
+   cd /opt/apps/roboticsservice
+   export LD_LIBRARY_PATH=/opt/apps/roboticsservice:/opt/apps/roboticsservice/lib:/opt/apps/roboticsservice/SDK/x64
+   export QT_PLUGIN_PATH=/opt/apps/roboticsservice/plugins
+   export QT_QML_PATH=/opt/apps/roboticsservice/qml
+   ./RoboticsServiceProcess
+   ```
+2. **PICO 헤드셋 연결:**
+   - PICO 헤드셋과 Robot PC를 **동일 Wi-Fi / LAN 네트워크**에 연결합니다.
+   - PICO 내 `XRoboToolkit` 앱에서 Robot PC의 LAN IP를 입력하고 연결 상태가 `WORKING`인지 확인합니다.
+3. **Docker 컨테이너에 `xrobotoolkit_sdk` 설치 및 이미지 커밋:**
+   - `cover-real:actor` 이미지에는 `cmake`, `build-essential`, `pybind11`이 이미 포함되어 있습니다. 아래와 같이 `XRoboToolkit-PC-Service-Pybind`를 빌드한 뒤 이미지에 반영하면 `docker compose up` 시마다 유지됩니다:
+   ```bash
+   # (호스트에서 바인딩 소스 클론 후 컨테이너 내에서 설치 -> cover-real:actor 이미지로 저장)
+   git clone https://github.com/XR-Robotics/XRoboToolkit-PC-Service-Pybind.git /tmp/xrt_pybind
+   docker run -it --name xrt_builder \
+     -v /tmp/xrt_pybind:/tmp/xrt_pybind \
+     cover-real:actor \
+     bash -c "cd /tmp/xrt_pybind && python3 setup.py install && python3 -c 'import xrobotoolkit_sdk; print(\"xrt OK\")'"
+   docker commit xrt_builder cover-real:actor
+   docker rm xrt_builder
+   ```
+   > 이후 `docker compose --profile robot-web up --no-build`로 실행하면 커밋된 `cover-real:actor` 이미지가 그대로 사용됩니다.
+
+---
+
+## 4. 저장소 설정, `.env` 작성 및 방화벽 개방
+
+**Server PC**와 **Robot PC** 양쪽 모두에서 아래 순서로 준비합니다.
+
+### 4.1 저장소 클론 및 볼륨 디렉터리 생성
+```bash
+git clone <YOUR_REPO_URL> cover_real
+cd cover_real
+
+# Docker가 root 소유 폴더를 자동 생성하지 않도록 미리 생성
+mkdir -p data checkpoints outputs ~/.cache/torch ~/.cache/huggingface
+```
+
+### 4.2 `.env` 파일 작성 (`cp .env.example .env`)
+* **Server PC (예: IP `192.168.0.10`) `.env`:**
+  ```dotenv
+  CONFIG=configs/piper_pico_vr.yaml
+  SERVER_HOST=192.168.0.10
+  WEB_PORT=8080
+  SERVER_WEB_PORT=8080
+  IPC_PORT=6120
+  HF_TOKEN=hf_xxxxxxxxxxxxxxxxxxxxxxxxxxxx
+  WANDB_API_KEY=
+  ```
+* **Robot PC `.env`:**
+  ```dotenv
+  CONFIG=configs/piper_pico_vr.yaml
+  # 반드시 Server PC의 실제 LAN IP 입력 (Web 프록시와 ZMQ Actor가 모두 이 주소를 사용)
+  SERVER_HOST=192.168.0.10
+  WEB_PORT=8080
+  SERVER_WEB_PORT=8080
+  IPC_PORT=6120
+  HF_TOKEN=hf_xxxxxxxxxxxxxxxxxxxxxxxxxxxx
+  ```
+
+### 4.3 `configs/piper_pico_vr.yaml` 주요 설정 확인
+* **소형 GPU Robot PC (RTX 2060 / 3060 등 6~8GB VRAM):** `fp16_base: true` 권장 (Diffusion Base Policy를 FP16으로 추론)
+* **HuggingFace 기본 저장소:** `hf.repo_id: "<username>/<dataset_name>"` 미리 입력해 두면 Web GUI에 자동 채워짐
+* **카메라 경로:** 3.2단계에서 확인한 `/dev/v4l/by-path/...` 입력
+* **그리퍼 방향:** `piper_pico_vr.yaml` 기본값 `gripper_mode: direct`, `idle_gripper_deg: 101.4`, `gripper_open_pos: 101.4`, `gripper_close_pos: 0.0`
+
+### 4.4 Server PC 방화벽 개방 및 네트워크 확인
+```bash
+# [Server PC] UFW 사용 시 3개 포트 허용
+sudo ufw allow 8080/tcp
+sudo ufw allow 6120/tcp
+sudo ufw allow 6121/tcp
+
+# [Robot PC] Server PC 연결 확인
+ping -c 3 192.168.0.10
+```
+
+---
+
+## 5. 2-PC Docker 기본 실행 방법
+
+### 5.1 Server PC 기동 (`web-server`)
+```bash
+cd cover_real
+docker compose --profile server-web up -d --build
+
+# 실시간 로그 확인
+docker compose --profile server-web logs -f web-server
+```
+
+### 5.2 Robot PC 기동 (`web-robot`)
+```bash
+# 1) CAN 활성화 및 호스트 Pico PC Service 실행 확인
+bash scripts/can_setup.sh can_slave
+
+# 2) Robot Web GUI 컨테이너 시작 (`--no-build`: 3.3에서 xrobotoolkit_sdk를 커밋한 경우)
+cd cover_real
+docker compose --profile robot-web up --build
+```
+
+### 5.3 Web GUI 접속
+* Robot PC(또는 동일 LAN의 노트북) 브라우저에서 **`http://<ROBOT_PC_IP>:8080`** (로컬이면 `http://localhost:8080`)에 접속합니다.
+* Robot PC Web GUI가 `/api/compute/*` 요청을 Server PC(`http://${SERVER_HOST}:${SERVER_WEB_PORT}`)로 자동 프록시하므로, **단일 브라우저 창에서 1~13단계 전체를 제어**할 수 있습니다.
+
+### 5.4 하드웨어 없이 UI/파이프라인 동작 테스트 (`--mock` 드라이런)
 ```bash
 # [Server PC]
-python scripts/2_train_bc.py --config configs/piper_default.yaml
-python scripts/3_train_e2c.py --config configs/piper_default.yaml
+docker compose --profile server-web up -d --build
+
+# [Robot PC] --mock 플래그로 가상 PiPER/InnoMaker/PicoVR 연결 테스트
+docker compose --profile robot-web run --rm --service-ports web-robot \
+  python3 scripts/run_web_gui.py --role robot --config configs/piper_pico_vr.yaml \
+  --port 8080 --server-url http://${SERVER_HOST}:8080 --learner-host ${SERVER_HOST} --mock
 ```
 
-### 3. 실시간 분산 Residual RL 파인튜닝 (Server PC + Stateless Robot PC)
-```bash
-# [Server PC] Learner 실행 (0.0.0.0:6120 바인딩)
-python scripts/4_run_learner.py --config configs/piper_default.yaml --wandb-project cover_real
+### 5.5 MuJoCo 풀스택 시뮬레이션 사전 검증 (Box-Lid + Cube Task)
+실로봇·카메라·Pico VR 연결 전에 **상자 뚜껑 열기 → 큐브 집어 상자 넣기 → 뚜껑 닫기** 4단계 태스크로 전체 파이프라인(데이터 수집 → HF Hub → LaNE `decoupled`/`unified` → Base Diffusion Policy → Server Learner + Robot Actor + 사람 성공/실패 판정 + 이동 평균 성공률)을 2-PC Docker에서 검증할 수 있습니다.
 
-# [Robot PC] 데이터셋/체크포인트 파일 없이 Learner로부터 자동 부트스트랩 (소형 GPU는 --fp16-base 권장)
-bash scripts/can_setup.sh can_slave
-python scripts/5_run_actor.py --config configs/piper_default.yaml --server-host 192.168.0.10 --fp16-base
+```bash
+# [Server PC] Sim 전용 설정으로 Web-Server 기동
+CONFIG=configs/piper_box_cube_sim.yaml docker compose --profile server-web up -d --build
+
+# [Robot PC] Sim 전용 설정으로 Web-Robot (MuJoCo Actor) 기동 (GPU 없으면 MUJOCO_GL=osmesa 지정)
+CONFIG=configs/piper_box_cube_sim.yaml docker compose --profile robot-web up --build
+```
+
+1. 브라우저(`http://<ROBOT_PC_IP>:8080`) → **탭 1**: `하드웨어 전체 연결` 클릭 시 공식 `agilexrobotics/agx_arm_urdf` PiPER URDF + 11개 STL 메쉬 기반 MuJoCo 환경(`sim_piper`)이 초기화됩니다 (`wrist` 카메라는 `nero_wrist-camera-mount.iam` / `camera-mount.ipt` + `ELP-USBFHD01M-L21` CAD 기준 내측 10° 기울기, 2.1 mm 광각 `fovy=76°` 적용).
+2. **탭 2**: `Sim Expert 배치 수집` 버튼으로 전문가 데모를 자동 수집하거나, CLI(`python3 scripts/collect_sim_demos.py --config configs/piper_box_cube_sim.yaml --num-episodes 10`)로 수집한 뒤 **HF Hub 업로드/다운로드**를 테스트합니다.
+3. **탭 3**: Server PC에서 **5. LaNE (`decoupled` / `unified`) 학습** 및 **6. Base Diffusion Policy 학습**을 수행합니다.
+4. **탭 4**: **Learner 시작 (Server PC)** → **Actor ↔ Learner 연결 (Robot PC)** → `Train / Eval / Base-Only Eval` 롤아웃을 실행하고 상단 모니터의 `Sim Task` 상태(뚜껑 개폐, 큐브 적재, 최종 성공 여부)를 보며 **`성공(s)` / `실패(f)` / `폐기(x)`** 판정 및 이동 평균 성공률 업데이트를 검증합니다.
+
+### 5.6 컨테이너 중지
+```bash
+# Robot PC / Server PC 각각 해당 디렉터리에서 실행
+docker compose --profile robot-web down
+docker compose --profile server-web down
 ```
 
 ---
 
-## 실행 방법 B: Docker & Docker Compose (2-PC / 1-PC 공통)
+## 6. 통합 Web GUI 사용 가이드 (1~13단계 전체 워크플로우)
 
-`Dockerfile`은 `CUDA 12.8`(`cu128`) 기반으로 구성되어 최신 **RTX 5090(`sm_120`) 서버 PC**와 **RTX 20/30/40 시리즈 로봇 PC**에서 모두 동작합니다.
+상단 바에는 항상 **프로세스 상태 배지**, **Watchdog (`PiPER CAN`, `Main Cam`, `Wrist Cam`, `Pico VR`, `Server Learner`)**, **실시간 듀얼 카메라 영상**, **7축 관절 각도**, 전역 **Safe Reset (Home)** 및 **E-STOP** 버튼이 고정 표시됩니다.
 
-### Server PC (Docker)
-```bash
-# 1) 원격 시연 수집 대기 서버
-CONFIG=configs/piper_default.yaml docker compose --profile data up --build
+### 탭 1: `1. 하드웨어 · 센서`
+1. **V4L2 카메라 스캔**으로 `/dev/v4l/by-path/*` 경로를 확인하고 필요 시 연결 해제 상태에서 노출(`exposure`)·경로를 수정합니다.
+2. **하드웨어 전체 연결 (PiPER + Cam + VR)** 클릭 시 로봇이 안전 초기자세로 이동하며 상태가 `IDLE_READY`로 전환됩니다.
 
-# 2) BC 및 LaNE E2C 학습
-CONFIG=configs/piper_default.yaml docker compose run --rm bc-train
-CONFIG=configs/piper_default.yaml docker compose run --rm e2c-train
+### 탭 2: `2–4. Pico VR · 수집 · HF Hub`
+1. **자유 텔레옵 시작 (`TELEOP_FREE`)**: Pico VR 컨트롤러로 로봇 조작감을 점검합니다.
+   | Pico VR 입력 | 동작 |
+   | :---: | :--- |
+   | **Grip (> 0.9 유지)** | 클러치 활성화 — 누른 상태에서 손 이동/회전을 6-DoF IK로 추종 |
+   | **Trigger (0.1~1.0)** | 그리퍼 열림(`101.4°`) ↔ 닫힘(`0.0°`) 비례 제어 |
+   | **우측 조이스틱 `→`** | 대기 중일 때 **녹화 시작(`DEMO_RECORDING`)** / 녹화 중일 때 **저장 & Safe Reset** |
+   | **우측 조이스틱 `←`** | 녹화 중일 때 **현재 에피소드 폐기 & Safe Reset** |
+2. 웹 버튼(**녹화 시작 / 저장 / 폐기 / 마지막 삭제**)과 Pico VR 스틱 조작을 자유롭게 병행할 수 있으며, 데이터는 Robot PC의 `./data/<task_name>/`에 저장됩니다.
+3. **HF Hub 동기화**:
+   - `HF Dataset Repo ID` 입력 후 **Robot PC → HF Hub 업로드** 클릭
+   - 업로드 완료 후 **HF Hub → Server PC 다운로드** 클릭 → 하단 `Server 데이터셋`에 에피소드·프레임 수가 표시됩니다.
 
-# 3) RL Learner 기동
-CONFIG=configs/piper_default.yaml docker compose --profile learner up --build
-```
+### 탭 3: `5–6. LaNE · Diffusion 학습` (Server PC 실행)
+1. **5. LaNE Visual Encoder 학습**: `E2C Mode`를 `decoupled` (Main + Wrist 각각 384D E2C, 기본 권장) 또는 `unified` (768D 결합 E2C)로 선택하고 `LaNE E2C 학습 시작`을 누릅니다.
+2. **6. Base Diffusion Policy 학습**: 완료 후 `Diffusion Policy 학습 시작`을 눌러 기저 정책(`checkpoints/<task>/bc_policy.pt`)을 학습합니다. 진행률 막대와 실시간 Loss 로그를 확인할 수 있습니다.
 
-### Robot PC (Docker — SocketCAN + `/dev/v4l/by-path` USB 카메라 + X11 패스스루)
-```bash
-# 호스트에서 최초 1회: CAN 인터페이스 활성화 및 X11 디스플레이 허용
-bash scripts/can_setup.sh can_master can_slave
-xhost +local:docker
-
-# 1) 시연 녹화 (대화형 키보드 조작을 위해 `docker compose run --rm` 사용)
-SERVER_HOST=192.168.0.10 CONFIG=configs/piper_default.yaml docker compose run --rm --build recorder
-
-# 2) Stateless RL Actor 기동 (단일 PC일 경우 SERVER_HOST=127.0.0.1)
-SERVER_HOST=192.168.0.10 CONFIG=configs/piper_default.yaml docker compose run --rm --build actor
-```
+### 탭 4: `7–13. Residual RL · 성공률`
+1. **Learner 시작 (Server PC)**:
+   - **Warmup 전략 (12번)** 선택:
+     - `W1: Hybrid` *(기본 권장)* — 초반 `warmup_pure_base_episodes`(기본 3회) 동안 노이즈 0 순수 Base Policy로 `baseline_sr`을 측정한 뒤, `learning_starts`까지 미세 노이즈(`±0.04`) 탐색 후 `critic_warmup_steps` 실행
+     - `W2: Noisy Base` — ResFiT 표준 (`Base + Uniform(-eps, +eps)` 수집 → Critic Warmup)
+     - `W3: Pure Base` — 전 구간 무노이즈 순수 Base Policy만 수집 → Critic Warmup
+   - 중단 후 이어서 학습할 때는 **`--resume` 체크박스**를 유지하고 `Learner 시작`을 누릅니다 (`online_episodes/*.npz`, `metrics_history.jsonl`, `agent_latest.pt` 자동 복구).
+   - 실행 도중에도 **실행 중 Warmup 옵션 반영** 또는 **Warmup 즉시 종료 → RL 시작** 버튼으로 전환할 수 있습니다.
+2. **Actor ↔ Learner 연결 (Robot PC)**:
+   - `Server IP`가 맞는지 확인 후 **Actor ↔ Learner 연결**을 누르면 Server PC로부터 Base Diffusion Policy, 정규화 통계, 초기 Actor 가중치를 자동 부트스트랩합니다.
+3. **롤아웃 실행 및 사람 성공/실패 판정 (10, 11번)**:
+   - 작업 환경을 세팅한 뒤 **Base-Only Eval** (기저 정책 기준선 확인), **▶ Train 에피소드 시작 (RL/Warmup)**, 또는 **Eval 시작 (노이즈 0)** 을 누릅니다.
+   - 상태가 `RL_RUNNING` → (최대 스텝 도달 또는 `정지 → 판정대기` 시) `AWAITING_JUDGMENT`로 전환됩니다.
+   - 롤아웃 중이나 대기 중에 **성공 (`+1.0`, 단축키 `s`)**, **실패 (`0.0`, 단축키 `f`)**, **폐기 (`Discard`, 단축키 `x`)** 중 하나를 선택합니다.
+     - `성공`/`실패` 시 전체 에피소드가 ZMQ를 통해 Server PC `online_rb`로 비동기 전송되며 로봇은 그리퍼를 먼저 연 뒤 `eval_init`으로 안전 복귀(`RESETTING` → `IDLE_READY`)합니다.
+     - 새로운 Actor 가중치는 **에피소드 경계(`IDLE_READY`)에서만** 교체되므로 롤아웃 도중 움직임이 튀지 않습니다.
+4. **이동 평균 성공률 모니터링 (13번)**:
+   - 상단 KPI(`MA-W`, `MA-20`, `Base Policy 기준 성공률`, `Eval 성공률`, `Best MA`), 실시간 **이동 평균 성공률 Canvas 차트**, 최근 에피소드 테이블이 자동 갱신되며, 최고 이동 평균 성공률 갱신 시 Server PC에 `outputs/<task>/checkpoints/best_actor.pt`가 자동 저장됩니다.
 
 ---
 
-## 실행 방법 C: 단일 PC 로컬 실행 (Conda)
+## 7. 보조 실행 방법 (Docker CLI / 로컬 Conda / 테스트)
+
+Web GUI 대신 특정 단계만 Docker CLI 또는 로컬 Python으로 실행할 수도 있습니다.
+
+```bash
+# [Server PC Docker CLI] 단계별 단독 실행
+docker compose --profile bc run --rm bc-train
+docker compose --profile e2c run --rm e2c-train
+docker compose --profile learner up --build
+
+# [Robot PC Docker CLI] 터미널 단축키 기반 단독 Actor 실행
+docker compose --profile actor run --rm --build actor
+
+# [Headless CPU 자동화 테스트] (로컬 Python / Learner 컨테이너)
+CUDA_VISIBLE_DEVICES="" pytest -v
+```
+
+<details>
+<summary>단일 PC 로컬 Conda 환경에서 직접 실행하는 경우</summary>
 
 ```bash
 conda create -n cover_real python=3.10 -y
 conda activate cover_real
-pip install -e ".[dev,logging]"
-pip install piper_sdk        # 또는 Nero 사용 시: pip install pyAgxArm placo
+pip install -e ".[piper,logging,dev]"
 
-bash scripts/can_setup.sh can_master can_slave
-python scripts/1_record_demos.py --config configs/piper_default.yaml --num-episodes 50
-python scripts/2_train_bc.py --config configs/piper_default.yaml
-python scripts/3_train_e2c.py --config configs/piper_default.yaml
-bash scripts/run_rl_single_pc.sh configs/piper_default.yaml
+bash scripts/can_setup.sh can_slave
+python scripts/run_web_gui.py --role standalone --config configs/piper_pico_vr.yaml
 ```
+</details>
 
 ---
 
-## RL 오퍼레이터 단축키 (`5_run_actor.py`)
+## 8. 실전 트러블슈팅 체크리스트
 
-| 상태 | 키 | 동작 |
-| :---: | :---: | :--- |
-| **IDLE** | `c` | 최신 Learner 가중치 동기화 후 **학습 에피소드** 시작 |
-| **IDLE** | `e` | 최신 Learner 가중치 동기화 후 **평가 전용 에피소드** 시작 (탐색 노이즈 0, 버퍼 미저장) |
-| **IDLE** | `q` | 안전 복귀 후 종료 |
-| **RUNNING** | `i` | **실시간 인간 개입(HIL) 토글** (`--hil-teleop` 사용 시 텔레옵 제어권 즉시 인계/해제 → `intvn_rb` 반영) |
-| **RUNNING** | `s` | **성공 종료 (`reward = +1.0`)** → `episode_commit` 확정 후 초기자세(`eval_init`) 복귀 |
-| **RUNNING** | `f` | **실패/중단 종료 (`reward = 0.0`)** → Learner로 에피소드 전송 후 초기자세 복귀 |
-| **RUNNING** | `x` | **에피소드 폐기** → Learner로 전송하지 않고 메모리에서 즉시 삭제 후 초기자세 복귀 |
-
----
-
-## 테스트 검증 (하드웨어 미연결 Headless CPU)
-
-```bash
-CUDA_VISIBLE_DEVICES="" pytest -v
-```
+| 증상 | 원인 및 해결 방법 |
+| :--- | :--- |
+| **`Failed to enable PiPER arm on can_slave`** | 호스트에서 `bash scripts/can_setup.sh can_slave` 미실행 또는 USB-CAN 케이블 미인식. `ip -details link show can_slave`로 `UP` 상태 및 `1000000` bps 확인. |
+| **재부팅 후 Main / Wrist 카메라 화면이 뒤바뀜** | `/dev/video0`, `/dev/video2` 번호 변동. `scripts/check_cameras.py`로 `/dev/v4l/by-path/*-video-index0` 경로를 조회해 `configs/piper_pico_vr.yaml`에 고정 기입. |
+| **Robot Web GUI에서 Server 상태가 미연결(`Server PC unavailable`)** | `.env`의 `SERVER_HOST` 오기입, `web-server` 미기동, 또는 Server PC 방화벽에서 `8080/tcp`, `6120/tcp`, `6121/tcp` 차단. `curl http://<SERVER_IP>:8080/api/compute/state`로 확인. |
+| **Robot PC GPU 메모리 부족 (OOM)** | `configs/piper_pico_vr.yaml`에서 `fp16_base: true`로 변경 후 `web-robot` 재시작. |
+| **Pico VR 연결 실패 (`xrobotoolkit_sdk` 오류)** | Robot PC 호스트에서 `RoboticsServiceProcess` 실행 여부 및 PICO 앱 내 `WORKING` 상태 확인. `web-robot` 서비스에 `network_mode: host` 및 3.3단계 `xrobotoolkit_sdk` 커밋 여부 확인. |
+| **실험 도중 재시작 후 기존 온라인 버퍼 유실 방지** | Web GUI 탭 4에서 **`--resume` 체크** 후 Learner 재시작 (CLI는 `scripts/4_run_learner.py --resume`). `outputs/<task>/online_episodes/`와 `checkpoints/agent_latest.pt`가 자동 복원됨. |

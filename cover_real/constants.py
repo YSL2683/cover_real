@@ -10,7 +10,8 @@ IMAGE_SIZE: tuple[int, int] = (128, 128)
 DINO_CROP_SIZE: int = 112
 RL_VIT_IMAGE_SIZE: tuple[int, int] = (84, 84)
 
+PIPER_ACTION_DIM: int = 7  # 6 joints + 1 gripper (degrees)
 ROBOT_DIMS: dict[str, int] = {
-    "piper": 7,  # 6 joints + 1 gripper (degrees)
-    "nero": 8,   # 7 joints + 1 gripper (degrees)
+    "piper": PIPER_ACTION_DIM,
+    "mock": PIPER_ACTION_DIM,
 }

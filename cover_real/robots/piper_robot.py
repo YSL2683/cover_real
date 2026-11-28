@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import threading
 import time
+from typing import Any
 
 import numpy as np
 
@@ -133,7 +134,8 @@ class PiperRobot(BaseRobot):
         disable_on_disconnect: bool = True,
         use_interpolation: bool = True,
         interpolation_freq: float = 180.0,
-        gripper_mode: str = "scaled",
+        gripper_mode: str = "direct",
+        idle_gripper_deg: float | None = None,
         vf_damping: float = 1.0,
         deadline_scale: float = 1.2,
         period_ema_alpha: float = 0.2,
@@ -150,6 +152,11 @@ class PiperRobot(BaseRobot):
         self.use_interpolation = use_interpolation
         self.interpolation_freq = interpolation_freq
         self.gripper_mode = gripper_mode
+        self.idle_gripper_deg = (
+            float(idle_gripper_deg)
+            if idle_gripper_deg is not None
+            else (101.4 if gripper_mode == "direct" else self.IDLE_GRIPPER_DEG)
+        )
         self.period_ema_alpha = period_ema_alpha
 
         self._piper = None
@@ -270,8 +277,25 @@ class PiperRobot(BaseRobot):
         time.sleep(0.05)
         self._piper.MotionCtrl_2(0x01, 0x01, 30, 0x00)
         self._piper.JointCtrl(*[int(j * 1000) for j in joints[:6]])
-        self._piper.GripperCtrl(int(self.IDLE_GRIPPER_DEG * 1000), 1000, 0x01, 0)
+        self._piper.GripperCtrl(int(self.idle_gripper_deg * 1000), 1000, 0x01, 0)
         time.sleep(duration)
+        self._piper.MotionCtrl_2(0x01, 0x01, 100, 0x00)
+
+    def safe_reset_pose(self, open_gripper_first: bool = True, duration: float = 4.0) -> None:
+        """Open gripper before returning arm joints to eval_init so held objects are released cleanly."""
+        if self._piper is None:
+            return
+        self.reset_filter()
+        time.sleep(0.05)
+        self._piper.MotionCtrl_2(0x01, 0x01, 30, 0x00)
+        if open_gripper_first:
+            self._piper.GripperCtrl(int(self.idle_gripper_deg * 1000), 1000, 0x01, 0)
+            time.sleep(0.35)
+        joints = self.eval_init if self.eval_init else self.joints_init
+        if joints is not None:
+            self._piper.JointCtrl(*[int(j * 1000) for j in joints[:6]])
+            self._piper.GripperCtrl(int(self.idle_gripper_deg * 1000), 1000, 0x01, 0)
+            time.sleep(duration)
         self._piper.MotionCtrl_2(0x01, 0x01, 100, 0x00)
 
     def get_state(self) -> np.ndarray:
@@ -339,3 +363,13 @@ class PiperRobot(BaseRobot):
 
     def is_connected(self) -> bool:
         return self._connected
+
+    def get_health(self) -> dict[str, Any]:
+        return {
+            "connected": self._connected,
+            "type": "piper",
+            "can_name": self.can_name,
+            "action_dim": self.ACTION_DIM,
+            "gripper_mode": self.gripper_mode,
+            "use_interpolation": self.use_interpolation,
+        }

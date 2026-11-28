@@ -4,12 +4,11 @@ import torch
 from tensordict import TensorDict
 from torchrl.data import LazyTensorStorage, TensorDictReplayBuffer
 
-from cover_real.constants import BASE_ACTION_KEY, IMAGE_SIZE, MAIN_CAM_KEY, STATE_KEY, WRIST_CAM_KEY
+from cover_real.constants import BASE_ACTION_KEY, IMAGE_SIZE, MAIN_CAM_KEY, PIPER_ACTION_DIM, STATE_KEY, WRIST_CAM_KEY
 from cover_real.lane import LaNERewardShaper, MLPE2C
 
 
 def _fake_dino_embed(main_u8: torch.Tensor, wrist_u8: torch.Tensor) -> torch.Tensor:
-    """Deterministic fast 768-D mock embedding (384 main + 384 wrist) for CPU unit tests."""
     b = main_u8.shape[0]
     m_mean = main_u8.float().mean(dim=(1, 2, 3), keepdim=False).unsqueeze(-1) / 255.0
     w_mean = wrist_u8.float().mean(dim=(1, 2, 3), keepdim=False).unsqueeze(-1) / 255.0
@@ -17,10 +16,10 @@ def _fake_dino_embed(main_u8: torch.Tensor, wrist_u8: torch.Tensor) -> torch.Ten
     return torch.cat([m_mean * idx, w_mean * idx], dim=1).reshape(b, 768)
 
 
-def _make_demo_rb(num_episodes: int = 2, ep_len: int = 4, action_dim: int = 8) -> TensorDictReplayBuffer:
+def _make_demo_rb(num_episodes: int = 2, ep_len: int = 4, action_dim: int = PIPER_ACTION_DIM) -> TensorDictReplayBuffer:
     total = num_episodes * ep_len
     rb = TensorDictReplayBuffer(storage=LazyTensorStorage(max_size=total), batch_size=4)
-    for ep in range(num_episodes):
+    for _ in range(num_episodes):
         for t in range(ep_len):
             done = t == (ep_len - 1)
             td = TensorDict(
@@ -61,9 +60,9 @@ def _make_demo_rb(num_episodes: int = 2, ep_len: int = 4, action_dim: int = 8) -
 
 
 def test_mlp_e2c_forward_and_loss():
-    model = MLPE2C(obs_shape=(384,), action_dim=8, z_dimension=8)
+    model = MLPE2C(obs_shape=(384,), action_dim=PIPER_ACTION_DIM, z_dimension=8)
     obs = torch.randn(6, 384)
-    act = torch.randn(6, 8)
+    act = torch.randn(6, PIPER_ACTION_DIM)
     nxt = torch.randn(6, 384)
     dkl, mse, ref_kl, pred = model(obs, act, nxt)
     loss = dkl + mse * 384 + ref_kl
@@ -73,10 +72,10 @@ def test_mlp_e2c_forward_and_loss():
 
 
 def test_lane_reward_shaper_decoupled_and_unified():
-    rb = _make_demo_rb(num_episodes=2, ep_len=4, action_dim=8)
+    rb = _make_demo_rb(num_episodes=2, ep_len=4, action_dim=PIPER_ACTION_DIM)
     shaper = LaNERewardShaper(
         device=torch.device("cpu"),
-        action_dim=8,
+        action_dim=PIPER_ACTION_DIM,
         offline_rb=rb,
         p_reward=0.1,
         action_l2_reg_weight=0.05,
@@ -90,7 +89,6 @@ def test_lane_reward_shaper_decoupled_and_unified():
 
     batch = rb.sample(4)
     orig_rew = batch["next", "reward"].clone()
-    # Add non-zero residual action (action != base_action) to trigger L2 penalty
     batch["action"] = batch["obs", BASE_ACTION_KEY] + 0.2
     stats = shaper.shape_reward(batch)
 
@@ -98,11 +96,10 @@ def test_lane_reward_shaper_decoupled_and_unified():
     assert stats["lane/action_l2_penalty"] > 0.0
     assert not torch.allclose(batch["next", "reward"], orig_rew)
 
-    # Also test unified mode + E2C update
-    rb_u = _make_demo_rb(num_episodes=2, ep_len=4, action_dim=7)
+    rb_u = _make_demo_rb(num_episodes=2, ep_len=4, action_dim=PIPER_ACTION_DIM)
     shaper_u = LaNERewardShaper(
         device=torch.device("cpu"),
-        action_dim=7,
+        action_dim=PIPER_ACTION_DIM,
         offline_rb=rb_u,
         p_reward=0.1,
         action_l2_reg_weight=0.01,

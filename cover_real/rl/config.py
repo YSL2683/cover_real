@@ -74,11 +74,14 @@ class QAgentConfig:
     target_action_noise: bool = True
 
 
+VALID_WARMUP_MODES = ("hybrid", "noisy_base", "pure_base")
+
+
 @dataclass
 class RLAlgoConfig:
     batch_size: int = 256
     buffer_size: int = 100_000
-    learning_starts: int = 500
+    learning_starts: int = 900
     critic_warmup_steps: int = 1_000
     actor_lr_warmup_steps: int = 500
     gamma: float = 0.99
@@ -87,12 +90,14 @@ class RLAlgoConfig:
     actor_update_cadence: int = 4
     offline_fraction: float = 0.5
 
-    random_action_noise_scale: float = 0.08
-    use_base_policy_for_warmup: bool = True
+    warmup_mode: str = "hybrid"  # "hybrid" (W1) | "noisy_base" (W2) | "pure_base" (W3)
+    warmup_pure_base_episodes: int = 3
+    random_action_noise_scale: float = 0.04
     stddev_max: float = 0.05
     stddev_min: float = 0.05
     stddev_step: int = 100_000
     progressive_clipping_steps: int = 0
+    moving_avg_window: int = 10
 
     reward_type: str = "reward_pbrs_no_mask_nstep_weighted_time"
     p_reward: float = 0.1
@@ -108,3 +113,7 @@ class RLAlgoConfig:
     weight_publish_interval: int = 50
     checkpoint_interval: int = 1_000
     pause_update_during_episode: bool = False
+
+    def __post_init__(self) -> None:
+        if self.warmup_mode not in VALID_WARMUP_MODES:
+            raise ValueError(f"warmup_mode must be one of {VALID_WARMUP_MODES}, got {self.warmup_mode!r}")

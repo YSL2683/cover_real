@@ -1,17 +1,14 @@
 from __future__ import annotations
 
 import hmac
-import os
 import pickle
 import queue
 import threading
 import time
 import zlib
 from collections import deque
-from pathlib import Path
 from typing import Any, Callable
 
-import torch
 import zmq
 
 try:
@@ -60,16 +57,15 @@ def unpack_payload(wire: bytes, authkey: bytes = DEFAULT_AUTHKEY) -> Any:
 
 
 def _parse_bound_endpoint(endpoint: str, fallback_host: str) -> tuple[str, int]:
-    # e.g. "tcp://0.0.0.0:6120" -> ("0.0.0.0", 6120)
     addr = endpoint.split("://", 1)[-1]
     host_part, port_str = addr.rsplit(":", 1)
     return (host_part or fallback_host), int(port_str)
 
 
 class EpisodeServer:
-    """HIL-SERL / Agentlace-inspired Dual-Socket ZeroMQ Server:
-    - Channel 1 (`port`, ZMQ ROUTER): Reliable ACKed data/chunk ingestion + stateless RPCs
-    - Channel 2 (`broadcast_port`, ZMQ PUB): Non-blocking LZ4 weight fan-out (`publish_weights`)
+    """Dual-Socket ZeroMQ Server (ResFiT + AgentLace Hybrid):
+    - Channel 1 (`port`, ZMQ ROUTER): Reliable ACKed episodic ingestion + stateless RPCs
+    - Channel 2 (`broadcast_port`, ZMQ PUB): Non-blocking LZ4 weight broadcasts (`publish_weights`)
     """
 
     def __init__(
@@ -140,7 +136,7 @@ class EpisodeServer:
         self._thread.start()
 
     def publish_weights(self, payload: dict[str, Any]) -> None:
-        """Broadcast updated Actor weights non-blockingly over ZMQ PUB (`agentlace.publish_network`)."""
+        """Broadcast updated Actor weights non-blockingly over ZMQ PUB."""
         with self._pub_lock:
             if self._pub is None:
                 return
@@ -232,9 +228,9 @@ class EpisodeServer:
 
 
 class EpisodeClient:
-    """HIL-SERL / Agentlace-inspired Dual-Socket ZeroMQ Client:
+    """Dual-Socket ZeroMQ Client:
     - Persistent Lazy-Pirate ZMQ REQ socket for synchronous RPC (`request`)
-    - Non-blocking background queue + sender thread (`QueuedDataStore` pattern) for `send`
+    - Non-blocking background queue + sender thread for episodic online buffer dispatch (`send`)
     - Background ZMQ SUB weight listener thread coalescing to newest weights (`pop_latest_weights`)
     """
 
@@ -254,18 +250,15 @@ class EpisodeClient:
         self._ctx = zmq.Context()
         self._closed = threading.Event()
 
-        # Synchronous RPC socket (Lazy-Pirate auto-recovery on timeout)
         self._rpc_lock = threading.Lock()
         self._rpc_sock: zmq.Socket | None = None
 
-        # Asynchronous background sender queue (`QueuedDataStore` pattern)
         self._q_cond = threading.Condition()
         self._send_queue: deque[tuple[dict[str, Any], bool]] = deque(maxlen=max_pending)
         self._inflight = False
         self._sender_thread = threading.Thread(target=self._sender_loop, daemon=True)
         self._sender_thread.start()
 
-        # Asynchronous ZMQ SUB latest-weight subscriber thread
         self._weights_lock = threading.Lock()
         self._latest_weights: dict[str, Any] | None = None
         self._sub_thread: threading.Thread | None = None
@@ -423,7 +416,7 @@ class EpisodeClient:
                 pass
 
     def pop_latest_weights(self) -> dict[str, Any] | None:
-        """O(1) non-blocking read of newest PUB/SUB weight broadcast (< 2us, zero network I/O)."""
+        """O(1) non-blocking read of newest PUB/SUB weight broadcast."""
         with self._weights_lock:
             w = self._latest_weights
             self._latest_weights = None
@@ -457,49 +450,3 @@ class EpisodeClient:
             self.close()
         except Exception:
             pass
-
-
-class AtomicWeightStore:
-    """Lock-free atomic weight & Learner-status exchange on local filesystem via os.replace."""
-
-    def __init__(self, path: str | Path):
-        self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._publish_seq = 0
-
-    def publish(
-        self,
-        actor_state: dict[str, dict],
-        *,
-        online_steps: int,
-        grad_steps: int,
-        warmup_done: bool,
-        seq: int | None = None,
-    ) -> None:
-        self._publish_seq = int(seq) if seq is not None else (self._publish_seq + 1)
-        tmp = self.path.with_suffix(self.path.suffix + f".tmp.{os.getpid()}")
-        prev_ns = self.path.stat().st_mtime_ns if self.path.exists() else 0
-        payload = {
-            "seq": self._publish_seq,
-            "actor_state": actor_state,
-            "online_steps": int(online_steps),
-            "grad_steps": int(grad_steps),
-            "warmup_done": bool(warmup_done),
-        }
-        torch.save(payload, tmp)
-        os.replace(tmp, self.path)
-        cur_st = self.path.stat()
-        if cur_st.st_mtime_ns <= prev_ns:
-            os.utime(self.path, ns=(cur_st.st_atime_ns, prev_ns + 1_000_000))
-
-    def maybe_load_newer(self, last_mtime_ns: int) -> tuple[dict[str, Any] | None, int]:
-        if not self.path.exists():
-            return None, last_mtime_ns
-        try:
-            st = self.path.stat()
-            if st.st_mtime_ns <= last_mtime_ns:
-                return None, last_mtime_ns
-            payload = torch.load(self.path, map_location="cpu", weights_only=False)
-            return payload, st.st_mtime_ns
-        except Exception:
-            return None, last_mtime_ns

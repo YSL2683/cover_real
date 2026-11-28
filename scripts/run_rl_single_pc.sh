@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
 # Single-PC launcher: starts 4_run_learner.py in the background and 5_run_actor.py in the foreground.
 # Usage:
-#   bash scripts/run_rl_single_pc.sh configs/piper_default.yaml
-#   bash scripts/run_rl_single_pc.sh configs/nero_default.yaml
+#   bash scripts/run_rl_single_pc.sh configs/piper_pico_vr.yaml
 set -euo pipefail
 
-CONFIG="${1:-configs/piper_default.yaml}"
+CONFIG="${1:-configs/piper_pico_vr.yaml}"
 shift || true
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -28,4 +27,4 @@ trap cleanup EXIT INT TERM
 
 sleep 2
 echo "[Launcher] Starting Actor in foreground (Config: ${CONFIG})..."
-python scripts/5_run_actor.py --config "${CONFIG}"
+python scripts/5_run_actor.py --config "${CONFIG}" --server-host 127.0.0.1

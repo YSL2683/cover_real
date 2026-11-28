@@ -10,23 +10,32 @@ x-gpu-deploy: &gpu-deploy
 
 services:
   # ===========================================================================
-  # SERVER PC SERVICES (Data management, BC/E2C pretraining, RL Learner)
+  # SERVER PC SERVICES (HF Download, LaNE E2C, Diffusion BC, RL Learner, Web GUI)
   # ===========================================================================
-  data-server:
+  web-server:
     build:
       context: .
       target: learner
     image: cover-real:learner
-    profiles: ["data"]
+    profiles: ["server-web"]
     network_mode: host
+    ipc: host
+    deploy: *gpu-deploy
+    environment:
+      - HF_TOKEN=${HF_TOKEN:-}
+      - WANDB_API_KEY=${WANDB_API_KEY:-}
     volumes:
       - ./data:/workspace/data
+      - ./checkpoints:/workspace/checkpoints
+      - ./outputs:/workspace/outputs
       - ./configs:/workspace/configs:ro
+      - ${HOME}/.cache/torch:/root/.cache/torch
+      - ${HOME}/.cache/huggingface:/root/.cache/huggingface
     command: >
-      python3 scripts/0_run_data_server.py
-      --config ${CONFIG:-configs/piper_default.yaml}
-      --host 0.0.0.0
-      --port ${IPC_PORT:-6120}
+      python3 scripts/run_web_gui.py
+      --role server
+      --config ${CONFIG:-configs/piper_pico_vr.yaml}
+      --port ${WEB_PORT:-8080}
 
   bc-train:
     build:
@@ -43,7 +52,7 @@ services:
       - ${HOME}/.cache/torch:/root/.cache/torch
     command: >
       python3 scripts/2_train_bc.py
-      --config ${CONFIG:-configs/piper_default.yaml}
+      --config ${CONFIG:-configs/piper_pico_vr.yaml}
 
   e2c-train:
     build:
@@ -60,7 +69,7 @@ services:
       - ${HOME}/.cache/torch:/root/.cache/torch
     command: >
       python3 scripts/3_train_e2c.py
-      --config ${CONFIG:-configs/piper_default.yaml}
+      --config ${CONFIG:-configs/piper_pico_vr.yaml}
 
   learner:
     build:
@@ -81,38 +90,41 @@ services:
       - ${HOME}/.cache/torch:/root/.cache/torch
     command: >
       python3 scripts/4_run_learner.py
-      --config ${CONFIG:-configs/piper_default.yaml}
+      --config ${CONFIG:-configs/piper_pico_vr.yaml}
       --host 0.0.0.0
       --port ${IPC_PORT:-6120}
 
   # ===========================================================================
-  # ROBOT PC SERVICES (SocketCAN + InnoMaker USB UVC Cameras + X11 Operator UI)
-  # Stateless: streams demos & episodes over LAN to SERVER_HOST (no local data/checkpoints needed)
+  # ROBOT PC SERVICES (SocketCAN PiPER + InnoMaker USB UVC Cameras + Pico VR + Web GUI)
   # ===========================================================================
-  recorder:
+  web-robot:
     build:
       context: .
       target: actor
     image: cover-real:actor
-    profiles: ["record"]
+    profiles: ["robot-web"]
     network_mode: host
+    ipc: host
     privileged: true
-    stdin_open: true
-    tty: true
+    deploy: *gpu-deploy
     environment:
-      - DISPLAY=${DISPLAY:-:0}
-      - QT_X11_NO_MITSHM=1
+      - HF_TOKEN=${HF_TOKEN:-}
+      - NVIDIA_DRIVER_CAPABILITIES=all
+      - MUJOCO_GL=${MUJOCO_GL:-egl}
     volumes:
       - /dev:/dev
       - /sys/class/video4linux:/sys/class/video4linux:ro
-      - /tmp/.X11-unix:/tmp/.X11-unix:rw
       - ./configs:/workspace/configs:ro
       - ./data:/workspace/data
+      - ${HOME}/.cache/torch:/root/.cache/torch
+      - ${HOME}/.cache/huggingface:/root/.cache/huggingface
     command: >
-      python3 scripts/1_record_demos.py
-      --config ${CONFIG:-configs/piper_default.yaml}
-      --server-host ${SERVER_HOST:-127.0.0.1}
-      --server-port ${IPC_PORT:-6120}
+      python3 scripts/run_web_gui.py
+      --role robot
+      --config ${CONFIG:-configs/piper_pico_vr.yaml}
+      --port ${WEB_PORT:-8080}
+      --server-url ${SERVER_URL:-http://${SERVER_HOST:-127.0.0.1}:${SERVER_WEB_PORT:-8080}}
+      --learner-host ${SERVER_HOST:-127.0.0.1}
 
   actor:
     build:
@@ -126,15 +138,14 @@ services:
     tty: true
     deploy: *gpu-deploy
     environment:
-      - DISPLAY=${DISPLAY:-:0}
-      - QT_X11_NO_MITSHM=1
+      - NVIDIA_DRIVER_CAPABILITIES=all
+      - MUJOCO_GL=${MUJOCO_GL:-egl}
     volumes:
       - /dev:/dev
       - /sys/class/video4linux:/sys/class/video4linux:ro
-      - /tmp/.X11-unix:/tmp/.X11-unix:rw
       - ./configs:/workspace/configs:ro
     command: >
       python3 scripts/5_run_actor.py
-      --config ${CONFIG:-configs/piper_default.yaml}
+      --config ${CONFIG:-configs/piper_pico_vr.yaml}
       --server-host ${SERVER_HOST:-127.0.0.1}
       --server-port ${IPC_PORT:-6120}

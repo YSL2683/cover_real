@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
-# Activate SocketCAN interface(s) at 1 Mbps for AgileX PiPER or Nero arms.
+# Activate SocketCAN interface at 1 Mbps for single-arm AgileX PiPER.
 # Usage:
-#   bash scripts/can_setup.sh can_slave                 # Single PiPER follower
-#   bash scripts/can_setup.sh can_master can_slave      # PiPER leader + follower teleop
-#   bash scripts/can_setup.sh can_left                  # Single Nero arm
+#   bash scripts/can_setup.sh             # Defaults to can_slave
+#   bash scripts/can_setup.sh can_slave   # Explicit interface name
 set -euo pipefail
 
 if [ "$#" -eq 0 ]; then

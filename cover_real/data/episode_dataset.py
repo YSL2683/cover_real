@@ -81,6 +81,26 @@ class EpisodeRecorder:
     def discard_episode(self) -> None:
         self._buffer.clear()
 
+    def delete_last_episode(self) -> int | None:
+        """Delete the most recently saved episode_*.npz and update meta.json."""
+        ep_files = sorted(self.root_dir.glob("episode_*.npz"))
+        if not ep_files:
+            return None
+        last_file = ep_files[-1]
+        try:
+            deleted_idx = int(last_file.stem.split("_")[-1])
+        except ValueError:
+            deleted_idx = len(ep_files) - 1
+        last_file.unlink()
+        remaining = sorted(self.root_dir.glob("episode_*.npz"))
+        if remaining:
+            self._rebuild_metadata()
+        else:
+            meta_path = self.root_dir / "meta.json"
+            if meta_path.exists():
+                meta_path.unlink()
+        return deleted_idx
+
     def save_episode(self) -> int:
         if len(self._buffer) < 2:
             raise ValueError("Episode must contain at least 2 steps to save.")

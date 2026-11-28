@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
 from cover_real.robots.piper_robot import PiperRobot
-from cover_real.teleop.piper_leader import BaseTeleop
+from cover_real.teleop.base_teleop import BaseTeleop
 
 DEFAULT_PIPER_URDF_PATH = Path(__file__).resolve().parents[1] / "assets" / "piper_kinematics.urdf"
 
@@ -224,6 +225,9 @@ class PiperXRTeleop(BaseTeleop):
         self._pos_filter: OneEuroFilter | None = None
         self._rot_filter: OneEuroFilter | None = None
         self._btn_prev: dict[str, bool] = {}
+        self._last_grip: float = 0.0
+        self._last_trig: float = 0.0
+        self._clutch_engaged: bool = False
 
     def _reset_filters(self) -> None:
         rate = 1.0 / max(self.dt, 1e-4)
@@ -304,7 +308,9 @@ class PiperXRTeleop(BaseTeleop):
 
         is_left = self.hand == "left"
         grip_val = float(self._xrt.get_left_grip() if is_left else self._xrt.get_right_grip())
-        if grip_val > self.clutch_threshold:
+        self._last_grip = grip_val
+        self._clutch_engaged = grip_val > self.clutch_threshold
+        if self._clutch_engaged:
             xr_pose = (
                 self._xrt.get_left_controller_pose()
                 if is_left
@@ -362,9 +368,23 @@ class PiperXRTeleop(BaseTeleop):
         joints_deg = np.degrees(self._robot.state.q[7:13])
 
         raw_trig = float(self._xrt.get_left_trigger() if is_left else self._xrt.get_right_trigger())
+        self._last_trig = raw_trig
         trig = 0.0 if raw_trig < self.gripper_trigger_deadzone else min(raw_trig, 1.0)
         gripper_deg = self.gripper_open_pos + trig * (self.gripper_close_pos - self.gripper_open_pos)
         return np.array([*joints_deg, gripper_deg], dtype=np.float32)
+
+    def is_connected(self) -> bool:
+        return self._xrt is not None
+
+    def get_status(self) -> dict[str, Any]:
+        return {
+            "connected": self.is_connected(),
+            "type": "piper_xr",
+            "hand": self.hand,
+            "clutch_engaged": self._clutch_engaged,
+            "grip": self._last_grip,
+            "trigger": self._last_trig,
+        }
 
     def poll_event(self, *, recording: bool = False) -> str | None:
         """Map Pico VR controller inputs to demo recording events (matches manipulation_pipeline):
@@ -401,3 +421,6 @@ class PiperXRTeleop(BaseTeleop):
             except Exception:
                 pass
         self._xrt = None
+        self._clutch_engaged = False
+        self._last_grip = 0.0
+        self._last_trig = 0.0

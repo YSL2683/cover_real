@@ -1,5 +1,5 @@
-# AgileX PiPER Single-Arm + Pico VR Teleop (xrobotoolkit_sdk + Placo 6-DoF IK) + Dual InnoMaker USB Cameras
-# Matches manipulation_pipeline single-arm Pico VR setup (`gripper_mode: direct`).
+# AgileX PiPER Single-Arm + Dual InnoMaker USB Cameras + Pico VR Teleop
+# Canonical configuration for Data Collection -> HF Hub -> LaNE -> Diffusion BC -> Residual RL -> Web GUI
 task_name: piper_task
 control_freq: 30.0
 max_episode_steps: 450
@@ -12,14 +12,15 @@ joint_limits_max_deg: [150.0, 180.0, 0.0, 100.0, 75.0, 120.0, 105.0]
 
 robot:
   type: piper
-  can_name: can_slave      # Use "can_master" if driving left arm
+  can_name: can_slave
   use_interpolation: true
   interpolation_freq: 180.0
-  gripper_mode: direct     # Direct slave gripper angle matching BiPiperXRTeleop
+  gripper_mode: direct
+  idle_gripper_deg: 101.4
 
 teleop:
   type: piper_xr
-  hand: right              # "right" (can_slave) or "left" (can_master)
+  hand: right
   dt: 0.0333333
   position_scale: 1.0
   rotation_scale: 1.0
@@ -27,16 +28,17 @@ teleop:
   euro_min_cutoff: 1.0
   euro_beta: 0.01
   euro_d_cutoff: 1.0
-  gripper_open_pos: 101.4  # Right arm default (use 90.0 / close 10.4 for calibrated left arm)
+  gripper_open_pos: 101.4
   gripper_close_pos: 0.0
   gripper_trigger_deadzone: 0.1
   motion_tracker_serial: "" # Optional Pico Motion Tracker serial for link3 elbow retargeting
   enable_vr_buttons: true   # Right stick ->: start/save, Right stick <-: discard, Y: quit
 
+# Run `python scripts/check_cameras.py` (or Web GUI "스캔") to bind stable `/dev/v4l/by-path/*-video-index0` paths
 cameras:
   main:
     type: innomaker
-    index_or_path: 0       # Replace with "/dev/v4l/by-path/pci-...-video-index0"
+    index_or_path: 0       # Fixed main camera
     width: 640
     height: 480
     fps: 30
@@ -48,7 +50,7 @@ cameras:
     wb_temperature: 4600
   wrist:
     type: innomaker
-    index_or_path: 2       # Replace with "/dev/v4l/by-path/pci-...-video-index0"
+    index_or_path: 2       # Wrist-mounted camera
     width: 640
     height: 480
     fps: 30
@@ -59,8 +61,15 @@ cameras:
     auto_wb: false
     wb_temperature: 4600
 
+hf:
+  repo_id: ""              # e.g. "username/piper_pick_place"
+  private: false
+
+web:
+  host: "0.0.0.0"
+  port: 8080
+
 bc:
-  policy: diffusion
   steps: 50000
   batch_size: 64
   save_freq: 10000
@@ -70,7 +79,7 @@ bc:
   n_action_steps: 8
 
 e2c:
-  mode: decoupled
+  mode: decoupled          # "decoupled" (main + wrist) or "unified" (768D joint)
   z_dim: 8
   epochs: 500
   batch_size: 128
@@ -81,8 +90,6 @@ ipc:
   host: "127.0.0.1"
   port: 6120
   broadcast_port: 6121
-  stream_chunk_size: 20
-  sync_weights_in_episode: true
 
 agent:
   actor_lr: 1.0e-6
@@ -107,10 +114,12 @@ algo:
   target_utd: 4.0
   actor_update_cadence: 4
   offline_fraction: 0.5
-  random_action_noise_scale: 0.08
-  use_base_policy_for_warmup: true
+  warmup_mode: hybrid              # "hybrid" (W1) | "noisy_base" (W2) | "pure_base" (W3)
+  warmup_pure_base_episodes: 3
+  random_action_noise_scale: 0.04
   stddev_max: 0.05
   stddev_min: 0.05
+  moving_avg_window: 10
   reward_type: reward_pbrs_no_mask_nstep_weighted_time
   p_reward: 0.1
   reward_beta: 1.0

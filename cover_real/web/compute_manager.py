@@ -1,0 +1,485 @@
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+from pathlib import Path
+from typing import Any
+
+from cover_real.data.hf_hub import download_dataset_from_hub, upload_dataset_to_hub
+from cover_real.rl.config import VALID_WARMUP_MODES
+from cover_real.runtime.ipc import EpisodeClient
+
+_BC_LOG_RE = re.compile(r"\[BC\]\s+step=(\d+)/(\d+)\s+loss=([0-9eE.+\-]+)")
+_E2C_LOG_RE = re.compile(r"\[E2C\]\s+epoch=(\d+)/(\d+)\s+mode=(\w+)\s+mse=([0-9eE.+\-]+)")
+
+
+class ComputeJobManager:
+    """Server-PC / Standalone job manager for HF Hub download, LaNE, Diffusion BC, and RL Learner."""
+
+    def __init__(
+        self,
+        *,
+        repo_root: str | Path,
+        config_path: str | Path,
+        cfg: dict[str, Any],
+        device: str = "cpu",
+    ):
+        self.repo_root = Path(repo_root)
+        self.config_path = Path(config_path)
+        self.cfg = cfg
+        self.device = device
+        self.task_name = str(cfg.get("task_name", "piper_task"))
+
+        self._lock = threading.Lock()
+        self._active_job: dict[str, Any] | None = None
+        self._last_completed_job: dict[str, Any] | None = None
+        self._hf_status: dict[str, Any] = {"state": "idle", "message": "", "error": None}
+        self._learner_proc: subprocess.Popen | None = None
+        self._learner_logs: deque[str] = deque(maxlen=120)
+        self._learner_thread: threading.Thread | None = None
+
+        ipc_cfg = cfg.get("ipc", {})
+        self._ipc_port = int(ipc_cfg.get("port", 6120))
+        self._zmq_lock = threading.Lock()
+        self._zmq_client: EpisodeClient | None = None
+        self._zmq_target: tuple[str, int] | None = None
+
+    @property
+    def dataset_dir(self) -> Path:
+        return self.repo_root / "data" / self.task_name
+
+    @property
+    def checkpoints_dir(self) -> Path:
+        return self.repo_root / "checkpoints" / self.task_name
+
+    @property
+    def work_dir(self) -> Path:
+        return self.repo_root / "outputs" / self.task_name
+
+    def _get_zmq_client(self, host: str = "127.0.0.1", port: int | None = None) -> EpisodeClient:
+        target_port = int(port if port is not None else self._ipc_port)
+        with self._zmq_lock:
+            if self._zmq_client is None or self._zmq_target != (host, target_port):
+                if self._zmq_client is not None:
+                    self._zmq_client.close()
+                self._zmq_client = EpisodeClient(host=host, port=target_port)
+                self._zmq_target = (host, target_port)
+            return self._zmq_client
+
+    def get_artifacts_info(self) -> dict[str, Any]:
+        meta_path = self.dataset_dir / "meta.json"
+        ds_info: dict[str, Any] = {"exists": meta_path.exists(), "path": str(self.dataset_dir)}
+        if meta_path.exists():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                ds_info.update(
+                    {
+                        "num_episodes": int(meta.get("num_episodes", 0)),
+                        "total_frames": int(meta.get("total_frames", 0)),
+                        "fps": float(meta.get("fps", 30.0)),
+                        "state_dim": int(meta.get("state_dim", 7)),
+                        "action_dim": int(meta.get("action_dim", 7)),
+                    }
+                )
+            except Exception as e:
+                ds_info["error"] = str(e)
+
+        e2c_dir = self.checkpoints_dir / "e2c"
+        bc_ckpt = self.checkpoints_dir / "bc_policy.pt"
+        best_actor = self.work_dir / "checkpoints" / "best_actor.pt"
+        latest_agent = self.work_dir / "checkpoints" / "agent_latest.pt"
+        return {
+            "dataset": ds_info,
+            "e2c_decoupled_ready": (e2c_dir / "e2c_main.pt").exists() and (e2c_dir / "e2c_wrist.pt").exists(),
+            "e2c_unified_ready": (e2c_dir / "e2c_unified.pt").exists(),
+            "bc_ready": bc_ckpt.exists(),
+            "best_actor_ready": best_actor.exists(),
+            "resume_ready": latest_agent.exists() or any((self.work_dir / "online_episodes").glob("online_ep_*.npz")),
+        }
+
+    def hf_download(self, repo_id: str, *, token: str | None = None, revision: str | None = None) -> dict[str, Any]:
+        if not repo_id:
+            return {"ok": False, "error": "repo_id is required"}
+        with self._lock:
+            if self._hf_status.get("state") == "running":
+                return {"ok": False, "error": "HuggingFace transfer already in progress"}
+            self._hf_status = {"state": "running", "action": "download", "repo_id": repo_id, "message": "Downloading...", "error": None}
+
+        def _worker():
+            try:
+                res = download_dataset_from_hub(repo_id, self.dataset_dir, token=token or None, revision=revision or None)
+                with self._lock:
+                    self._hf_status = {
+                        "state": "done",
+                        "action": "download",
+                        "repo_id": repo_id,
+                        "message": f"Downloaded {res['num_episodes']} episodes ({res['total_frames']} frames)",
+                        "error": None,
+                    }
+            except Exception as e:
+                with self._lock:
+                    self._hf_status = {
+                        "state": "error",
+                        "action": "download",
+                        "repo_id": repo_id,
+                        "message": "",
+                        "error": str(e),
+                    }
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return {"ok": True, "started": True}
+
+    def hf_upload(self, repo_id: str, *, private: bool = False, token: str | None = None) -> dict[str, Any]:
+        if not repo_id:
+            return {"ok": False, "error": "repo_id is required"}
+        with self._lock:
+            if self._hf_status.get("state") == "running":
+                return {"ok": False, "error": "HuggingFace transfer already in progress"}
+            self._hf_status = {"state": "running", "action": "upload", "repo_id": repo_id, "message": "Uploading...", "error": None}
+
+        def _worker():
+            try:
+                res = upload_dataset_to_hub(self.dataset_dir, repo_id, token=token or None, private=private)
+                with self._lock:
+                    self._hf_status = {
+                        "state": "done",
+                        "action": "upload",
+                        "repo_id": repo_id,
+                        "url": res["url"],
+                        "message": f"Uploaded {res['num_episodes']} episodes -> {res['url']}",
+                        "error": None,
+                    }
+            except Exception as e:
+                with self._lock:
+                    self._hf_status = {
+                        "state": "error",
+                        "action": "upload",
+                        "repo_id": repo_id,
+                        "message": "",
+                        "error": str(e),
+                    }
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return {"ok": True, "started": True}
+
+    def _start_training_subprocess(self, job_type: str, cmd: list[str]) -> dict[str, Any]:
+        with self._lock:
+            if self._active_job is not None and self._active_job["proc"].poll() is None:
+                return {"ok": False, "error": f"Job '{self._active_job['type']}' is already running."}
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(self.repo_root),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+            job = {
+                "type": job_type,
+                "proc": proc,
+                "status": "running",
+                "started_at": time.time(),
+                "progress": 0.0,
+                "current": 0,
+                "total": 0,
+                "last_metric": None,
+                "logs": deque(maxlen=120),
+                "history": deque(maxlen=200),
+                "return_code": None,
+            }
+            self._active_job = job
+
+        def _reader():
+            assert proc.stdout is not None
+            for raw in proc.stdout:
+                line = raw.rstrip("\n")
+                with self._lock:
+                    job["logs"].append(line)
+                    m_bc = _BC_LOG_RE.search(line)
+                    if m_bc:
+                        cur, tot, val = int(m_bc.group(1)), int(m_bc.group(2)), float(m_bc.group(3))
+                        job["current"] = cur
+                        job["total"] = tot
+                        job["progress"] = cur / max(tot, 1)
+                        job["last_metric"] = val
+                        job["history"].append({"step": cur, "value": val})
+                    m_e2c = _E2C_LOG_RE.search(line)
+                    if m_e2c:
+                        cur, tot, val = int(m_e2c.group(1)), int(m_e2c.group(2)), float(m_e2c.group(4))
+                        job["current"] = cur
+                        job["total"] = tot
+                        job["progress"] = cur / max(tot, 1)
+                        job["last_metric"] = val
+                        job["history"].append({"step": cur, "value": val})
+            rc = proc.wait()
+            with self._lock:
+                job["return_code"] = rc
+                job["status"] = "completed" if rc == 0 else "failed"
+                if rc == 0:
+                    job["progress"] = 1.0
+                self._last_completed_job = {
+                    "type": job["type"],
+                    "status": job["status"],
+                    "progress": job["progress"],
+                    "current": job["current"],
+                    "total": job["total"],
+                    "last_metric": job["last_metric"],
+                    "logs": list(job["logs"]),
+                    "history": list(job["history"]),
+                    "return_code": rc,
+                }
+                if self._active_job is job:
+                    self._active_job = None
+
+        threading.Thread(target=_reader, daemon=True).start()
+        return {"ok": True, "job_type": job_type, "pid": proc.pid}
+
+    def train_lane_start(
+        self,
+        *,
+        mode: str = "decoupled",
+        z_dim: int = 8,
+        epochs: int = 500,
+        device: str | None = None,
+    ) -> dict[str, Any]:
+        if mode not in ("decoupled", "unified"):
+            return {"ok": False, "error": f"Invalid LaNE mode: {mode!r}"}
+        if not (self.dataset_dir / "meta.json").exists():
+            return {"ok": False, "error": f"Dataset not found at {self.dataset_dir}"}
+        cmd = [
+            sys.executable,
+            str(self.repo_root / "scripts" / "3_train_e2c.py"),
+            "--config",
+            str(self.config_path),
+            "--mode",
+            str(mode),
+            "--z-dim",
+            str(int(z_dim)),
+            "--epochs",
+            str(int(epochs)),
+            "--device",
+            str(device or self.device),
+        ]
+        return self._start_training_subprocess("lane", cmd)
+
+    def train_bc_start(
+        self,
+        *,
+        steps: int = 50000,
+        batch_size: int = 64,
+        device: str | None = None,
+    ) -> dict[str, Any]:
+        if not (self.dataset_dir / "meta.json").exists():
+            return {"ok": False, "error": f"Dataset not found at {self.dataset_dir}"}
+        cmd = [
+            sys.executable,
+            str(self.repo_root / "scripts" / "2_train_bc.py"),
+            "--config",
+            str(self.config_path),
+            "--steps",
+            str(int(steps)),
+            "--batch-size",
+            str(int(batch_size)),
+            "--device",
+            str(device or self.device),
+        ]
+        return self._start_training_subprocess("diffusion", cmd)
+
+    def stop_job(self) -> dict[str, Any]:
+        with self._lock:
+            job = self._active_job
+        if job is None:
+            return {"ok": True, "stopped": False}
+        proc = job["proc"]
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        return {"ok": True, "stopped": True}
+
+    def learner_start(
+        self,
+        *,
+        resume: bool = False,
+        warmup_mode: str = "hybrid",
+        warmup_pure_base_episodes: int = 3,
+        noise_scale: float = 0.04,
+        learning_starts: int = 900,
+        target_utd: float = 4.0,
+        e2c_mode: str = "decoupled",
+        moving_avg_window: int = 10,
+        device: str | None = None,
+    ) -> dict[str, Any]:
+        if warmup_mode not in VALID_WARMUP_MODES:
+            return {"ok": False, "error": f"Invalid warmup_mode {warmup_mode!r}"}
+        if not (self.dataset_dir / "meta.json").exists():
+            return {"ok": False, "error": f"Dataset missing at {self.dataset_dir}"}
+        if not (self.checkpoints_dir / "bc_policy.pt").exists():
+            return {"ok": False, "error": f"Diffusion BC checkpoint missing at {self.checkpoints_dir / 'bc_policy.pt'}"}
+
+        with self._lock:
+            if self._learner_proc is not None and self._learner_proc.poll() is None:
+                return {"ok": False, "error": "Learner process is already running."}
+            self._learner_logs.clear()
+            cmd = [
+                sys.executable,
+                str(self.repo_root / "scripts" / "4_run_learner.py"),
+                "--config",
+                str(self.config_path),
+                "--warmup-mode",
+                str(warmup_mode),
+                "--warmup-pure-base-episodes",
+                str(int(warmup_pure_base_episodes)),
+                "--noise-scale",
+                str(float(noise_scale)),
+                "--learning-starts",
+                str(int(learning_starts)),
+                "--target-utd",
+                str(float(target_utd)),
+                "--e2c-mode",
+                str(e2c_mode),
+                "--moving-avg-window",
+                str(int(moving_avg_window)),
+                "--device",
+                str(device or self.device),
+            ]
+            if resume:
+                cmd.append("--resume")
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(self.repo_root),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+            self._learner_proc = proc
+
+        def _read_learner():
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                with self._lock:
+                    self._learner_logs.append(line.rstrip("\n"))
+            proc.wait()
+
+        self._learner_thread = threading.Thread(target=_read_learner, daemon=True)
+        self._learner_thread.start()
+        return {"ok": True, "pid": proc.pid}
+
+    def learner_stop(self) -> dict[str, Any]:
+        with self._lock:
+            proc = self._learner_proc
+        if proc is None or proc.poll() is not None:
+            return {"ok": True, "stopped": False}
+        proc.terminate()
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        return {"ok": True, "stopped": True}
+
+    def learner_set_warmup(
+        self,
+        *,
+        warmup_mode: str | None = None,
+        warmup_pure_base_episodes: int | None = None,
+        random_action_noise_scale: float | None = None,
+        force_finish_warmup: bool = False,
+        learner_host: str = "127.0.0.1",
+    ) -> dict[str, Any]:
+        client = self._get_zmq_client(host=learner_host, port=self._ipc_port)
+        try:
+            resp = client.request(
+                {
+                    "type": "set_warmup",
+                    "warmup_mode": warmup_mode,
+                    "warmup_pure_base_episodes": warmup_pure_base_episodes,
+                    "random_action_noise_scale": random_action_noise_scale,
+                    "force_finish_warmup": bool(force_finish_warmup),
+                },
+                timeout_ms=5000,
+            )
+            return resp
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    def _read_disk_history_tail(self, limit: int = 50) -> list[dict[str, Any]]:
+        hist_path = self.work_dir / "metrics_history.jsonl"
+        if not hist_path.exists():
+            return []
+        lines = hist_path.read_text(encoding="utf-8").splitlines()[-limit:]
+        out: list[dict[str, Any]] = []
+        for line in lines:
+            try:
+                out.append(json.loads(line))
+            except Exception:
+                pass
+        return out
+
+    def get_learner_telemetry(self, learner_host: str = "127.0.0.1") -> dict[str, Any]:
+        client = self._get_zmq_client(host=learner_host, port=self._ipc_port)
+        with self._lock:
+            proc_running = self._learner_proc is not None and self._learner_proc.poll() is None
+            logs = list(self._learner_logs)
+        try:
+            resp = client.request({"type": "get_status"}, timeout_ms=500)
+            resp["connected"] = True
+            resp["process_running"] = proc_running
+            resp["logs"] = logs
+            return resp
+        except Exception as e:
+            hist = self._read_disk_history_tail(50)
+            last = hist[-1] if hist else {}
+            return {
+                "ok": False,
+                "connected": False,
+                "process_running": proc_running,
+                "error": str(e),
+                "logs": logs,
+                "episode_history": hist,
+                "moving_avg_sr": last.get("moving_avg_sr", 0.0),
+                "moving_avg_20_sr": last.get("moving_avg_20_sr", 0.0),
+                "baseline_sr": last.get("baseline_sr", 0.0),
+                "eval_sr": last.get("eval_sr", 0.0),
+            }
+
+    def get_state(self, learner_host: str = "127.0.0.1") -> dict[str, Any]:
+        with self._lock:
+            active = None
+            if self._active_job is not None:
+                j = self._active_job
+                active = {
+                    "type": j["type"],
+                    "status": j["status"],
+                    "progress": j["progress"],
+                    "current": j["current"],
+                    "total": j["total"],
+                    "last_metric": j["last_metric"],
+                    "logs": list(j["logs"]),
+                    "history": list(j["history"]),
+                }
+            last_done = dict(self._last_completed_job) if self._last_completed_job is not None else None
+            hf_status = dict(self._hf_status)
+
+        return {
+            "artifacts": self.get_artifacts_info(),
+            "hf_status": hf_status,
+            "active_job": active,
+            "last_job": last_done,
+            "learner": self.get_learner_telemetry(learner_host=learner_host),
+        }
+
+    def shutdown(self) -> None:
+        self.stop_job()
+        self.learner_stop()
+        with self._zmq_lock:
+            if self._zmq_client is not None:
+                self._zmq_client.close()
+                self._zmq_client = None

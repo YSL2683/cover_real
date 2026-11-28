@@ -4,6 +4,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 import cv2
 import numpy as np
@@ -93,6 +94,7 @@ class OpenCVCamera(BaseCamera):
         self._cap: cv2.VideoCapture | None = None
         self._connected = False
         self._latest_frame: np.ndarray | None = None
+        self.last_frame_ts: float = 0.0
         self._read_thread: threading.Thread | None = None
         self._stop_event: threading.Event | None = None
         self._lock = threading.Lock()
@@ -148,6 +150,7 @@ class OpenCVCamera(BaseCamera):
             self._apply_v4l2_controls()
             with self._lock:
                 self._latest_frame = self._process_bgr(bgr)
+                self.last_frame_ts = time.monotonic()
 
         self._stop_event = threading.Event()
         self._read_thread = threading.Thread(target=self._read_loop, daemon=True)
@@ -175,6 +178,7 @@ class OpenCVCamera(BaseCamera):
             rgb = self._process_bgr(bgr)
             with self._lock:
                 self._latest_frame = rgb.copy()
+                self.last_frame_ts = time.monotonic()
 
     def disconnect(self) -> None:
         if self._stop_event is not None:
@@ -201,3 +205,17 @@ class OpenCVCamera(BaseCamera):
 
     def is_connected(self) -> bool:
         return self._connected
+
+    def get_health(self) -> dict[str, Any]:
+        with self._lock:
+            ts = self.last_frame_ts
+        age_ms = round((time.monotonic() - ts) * 1000.0, 1) if ts > 0 else None
+        return {
+            "connected": self._connected,
+            "type": "innomaker",
+            "index_or_path": str(self.index_or_path),
+            "frame_age_ms": age_ms,
+            "width": self.width,
+            "height": self.height,
+            "fps": self.fps,
+        }

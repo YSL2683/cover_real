@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Stage 3: Pretrain LaNE MLPE2C Latent Space directly on EpisodeDataset with shared ActionScaler."""
+"""Stage 5: Pretrain LaNE MLPE2C Latent Space (`decoupled` or `unified`) on EpisodeDataset."""
 from __future__ import annotations
 
 import argparse
@@ -35,7 +35,7 @@ def _random_crop_batch(imgs_u8: torch.Tensor, size: int = DINO_CROP_SIZE) -> tor
 
 def main():
     parser = argparse.ArgumentParser(description="Pretrain Decoupled or Unified MLPE2C on recorded real-robot demos.")
-    parser.add_argument("--config", type=str, default="configs/piper_default.yaml")
+    parser.add_argument("--config", type=str, default="configs/piper_pico_vr.yaml")
     parser.add_argument("--dataset-dir", type=str, default=None)
     parser.add_argument("--save-dir", type=str, default=None, help="Output directory (default: checkpoints/<task>/e2c)")
     parser.add_argument("--mode", type=str, default=None, choices=["decoupled", "unified"])
@@ -89,7 +89,7 @@ def main():
         opt_m = torch.optim.Adam(model_m.parameters(), lr=1e-4)
         opt_w = torch.optim.Adam(model_w.parameters(), lr=1e-4)
 
-    print(f"[E2C] Pretraining mode={mode} z_dim={z_dim} on {len(tr_ds)} transitions -> {save_dir}")
+    print(f"[E2C] Pretraining mode={mode} z_dim={z_dim} on {len(tr_ds)} transitions -> {save_dir}", flush=True)
     for ep_idx in range(1, epochs + 1):
         stop_early = False
         for bm, bw, bnm, bnw, bact in loader:
@@ -128,13 +128,18 @@ def main():
                     stop_early = True
                     break
 
-        if ep_idx % 25 == 0 or stop_early or ep_idx == 1:
+        if ep_idx % 10 == 0 or stop_early or ep_idx == 1 or ep_idx == epochs:
             if mode == "unified":
-                print(f"[E2C epoch {ep_idx}/{epochs}] mse_u={mse.item():.5f}")
+                print(f"[E2C] epoch={ep_idx}/{epochs} mode=unified mse={mse.item():.5f}", flush=True)
             else:
-                print(f"[E2C epoch {ep_idx}/{epochs}] mse_m={mse_m.item():.5f} mse_w={mse_w.item():.5f}")
+                avg_mse = 0.5 * (mse_m.item() + mse_w.item())
+                print(
+                    f"[E2C] epoch={ep_idx}/{epochs} mode=decoupled mse={avg_mse:.5f} "
+                    f"mse_m={mse_m.item():.5f} mse_w={mse_w.item():.5f}",
+                    flush=True,
+                )
         if stop_early:
-            print(f"[E2C] Reached MSE tolerance ({mse_tol}) at epoch {ep_idx}.")
+            print(f"[E2C] Reached MSE tolerance ({mse_tol}) at epoch {ep_idx}.", flush=True)
             break
 
     if mode == "unified":
@@ -142,7 +147,7 @@ def main():
     else:
         torch.save(model_m.state_dict(), save_dir / "e2c_main.pt")
         torch.save(model_w.state_dict(), save_dir / "e2c_wrist.pt")
-    print(f"[E2C] Saved pretrained weights to {save_dir}")
+    print(f"[E2C] Saved pretrained weights to {save_dir}", flush=True)
 
 
 if __name__ == "__main__":

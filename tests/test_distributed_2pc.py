@@ -1,23 +1,29 @@
 from __future__ import annotations
 
+import json
 import time
+from pathlib import Path
+from unittest.mock import MagicMock
+
 import numpy as np
-import torch
+import pytest
 
 from cover_real.cameras.mock_camera import MockCamera
-from cover_real.constants import IMAGE_SIZE
-from cover_real.data.episode_dataset import EpisodeDataset
+from cover_real.constants import IMAGE_SIZE, PIPER_ACTION_DIM
+from cover_real.data.episode_dataset import EpisodeDataset, EpisodeRecorder
+from cover_real.data.hf_hub import download_dataset_from_hub, upload_dataset_to_hub
 from cover_real.envs.real_env import RealRobotEnv
-from cover_real.policies import ACTConfig, ACTPolicy, save_policy
+from cover_real.policies import DiffusionConfig, DiffusionPolicy, save_policy
 from cover_real.rl.config import ActorConfig, CriticConfig, QAgentConfig, RLAlgoConfig, VitEncoderConfig
 from cover_real.robots.mock_robot import MockRobot
 from cover_real.runtime.actor_runner import ActorRunner
-from cover_real.runtime.data_server import DemoDataServer
-from cover_real.runtime.ipc import EpisodeClient, EpisodeServer
+from cover_real.runtime.ipc import EpisodeClient, EpisodeServer, pack_payload, unpack_payload
 from cover_real.runtime.learner_engine import LearnerEngine
 
 
-def _mock_dino_embed(main_u8: torch.Tensor, wrist_u8: torch.Tensor) -> torch.Tensor:
+def _mock_dino_embed(main_u8, wrist_u8):
+    import torch
+
     b = main_u8.shape[0]
     m = main_u8.float().mean(dim=(1, 2, 3)).unsqueeze(-1) / 255.0
     w = wrist_u8.float().mean(dim=(1, 2, 3)).unsqueeze(-1) / 255.0
@@ -37,73 +43,123 @@ class _ScriptedKeys:
         return self.key if (self.step_idx is not None and cur == self.step_idx) else None
 
 
-def test_2pc_remote_demo_recording_and_stateless_actor_bootstrap_and_rpc_weights(tmp_path):
-    """Simulates Two Separate PCs:
-    - Server PC owns `server_dir` (data/ + checkpoints/ + outputs/)
-    - Robot PC has ZERO access to `server_dir`; communicates ONLY via TCP (host, port)!
-    """
+def test_lz4_hmac_wire_packing_and_zmq_pubsub():
+    sample = {
+        "frames": np.full((10, 3, 128, 128), 120, dtype=np.uint8),
+        "state": np.zeros((10, PIPER_ACTION_DIM), dtype=np.float32),
+    }
+    raw_wire = pack_payload(sample, authkey=b"secret_a")
+    assert len(raw_wire) < 20_000
+    restored = unpack_payload(raw_wire, authkey=b"secret_a")
+    assert np.array_equal(restored["frames"], sample["frames"])
+
+    with pytest.raises(ValueError, match="HMAC"):
+        unpack_payload(raw_wire, authkey=b"wrong_secret")
+
+    srv = EpisodeServer(host="127.0.0.1", port=0, broadcast_port=0)
+    srv.start()
+    cli = EpisodeClient(host="127.0.0.1", port=srv.address[1], broadcast_port=srv.broadcast_port)
+    try:
+        cli.start_weight_subscriber(srv.broadcast_port)
+        time.sleep(0.08)
+        for seq in (1, 2, 3):
+            srv.publish_weights({"seq": seq, "actor_state": {"w": seq}, "warmup_done": seq == 3})
+        deadline = time.time() + 1.5
+        latest = None
+        while time.time() < deadline:
+            w = cli.pop_latest_weights()
+            if w is not None:
+                latest = w
+                if latest["seq"] == 3:
+                    break
+            time.sleep(0.02)
+        assert latest is not None and latest["seq"] == 3 and latest["warmup_done"] is True
+    finally:
+        cli.close()
+        srv.stop()
+
+
+def test_hf_hub_dataset_upload_and_download_roundtrip(tmp_path):
+    src_dir = tmp_path / "robot_pc" / "data" / "piper_task"
+    rec = EpisodeRecorder(src_dir, robot_type="piper", fps=30.0, state_dim=PIPER_ACTION_DIM, action_dim=PIPER_ACTION_DIM)
+    for _ in range(2):
+        for t in range(4):
+            rec.add_step(
+                state=np.full(PIPER_ACTION_DIM, float(t), dtype=np.float32),
+                main_img=np.full((3, *IMAGE_SIZE), 60 + t, dtype=np.uint8),
+                wrist_img=np.full((3, *IMAGE_SIZE), 90 + t, dtype=np.uint8),
+                action=np.full(PIPER_ACTION_DIM, float(t + 0.5), dtype=np.float32),
+            )
+        rec.save_episode()
+
+    fake_hub_store = tmp_path / "hf_remote_store"
+    fake_api = MagicMock()
+
+    def _upload_folder(*, folder_path, repo_id, repo_type, commit_message):
+        import shutil
+
+        dest = fake_hub_store / repo_id.replace("/", "__")
+        if dest.exists():
+            shutil.rmtree(dest)
+        shutil.copytree(folder_path, dest)
+
+    fake_api.upload_folder.side_effect = _upload_folder
+
+    up_res = upload_dataset_to_hub(src_dir, "moai/piper_pick", private=True, api=fake_api)
+    assert up_res["ok"] is True
+    assert up_res["num_episodes"] == 2
+    assert (src_dir / "README.md").exists()
+    fake_api.create_repo.assert_called_once_with(repo_id="moai/piper_pick", repo_type="dataset", private=True, exist_ok=True)
+
+    dst_dir = tmp_path / "server_pc" / "data" / "piper_task"
+
+    def _snapshot_download(*, repo_id, repo_type, local_dir, token=None, revision=None):
+        import shutil
+
+        src = fake_hub_store / repo_id.replace("/", "__")
+        shutil.copytree(src, Path(local_dir), dirs_exist_ok=True)
+        return local_dir
+
+    dl_res = download_dataset_from_hub("moai/piper_pick", dst_dir, snapshot_fn=_snapshot_download)
+    assert dl_res["ok"] is True and dl_res["num_episodes"] == 2
+    ds = EpisodeDataset(dst_dir)
+    assert ds.num_episodes == 2 and len(ds) == 8
+
+
+def test_2pc_stateless_actor_bootstrap_and_rpc_weights(tmp_path):
     server_data_dir = tmp_path / "server_pc" / "data" / "piper_task"
     server_ckpt_dir = tmp_path / "server_pc" / "checkpoints"
     server_work_dir = tmp_path / "server_pc" / "outputs"
 
-    # --- Phase 1: Remote Teleop Demo Recording (Robot PC -> Server PC over TCP) ---
-    data_srv = DemoDataServer(
-        dataset_dir=server_data_dir,
-        robot_type="piper",
-        fps=20.0,
-        state_dim=7,
-        action_dim=7,
-        host="127.0.0.1",
-        port=0,
-    )
-    data_srv.start()
-    d_host, d_port = data_srv.address
-
-    try:
-        rec_client = EpisodeClient(host=d_host, port=d_port)
-        for ep in range(2):
-            states = np.stack([np.full(7, float(t + ep), dtype=np.float32) for t in range(5)], axis=0)
-            actions = np.stack([np.full(7, float(t + 0.5), dtype=np.float32) for t in range(5)], axis=0)
-            main_imgs = np.full((5, 3, *IMAGE_SIZE), 50 + ep * 10, dtype=np.uint8)
-            wrist_imgs = np.full((5, 3, *IMAGE_SIZE), 100 + ep * 10, dtype=np.uint8)
-            resp = rec_client.request(
-                {
-                    "type": "save_demo_episode",
-                    "states": states,
-                    "actions": actions,
-                    "main_imgs": main_imgs,
-                    "wrist_imgs": wrist_imgs,
-                }
+    rec = EpisodeRecorder(server_data_dir, robot_type="piper", fps=30.0, state_dim=PIPER_ACTION_DIM, action_dim=PIPER_ACTION_DIM)
+    for ep in range(2):
+        for t in range(5):
+            rec.add_step(
+                state=np.full(PIPER_ACTION_DIM, float(t + ep), dtype=np.float32),
+                main_img=np.full((3, *IMAGE_SIZE), 50 + ep * 10, dtype=np.uint8),
+                wrist_img=np.full((3, *IMAGE_SIZE), 100 + ep * 10, dtype=np.uint8),
+                action=np.full(PIPER_ACTION_DIM, float(t + 0.5), dtype=np.float32),
             )
-            assert resp["ok"] is True
-            assert resp["episode_id"] == ep
-            assert resp["num_saved_episodes"] == ep + 1
-    finally:
-        data_srv.stop()
+        rec.save_episode()
 
-    # Verify dataset exists on Server PC
-    ds = EpisodeDataset(server_data_dir, n_obs_steps=1, action_horizon=4, squeeze_single_obs=True)
-    assert ds.num_episodes == 2
-
-    # --- Phase 2: Train BC on Server PC ---
-    bc_cfg = ACTConfig(
-        state_dim=7,
-        action_dim=7,
-        chunk_size=4,
+    ds = EpisodeDataset(server_data_dir, n_obs_steps=2, action_horizon=8)
+    bc_cfg = DiffusionConfig(
+        state_dim=PIPER_ACTION_DIM,
+        action_dim=PIPER_ACTION_DIM,
+        n_obs_steps=2,
+        horizon=8,
         n_action_steps=4,
-        dim_model=32,
-        n_heads=4,
-        dim_feedforward=64,
-        n_encoder_layers=1,
-        n_decoder_layers=1,
-        use_vae=False,
+        down_dims=(32, 64),
+        diffusion_step_embed_dim=32,
+        spatial_softmax_num_keypoints=8,
+        num_train_timesteps=10,
+        num_inference_steps=2,
+        noise_scheduler_type="DDIM",
         pretrained_backbone_weights=None,
     )
-    bc_policy = ACTPolicy(bc_cfg, ds.stats)
     bc_ckpt = server_ckpt_dir / "bc_policy.pt"
-    save_policy(bc_policy, bc_ckpt)
+    save_policy(DiffusionPolicy(bc_cfg, ds.stats), bc_ckpt)
 
-    # --- Phase 3: Start Learner on Server PC & Stateless Actor on Robot PC (NO shared filesystem!) ---
     agent_cfg = QAgentConfig(
         device="cpu",
         actor_lr=1e-3,
@@ -121,26 +177,25 @@ def test_2pc_remote_demo_recording_and_stateless_actor_bootstrap_and_rpc_weights
         target_utd=2.0,
         actor_update_cadence=1,
         offline_fraction=0.5,
+        warmup_mode="noisy_base",
         weight_publish_interval=2,
     )
 
-    server = EpisodeServer(host="127.0.0.1", port=0)
+    server = EpisodeServer(host="127.0.0.1", port=0, broadcast_port=0)
     learner = LearnerEngine(
         dataset_dir=server_data_dir,
         bc_ckpt_path=bc_ckpt,
         agent_cfg=agent_cfg,
         algo_cfg=algo_cfg,
         server=server,
-        weight_store=None,  # Pure network RPC mode (no shared filesystem needed!)
         work_dir=server_work_dir,
         embed_fn=_mock_dino_embed,
     )
     server.start()
     l_host, l_port = server.address
 
-    # Robot PC: creates RealRobotEnv, then bootstraps BasePolicy + Stats + Actor weights purely from (l_host, l_port)!
     robot_env = RealRobotEnv(
-        robot=MockRobot(action_dim=7),
+        robot=MockRobot(action_dim=PIPER_ACTION_DIM),
         cameras={"main": MockCamera(320, 240, 70), "wrist": MockCamera(320, 240, 110)},
         control_freq=200.0,
     )
@@ -155,12 +210,10 @@ def test_2pc_remote_demo_recording_and_stateless_actor_bootstrap_and_rpc_weights
             algo_cfg=algo_cfg,
             device="cpu",
         )
-        assert actor.weight_seq >= 1
-        assert actor.warmup_done is False
+        assert actor.weight_seq >= 1 and actor.warmup_done is False
 
-        # Collect 2 episodes (4 steps each = 8 online steps >= learning_starts=6)
-        r1 = actor.run_episode(key_poll=_ScriptedKeys(3, "s").poll, max_steps=10, eval_mode=False, move_to_init=False)
-        r2 = actor.run_episode(key_poll=_ScriptedKeys(3, "f").poll, max_steps=10, eval_mode=False, move_to_init=False)
+        r1 = actor.run_episode(key_poll=_ScriptedKeys(3, "s").poll, max_steps=10, move_to_init=False)
+        r2 = actor.run_episode(key_poll=_ScriptedKeys(3, "f").poll, max_steps=10, move_to_init=False)
         assert r1["steps"] == 4 and r2["steps"] == 4
 
         deadline = time.time() + 2.0
@@ -174,15 +227,12 @@ def test_2pc_remote_demo_recording_and_stateless_actor_bootstrap_and_rpc_weights
             learner.step_training()
         assert learner.grad_steps == 16
 
-        # Robot PC pulls updated weights over TCP RPC before next episode!
-        synced = actor.sync_weights()
-        assert synced is True
+        assert actor.sync_weights() is True
         assert actor.weight_seq > prev_seq
         assert actor.warmup_done is True
         assert actor.learner_grad_steps == 16
-
-        # Second sync when nothing changed must return False without re-downloading weights
         assert actor.sync_weights() is False
     finally:
+        actor.close()
         robot_env.close()
         server.stop()

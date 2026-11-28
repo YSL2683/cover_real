@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from typing import Any
 import numpy as np
 
 from cover_real.robots.base_robot import BaseRobot
@@ -10,7 +11,7 @@ class MockRobot(BaseRobot):
 
     def __init__(self, action_dim: int = 7, init_state: np.ndarray | None = None):
         self.ACTION_DIM = int(action_dim)
-        self.IDLE_GRIPPER_DEG = 70.0 if self.ACTION_DIM == 7 else 112.0
+        self.IDLE_GRIPPER_DEG = 101.4
         self._init_state = (
             np.asarray(init_state, dtype=np.float32).copy()
             if init_state is not None
@@ -36,8 +37,22 @@ class MockRobot(BaseRobot):
         self.reset_count += 1
 
     def move_to_eval_pose(self, duration: float = 0.0) -> None:
+        del duration
         self.reset_filter()
         self._state = self._init_state.copy()
 
+    def safe_reset_pose(self, open_gripper_first: bool = True, duration: float = 0.0) -> None:
+        del duration
+        if open_gripper_first:
+            self._state[-1] = self.IDLE_GRIPPER_DEG
+        self.move_to_eval_pose(duration=0.0)
+
     def is_connected(self) -> bool:
         return self._connected
+
+    def get_health(self) -> dict[str, Any]:
+        return {
+            "connected": self._connected,
+            "type": "mock",
+            "action_dim": self.ACTION_DIM,
+        }

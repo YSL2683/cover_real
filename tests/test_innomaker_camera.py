@@ -90,6 +90,11 @@ def test_innomaker_camera_v4l2_controls_bgr_to_rgb_crop_and_rotation():
             # Cropped to (H=240, W=320), then rotated 90 deg clockwise -> (H=320, W=240, 3)
             assert img.shape == (320, 240, 3)
             assert tuple(img[0, 0].tolist()) == (20, 10, 255)
+            health = cam.get_health()
+            assert health["connected"] is True
+            assert health["type"] == "innomaker"
+            assert health["frame_age_ms"] is not None and health["frame_age_ms"] >= 0.0
+            assert health["width"] == 640 and health["height"] == 480 and health["fps"] == 30
         finally:
             cam.disconnect()
         assert not cam.is_connected()
