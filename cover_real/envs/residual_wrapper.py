@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import numpy as np
 import torch
 from torch import nn
 
@@ -9,7 +10,7 @@ from cover_real.rl.normalization import ActionScaler, StateStandardizer
 
 
 class ResidualEnvWrapper:
-    """Combines frozen Base BC Policy with RealRobotEnv for Residual RL execution."""
+    """Combines frozen Base BC Policy with RealRobotEnv for Residual RL and HIL-SERL human intervention."""
 
     def __init__(
         self,
@@ -51,6 +52,15 @@ class ResidualEnvWrapper:
         aug[BASE_ACTION_KEY] = base_naction.cpu()
         return aug
 
+    def _finalize_step(self, raw_next_obs: dict[str, torch.Tensor], info: dict) -> tuple[dict[str, torch.Tensor], dict]:
+        executed_deg_t = torch.from_numpy(info["executed_action"]).to(self.device)
+        info["scaled_action"] = self.action_scaler.scale(executed_deg_t).cpu()
+        info["raw_state"] = raw_next_obs[STATE_KEY].numpy()
+
+        next_base_naction = self._infer_base_naction(raw_next_obs)
+        self._last_base_naction = next_base_naction
+        return self._augment_obs(raw_next_obs, next_base_naction), info
+
     def reset(self, move_to_init: bool = True, duration: float = 4.0) -> tuple[dict[str, torch.Tensor], dict]:
         raw_obs, info = self.env.reset(move_to_init=move_to_init, duration=duration)
         self.base_policy.reset()
@@ -74,14 +84,21 @@ class ResidualEnvWrapper:
         target_deg = self.action_scaler.unscale(combined_naction.to(self.device)).cpu().numpy()
 
         raw_next_obs, info = self.env.step(target_deg, skip_sleep=skip_sleep, obs_at=obs_at)
+        return self._finalize_step(raw_next_obs, info)
 
-        executed_deg_t = torch.from_numpy(info["executed_action"]).to(self.device)
-        info["scaled_action"] = self.action_scaler.scale(executed_deg_t).cpu()
-        info["raw_state"] = raw_next_obs[STATE_KEY].numpy()
+    def step_intervention(
+        self,
+        target_deg: np.ndarray,
+        *,
+        skip_sleep: bool = False,
+        obs_at: float | None = None,
+    ) -> tuple[dict[str, torch.Tensor], dict]:
+        """Execute a Human-in-the-Loop teleop command (deg) while keeping BasePolicy obs window warm."""
+        if self._last_base_naction is None:
+            raise RuntimeError("ResidualEnvWrapper.reset() must be called before step_intervention().")
 
-        next_base_naction = self._infer_base_naction(raw_next_obs)
-        self._last_base_naction = next_base_naction
-        return self._augment_obs(raw_next_obs, next_base_naction), info
+        raw_next_obs, info = self.env.step(target_deg, skip_sleep=skip_sleep, obs_at=obs_at)
+        return self._finalize_step(raw_next_obs, info)
 
     def close(self) -> None:
         self.env.close()

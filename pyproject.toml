@@ -19,6 +19,8 @@ dependencies = [
     "pyyaml>=6.0",
     "opencv-python>=4.8",
     "tqdm>=4.65",
+    "pyzmq>=25.0",
+    "lz4>=4.3",
 ]
 
 [project.optional-dependencies]

@@ -68,7 +68,10 @@ e2c:
 ipc:
   bind_host: "0.0.0.0"       # Server PC bind address (accepts both 127.0.0.1 and remote Robot PC LAN)
   host: "127.0.0.1"          # Default client target IP (override on Robot PC via --server-host <SERVER_IP>)
-  port: 6120
+  port: 6120                 # ZMQ ROUTER/REQ control & async LZ4 chunk datastore port
+  broadcast_port: 6121       # ZMQ PUB/SUB non-blocking weight broadcast port
+  stream_chunk_size: 20      # Sub-episode async chunk streaming interval (steps)
+  sync_weights_in_episode: true
 
 agent:
   actor_lr: 1.0e-6

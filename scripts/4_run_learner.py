@@ -1,8 +1,9 @@
 #!/usr/bin/env python
-"""Stage 4: Decoupled RL Learner Process (Offline+Online ReplayBuffers, LaNE PBRS, Residual TD3).
+"""Stage 4: Decoupled RL Learner Process (HIL-SERL Dual-Channel ZMQ + LaNE PBRS + Residual TD3).
 
 Runs on either Single PC or dedicated high-GPU Server PC (`--host 0.0.0.0`).
-Serves BasePolicy + Normalization stats + latest Actor weights over TCP RPC to stateless Robot PCs.
+- Channel 1 (`--port`, ZMQ ROUTER): Bootstrap RPC + async LZ4 chunk datastore (`online_rb` + `intvn_rb`)
+- Channel 2 (`--broadcast-port`, ZMQ PUB): Non-blocking Actor weight broadcasts (`publish_weights`)
 """
 from __future__ import annotations
 
@@ -35,7 +36,8 @@ def main():
     parser.add_argument("--e2c-dir", type=str, default=None)
     parser.add_argument("--work-dir", type=str, default=None)
     parser.add_argument("--host", type=str, default=None, help="Bind IP (default: ipc.bind_host or 0.0.0.0)")
-    parser.add_argument("--port", type=int, default=None, help="TCP port (default: ipc.port or 6120)")
+    parser.add_argument("--port", type=int, default=None, help="ZMQ ROUTER port (default: ipc.port or 6120)")
+    parser.add_argument("--broadcast-port", type=int, default=None, help="ZMQ PUB weight port (default: port+1)")
     parser.add_argument("--max-grad-steps", type=int, default=200_000)
     parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--wandb-project", type=str, default=None)
@@ -54,7 +56,9 @@ def main():
     ipc_cfg = cfg.get("ipc", {})
     bind_host = args.host or ipc_cfg.get("bind_host", "0.0.0.0")
     port = int(args.port if args.port is not None else ipc_cfg.get("port", 6120))
-    server = EpisodeServer(host=bind_host, port=port)
+    bport = args.broadcast_port if args.broadcast_port is not None else ipc_cfg.get("broadcast_port")
+    server = EpisodeServer(host=bind_host, port=port, broadcast_port=bport)
+    server.start()
 
     wb = None
     if args.wandb_project:
@@ -74,9 +78,8 @@ def main():
         e2c_dir=e2c_dir if e2c_dir.exists() else None,
         ddim_steps=cfg.get("bc", {}).get("ddim_steps"),
     )
-    server.start()
-    print(f"[Learner] Listening on {server.address}, weights -> {weight_path}")
-    print(f"[Learner] Initialized offline_rb={len(learner.offline_rb)} transitions. Waiting for Actor episodes...")
+    print(f"[Learner] ZMQ ROUTER={server.address} | ZMQ PUB_PORT={server.broadcast_port} | weights -> {weight_path}")
+    print(f"[Learner] Initialized offline_rb={len(learner.offline_rb)} transitions. Waiting for Actor streams...")
 
     try:
         while learner.grad_steps < args.max_grad_steps:
@@ -86,8 +89,9 @@ def main():
                 continue
             if learner.grad_steps % 50 == 0 or learner.grad_steps == 1:
                 msg = (
-                    f"[Learner grad={learner.grad_steps} | online_steps={learner.online_steps} "
-                    f"eps={learner.online_episodes}] critic_loss={metrics['train/critic_loss']:.4f}"
+                    f"[Learner grad={learner.grad_steps} | online={learner.online_steps} "
+                    f"intvn={learner.intvn_steps} eps={learner.online_episodes}] "
+                    f"critic_loss={metrics['train/critic_loss']:.4f}"
                 )
                 if "train/actor_loss_total" in metrics:
                     msg += f" actor_loss={metrics['train/actor_loss_total']:.4f}"

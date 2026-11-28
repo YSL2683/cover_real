@@ -4,6 +4,7 @@ import threading
 from pathlib import Path
 from typing import Any, Callable
 
+import numpy as np
 import torch
 from tensordict import TensorDict
 
@@ -20,7 +21,11 @@ from cover_real.runtime.ipc import AtomicWeightStore, EpisodeServer
 
 
 class LearnerEngine:
-    """Decoupled RL Learner serving both local (1-PC) and remote stateless (2-PC) Actors."""
+    """HIL-SERL / Agentlace-style Decoupled RL Learner:
+    - Streams & reassembles incremental `episode_chunk` + `episode_commit`/`episode_abort`
+    - Routes HIL human-intervened transitions into dedicated `intvn_rb` (`intvn_data_store`)
+    - Broadcasts updated Actor weights non-blockingly over ZMQ PUB (`server.publish_weights`)
+    """
 
     def __init__(
         self,
@@ -94,6 +99,12 @@ class LearnerEngine:
             batch_size=max(1, self.online_batch_size),
             scratch_dir=self.work_dir / "online_rb",
         )
+        # HIL-SERL dedicated human intervention datastore (`intvn_data_store`)
+        self.intvn_rb = make_replay_buffer(
+            max_size=algo_cfg.buffer_size,
+            batch_size=max(1, self.offline_batch_size),
+            scratch_dir=self.work_dir / "intvn_rb",
+        )
 
         self.agent = QAgent(
             obs_shape=(3, *IMAGE_SIZE),
@@ -128,6 +139,7 @@ class LearnerEngine:
         self.lane_shaper.initialize_demos()
 
         self.online_steps = 0
+        self.intvn_steps = 0
         self.online_episodes = 0
         self.online_successes = 0
         self.eval_episodes = 0
@@ -138,6 +150,7 @@ class LearnerEngine:
         self.actor_is_running = False
         self.stddev_schedule = f"linear({algo_cfg.stddev_max},{algo_cfg.stddev_min},{algo_cfg.stddev_step})"
 
+        self._staged_episodes: dict[str, list[dict[str, np.ndarray]]] = {}
         self._weights_lock = threading.Lock()
         self._weight_seq = 0
         self._latest_weights_payload: dict[str, Any] = {}
@@ -181,13 +194,19 @@ class LearnerEngine:
         with self._weights_lock:
             self._weight_seq += 1
             seq = self._weight_seq
-            self._latest_weights_payload = {
+            payload = {
                 "seq": seq,
                 "actor_state": actor_sd,
                 "online_steps": self.online_steps,
                 "grad_steps": self.grad_steps,
                 "warmup_done": warmup_done,
             }
+            self._latest_weights_payload = payload
+
+        # 1) Push asynchronously via ZMQ PUB (`agentlace.publish_network`)
+        self.server.publish_weights(payload)
+
+        # 2) Optional local 1-PC atomic file store (`os.replace`)
         if self.weight_store is not None:
             self.weight_store.publish(
                 actor_sd,
@@ -197,13 +216,65 @@ class LearnerEngine:
                 seq=seq,
             )
 
+    def _handle_episode_chunk(self, msg: dict[str, Any]) -> None:
+        ep_id = str(msg["episode_id"])
+        self._staged_episodes.setdefault(ep_id, []).append(msg["chunk"])
+
+    def _handle_episode_abort(self, msg: dict[str, Any]) -> None:
+        ep_id = str(msg["episode_id"])
+        self._staged_episodes.pop(ep_id, None)
+
+    def _handle_episode_commit(self, msg: dict[str, Any]) -> bool:
+        ep_id = str(msg["episode_id"])
+        chunks = self._staged_episodes.pop(ep_id, [])
+        tail = msg.get("tail")
+        if tail is not None and int(tail["action"].shape[0]) > 0:
+            chunks.append(tail)
+        if not chunks:
+            return False
+
+        states = np.concatenate([c["states"] for c in chunks] + [msg["terminal_state"][None, :]], axis=0)
+        term_base = np.zeros((1, self.action_dim), dtype=np.float32)
+        base_actions = np.concatenate([c["base_actions"] for c in chunks] + [term_base], axis=0)
+        frames_m = np.concatenate([c["frames_main_u8"] for c in chunks] + [msg["terminal_main_u8"][None, ...]], axis=0)
+        frames_w = np.concatenate([c["frames_wrist_u8"] for c in chunks] + [msg["terminal_wrist_u8"][None, ...]], axis=0)
+        actions = np.concatenate([c["action"] for c in chunks], axis=0)
+        intervened = np.concatenate([c["intervened"] for c in chunks], axis=0).astype(bool)
+
+        L = int(actions.shape[0])
+        if L == 0:
+            return False
+        dones = np.zeros(L, dtype=bool)
+        dones[-1] = True
+        rewards = np.zeros(L, dtype=np.float32)
+        success = bool(msg.get("success", False))
+        if success:
+            rewards[-1] = 1.0
+
+        self._ingest_episode(
+            {
+                "success": success,
+                "outcome": msg.get("outcome", "timeout"),
+                "transitions": {
+                    "states": states,
+                    "base_actions": base_actions,
+                    "frames_main_u8": frames_m,
+                    "frames_wrist_u8": frames_w,
+                    "action": actions,
+                    "done": dones,
+                    "reward": rewards,
+                    "intervened": intervened,
+                },
+            }
+        )
+        return True
+
     def _ingest_episode(self, msg: dict) -> None:
         tr = msg["transitions"]
         L = int(tr["action"].shape[0])
         if L == 0:
             return
 
-        # Support compact (L+1) contiguous frame transfer (50% less bandwidth) + legacy per-step format
         if "frames_main_u8" in tr:
             obs_state = torch.from_numpy(tr["states"][:-1])
             nxt_state = torch.from_numpy(tr["states"][1:])
@@ -258,6 +329,14 @@ class LearnerEngine:
         ep_ms = self.lane_shaper.add_dino_to_episode_tensordict(ep_ms)
         self.online_rb.extend(ep_ms)
 
+        # HIL-SERL dual buffer routing: also insert human-intervened transitions into `intvn_rb`
+        if "intervened" in tr:
+            intvn_mask = torch.as_tensor(tr["intervened"], dtype=torch.bool)
+            n_intvn = int(intvn_mask.sum().item())
+            if n_intvn > 0:
+                self.intvn_rb.extend(ep_ms[intvn_mask])
+                self.intvn_steps += n_intvn
+
         self.online_steps += L
         self.online_episodes += 1
         if bool(msg.get("success", False)):
@@ -274,6 +353,13 @@ class LearnerEngine:
                 self.eval_episodes += 1
                 if bool(m.get("success", False)):
                     self.eval_successes += 1
+            elif mtype == "episode_chunk":
+                self._handle_episode_chunk(m)
+            elif mtype == "episode_abort":
+                self._handle_episode_abort(m)
+            elif mtype == "episode_commit":
+                if self._handle_episode_commit(m):
+                    ingested += 1
             elif mtype == "episode":
                 self._ingest_episode(m)
                 ingested += 1
@@ -281,10 +367,16 @@ class LearnerEngine:
 
     def _sample_mixed_batch(self):
         on_b = self.online_rb.sample(self.online_batch_size).to(self.device)
-        if self.offline_batch_size > 0:
-            off_b = self.offline_rb.sample(self.offline_batch_size).to(self.device)
-            return torch.cat([on_b, off_b], dim=0)
-        return on_b
+        if self.offline_batch_size <= 0:
+            return on_b
+        if len(self.intvn_rb) > 0 and self.offline_batch_size >= 2:
+            intvn_bs = self.offline_batch_size // 2
+            demo_bs = self.offline_batch_size - intvn_bs
+            demo_b = self.offline_rb.sample(demo_bs).to(self.device)
+            intvn_b = self.intvn_rb.sample(intvn_bs).to(self.device)
+            return torch.cat([on_b, demo_b, intvn_b], dim=0)
+        off_b = self.offline_rb.sample(self.offline_batch_size).to(self.device)
+        return torch.cat([on_b, off_b], dim=0)
 
     def _run_critic_warmup(self) -> None:
         for _ in range(self.algo_cfg.critic_warmup_steps):
@@ -325,6 +417,7 @@ class LearnerEngine:
 
         self.grad_steps += 1
         metrics["learner/online_steps"] = float(self.online_steps)
+        metrics["learner/intvn_steps"] = float(self.intvn_steps)
         metrics["learner/online_episodes"] = float(self.online_episodes)
         metrics["learner/grad_steps"] = float(self.grad_steps)
 
@@ -347,6 +440,7 @@ class LearnerEngine:
             {
                 "agent": self.agent.state_dict(),
                 "online_steps": self.online_steps,
+                "intvn_steps": self.intvn_steps,
                 "grad_steps": self.grad_steps,
                 "online_episodes": self.online_episodes,
             },

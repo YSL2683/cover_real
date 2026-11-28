@@ -1,20 +1,16 @@
 #!/usr/bin/env python
-"""Stage 5: Decoupled Real-Robot Actor Process (Hardware Control, Operator UI, Episode Dispatch).
-
-Supports BOTH:
-  - Single-PC mode (local dataset + BC checkpoint + atomic weight file)
-  - 2-PC Stateless Robot-PC mode (`--server-host <SERVER_IP>`): zero local data/checkpoint files required;
-    bootstraps BasePolicy + Normalization stats + Actor weights directly over TCP RPC from `4_run_learner.py`!
+"""Stage 5: Decoupled Real-Robot Actor Process (HIL-SERL Dual-Channel ZMQ + Live Teleop Intervention).
 
 Operator Controls (in IDLE):
-  c = Start training rollout episode (syncs latest Learner weights first)
+  c = Start training rollout episode (applies latest ZMQ SUB Learner weights)
   e = Start evaluation-only rollout episode (zero exploration noise, excluded from replay buffer)
   q = Quit cleanly and return arm to rest pose
 
 Operator Controls (during RUNNING):
+  i = Toggle live Human-in-the-Loop teleop takeover (`--hil-teleop` enabled)
   s = Mark SUCCESS (+1.0 sparse reward) & return to eval_init
   f = Mark FAIL / STOP (0.0 sparse reward) & return to eval_init
-  x = DISCARD episode (excluded from replay buffer) & return to eval_init
+  x = DISCARD episode (aborts streamed chunks, excluded from replay buffer) & return to eval_init
 """
 from __future__ import annotations
 
@@ -45,6 +41,7 @@ from cover_real.policies import load_policy
 from cover_real.rl.normalization import ActionScaler, StateStandardizer
 from cover_real.robots import MockRobot, create_robot
 from cover_real.runtime import ActorRunner, AtomicWeightStore, CameraDisplay, EpisodeClient, KeyListener
+from cover_real.teleop import MockTeleop, create_teleop
 
 
 def main():
@@ -53,8 +50,10 @@ def main():
     parser.add_argument("--dataset-dir", type=str, default=None)
     parser.add_argument("--bc-ckpt", type=str, default=None)
     parser.add_argument("--work-dir", type=str, default=None)
-    parser.add_argument("--server-host", type=str, default=None, help="Learner Server IP (enables stateless 2-PC RPC mode)")
-    parser.add_argument("--server-port", type=int, default=None, help="Learner TCP port (default: ipc.port or 6120)")
+    parser.add_argument("--server-host", type=str, default=None, help="Learner Server IP (enables stateless 2-PC ZMQ mode)")
+    parser.add_argument("--server-port", type=int, default=None, help="Learner ZMQ ROUTER port (default: ipc.port or 6120)")
+    parser.add_argument("--broadcast-port", type=int, default=None, help="Learner ZMQ PUB weight port (auto-discovered)")
+    parser.add_argument("--hil-teleop", action="store_true", help="Enable live HIL-SERL [i] teleop intervention")
     parser.add_argument("--fp16-base", action="store_true", help="Run BC base policy in CUDA FP16 for small-VRAM GPUs")
     parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--no-display", action="store_true")
@@ -68,15 +67,23 @@ def main():
     agent_cfg, algo_cfg = build_rl_configs(cfg, device=args.device)
     ipc_cfg = cfg.get("ipc", {})
     port = int(args.server_port if args.server_port is not None else ipc_cfg.get("port", 6120))
+    bport = args.broadcast_port if args.broadcast_port is not None else ipc_cfg.get("broadcast_port")
+    chunk_size = int(ipc_cfg.get("stream_chunk_size", 20))
+    sync_in_ep = bool(ipc_cfg.get("sync_weights_in_episode", True))
     fp16_base = bool(args.fp16_base or cfg.get("fp16_base", False))
     ddim_steps = cfg.get("bc", {}).get("ddim_steps")
 
+    teleop = None
     if args.mock:
         robot = MockRobot(action_dim=dim)
         cams = {"main": MockCamera(640, 480, 80), "wrist": MockCamera(640, 480, 120)}
+        if args.hil_teleop:
+            teleop = MockTeleop(action_dim=dim)
     else:
         robot = create_robot(cfg["robot"])
         cams = {k: create_camera(v) for k, v in cfg["cameras"].items()}
+        if args.hil_teleop:
+            teleop = create_teleop(cfg["teleop"])
 
     limits = None
     if "joint_limits_min_deg" in cfg and "joint_limits_max_deg" in cfg:
@@ -90,6 +97,8 @@ def main():
         joint_limits_deg=limits,
     )
     real_env.connect()
+    if teleop is not None:
+        teleop.connect()
 
     dataset_dir = Path(args.dataset_dir or (REPO_ROOT / "data" / task))
     bc_ckpt = Path(args.bc_ckpt or (REPO_ROOT / "checkpoints" / task / "bc_policy.pt"))
@@ -100,16 +109,20 @@ def main():
         target_host = args.server_host or ipc_cfg.get("host", "127.0.0.1")
         if target_host == "0.0.0.0":
             target_host = "127.0.0.1"
-        print(f"[Actor] Bootstrapping statelessly from Learner RPC at {target_host}:{port} (fp16_base={fp16_base})...")
+        print(f"[Actor] Bootstrapping statelessly via ZMQ from {target_host}:{port} (fp16_base={fp16_base})...")
         actor = ActorRunner.from_remote_learner(
             real_env=real_env,
             host=target_host,
             port=port,
+            broadcast_port=bport,
             agent_cfg=agent_cfg,
             algo_cfg=algo_cfg,
             device=args.device,
             ddim_steps=ddim_steps,
             fp16_base=fp16_base,
+            teleop=teleop,
+            stream_chunk_size=chunk_size,
+            sync_weights_in_episode=sync_in_ep,
         )
         wrapped_env = actor.env
     else:
@@ -123,13 +136,16 @@ def main():
         target_host = ipc_cfg.get("host", "127.0.0.1")
         if target_host == "0.0.0.0":
             target_host = "127.0.0.1"
-        client = EpisodeClient(host=target_host, port=port)
+        client = EpisodeClient(host=target_host, port=port, broadcast_port=bport)
         actor = ActorRunner(
             wrapped_env=wrapped_env,
             agent_cfg=agent_cfg,
             algo_cfg=algo_cfg,
             client=client,
             weight_store=AtomicWeightStore(work_dir / "actor_latest.pt"),
+            teleop=teleop,
+            stream_chunk_size=chunk_size,
+            sync_weights_in_episode=sync_in_ep,
         )
 
     keys = KeyListener()
@@ -139,15 +155,22 @@ def main():
 
     print("\n[Actor] Connected and ready.")
     print("IDLE Controls   : [c] start train rollout | [e] start eval rollout | [q] quit")
-    print("RUNNING Controls: [s] success (+1) | [f] fail/stop (0) | [x] discard episode\n")
+    hil_hint = " | [i] toggle HIL teleop" if teleop is not None else ""
+    print(f"RUNNING Controls: [s] success (+1) | [f] fail/stop (0) | [x] discard episode{hil_hint}\n")
 
     if not args.mock:
         real_env.robot.move_to_eval_pose(duration=4.0)
 
     ep_num = 0
+    last_idle_rpc = 0.0
     try:
         while True:
-            actor.sync_weights()
+            now = time.monotonic()
+            allow_rpc = (now - last_idle_rpc) >= 1.0
+            actor.sync_weights(allow_rpc_fallback=allow_rpc)
+            if allow_rpc:
+                last_idle_rpc = now
+
             _, info = real_env.get_obs()
             idle_tag = (
                 f"IDLE ({'RL' if actor.warmup_done else 'WARMUP'} "
@@ -183,6 +206,9 @@ def main():
     finally:
         display.stop()
         keys.stop()
+        if teleop is not None:
+            teleop.disconnect()
+        actor.close()
         wrapped_env.close()
 
 

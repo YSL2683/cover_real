@@ -53,15 +53,16 @@ def compute_episode_multistep(episode_td: TensorDict, n_steps: int = 3, gamma: f
 
 def make_replay_buffer(
     max_size: int,
-    batch_size: int,
+    batch_size: int | None = None,
     scratch_dir: str | Path | None = None,
 ) -> TensorDictReplayBuffer:
+    del batch_size  # Explicit batch size is passed at .sample(n) call sites
     if scratch_dir is not None:
         Path(scratch_dir).mkdir(parents=True, exist_ok=True)
         storage = LazyMemmapStorage(max_size=max_size, scratch_dir=str(scratch_dir))
     else:
         storage = LazyTensorStorage(max_size=max_size)
-    return TensorDictReplayBuffer(storage=storage, batch_size=max(1, int(batch_size)))
+    return TensorDictReplayBuffer(storage=storage)
 
 
 def populate_offline_buffer(

@@ -8,10 +8,11 @@
 
 ## 핵심 아키텍처 특징
 
-1. **Actor–Learner 완전 분리 (1-PC 로컬 & 2-PC LAN 분산 실행 모두 지원)**
-   - **Actor 프로세스 (`scripts/5_run_actor.py`):** 로봇 제어 주기(`20~30Hz`) + CAN 스플라인 보간 스레드(`180Hz`) 전담. 에피소드 수행 중에는 네트워크 송수신이나 DINOv2 연산을 일절 수행하지 않아 **실시간 제어 지터(jitter) 0ms** 보장. 저사양 GPU 로봇 PC를 위한 **기저 정책 FP16 추론(`--fp16-base`)** 지원.
-   - **Stateless 2-PC 모드 (`--server-host <SERVER_IP>`):** 로봇 PC에는 데이터셋(`data/`)이나 체크포인트(`checkpoints/`) 파일이 전혀 없어도 됩니다. 시작 시 서버 PC의 Learner로부터 TCP RPC로 기저 정책·정규화 통계·초기 Actor 가중치를 자동 부트스트랩하고, 매 에피소드 종료 직후 연속 프레임 압축 포맷(`L+1` uint8 프레임, 에피소드당 약 3~4MB)으로 전송한 뒤 최신 Actor 가중치(`~2MB`)만 받아옵니다.
-   - **Learner 프로세스 (`scripts/4_run_learner.py`) & Data Server (`scripts/0_run_data_server.py`):** 서버 PC에서 모든 시연 데이터·리플레이 버퍼·체크포인트를 중앙 관리하며, 배치 단위 DINOv2 임베딩 추출, 정확(exact) 에피소드 n-step 리턴 변환, LaNE PBRS 보상 형성, **UTD 비율 제한(`grad_steps <= online_steps * target_utd`)** 기반 Critic/Actor 업데이트를 수행합니다.
+1. **HIL-SERL / `agentlace` 기반 Dual-Channel ZeroMQ + LZ4 비동기 통신 (1-PC & 2-PC 공통)**
+   - **제어 지터(jitter) 0ms 보장 (`scripts/5_run_actor.py`):** 로봇 제어 스레드에서는 소켓 송수신이나 직렬화/압축을 일절 수행하지 않습니다.
+   - **Channel 1 — 비동기 청크 스트리밍 & RPC (`ZMQ ROUTER/REQ`, 기본 포트 `6120`):** 에피소드 도중 `stream_chunk_size`(기본 20스텝)마다 백그라운드 전용 스레드가 **LZ4 고속 프레임 압축 + 0-RTT SHA256 HMAC**으로 데이터를 분할 전송(`episode_chunk`)하고, 종료 시 꼬리 스텝만 `episode_commit`으로 확정합니다(`x` 폐기 시 `episode_abort`로 즉시 드롭). 시작 시 `get_bootstrap` RPC로 무상태(Stateless) 로봇 PC 부트스트랩을 수행합니다.
+   - **Channel 2 — 비차단 가중치 브로드캐스트 (`ZMQ PUB/SUB`, 기본 포트 `6121`):** Learner가 가중치를 갱신하면 `publish_weights`로 즉시 브로드캐스트하고, Actor 백그라운드 구독 스레드가 최신 프레임만 디코딩해 메모리에 적재합니다. 제어 루프는 `< 2µs` 메모리 포인터 스왑만으로 **에피소드 도중에도 무지연 가중치 핫스왑(`sync_weights_in_episode`)** 을 수행합니다.
+   - **HIL-SERL 실시간 인간 개입 (`--hil-teleop`, `i` 키 토글):** 롤아웃 도중 오퍼레이터가 개입해 교정한 전이는 `online_rb`뿐 아니라 전용 **`intvn_rb`(`intvn_data_store`)** 에도 자동 라우팅되어 RLPD 우선 샘플링에 반영됩니다.
 2. **단일 팔 + 듀얼 InnoMaker USB UVC 카메라 표준 규격**
    - **지원 로봇:**
      - **AgileX PiPER (`piper_sdk`):** 6축 + 그리퍼 (`7D`, 단위: `deg`), 180Hz 3차 `TrajectoryStitcher` 보간, `PiperLeader` 마스터 팔 텔레오퍼레이션
@@ -132,7 +133,8 @@ bash scripts/run_rl_single_pc.sh configs/piper_default.yaml
 | **IDLE** | `c` | 최신 Learner 가중치 동기화 후 **학습 에피소드** 시작 |
 | **IDLE** | `e` | 최신 Learner 가중치 동기화 후 **평가 전용 에피소드** 시작 (탐색 노이즈 0, 버퍼 미저장) |
 | **IDLE** | `q` | 안전 복귀 후 종료 |
-| **RUNNING** | `s` | **성공 종료 (`reward = +1.0`)** → Learner로 에피소드 전송 후 초기자세(`eval_init`) 복귀 |
+| **RUNNING** | `i` | **실시간 인간 개입(HIL) 토글** (`--hil-teleop` 사용 시 텔레옵 제어권 즉시 인계/해제 → `intvn_rb` 반영) |
+| **RUNNING** | `s` | **성공 종료 (`reward = +1.0`)** → `episode_commit` 확정 후 초기자세(`eval_init`) 복귀 |
 | **RUNNING** | `f` | **실패/중단 종료 (`reward = 0.0`)** → Learner로 에피소드 전송 후 초기자세 복귀 |
 | **RUNNING** | `x` | **에피소드 폐기** → Learner로 전송하지 않고 메모리에서 즉시 삭제 후 초기자세 복귀 |
 
