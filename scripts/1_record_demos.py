@@ -134,7 +134,10 @@ def main():
     display = CameraDisplay(enabled=not args.no_display, window_name="cover_real Demo Recorder")
 
     print(f"\n[Recorder] Output: {out_desc} (existing={recorder.num_saved_episodes}, target={args.num_episodes})")
-    print("Controls: [c] start episode | [s] save & re-home | [x] discard & re-home | [q] quit\n")
+    print("Keyboard Controls : [c] start episode | [s] save & re-home | [x] discard & re-home | [q] quit")
+    if hasattr(teleop, "poll_event"):
+        print("Pico VR Controls  : [Right Stick ->] start / save | [Right Stick <-] discard | [Y] quit")
+    print()
 
     recording = False
     step = 0
@@ -144,6 +147,8 @@ def main():
         while recorder.num_saved_episodes < args.num_episodes:
             t0 = time.perf_counter()
             k = keys.poll()
+            if k is None and hasattr(teleop, "poll_event"):
+                k = teleop.poll_event(recording=recording)
 
             if k == "q":
                 print("\n[Recorder] Quit requested.")

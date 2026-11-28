@@ -1,0 +1,125 @@
+# AgileX PiPER Single-Arm + Pico VR Teleop (xrobotoolkit_sdk + Placo 6-DoF IK) + Dual InnoMaker USB Cameras
+# Matches manipulation_pipeline single-arm Pico VR setup (`gripper_mode: direct`).
+task_name: piper_task
+control_freq: 30.0
+max_episode_steps: 450
+max_step_delta_deg: 12.0
+fp16_base: false           # Set true on small-VRAM Robot PC GPUs (e.g. RTX 2060/3060)
+
+# Joint limits in degrees: [j1..j6, direct slave gripper (0..105 deg)]
+joint_limits_min_deg: [-150.0, 0.0, -170.0, -100.0, -75.0, -110.0, -5.0]
+joint_limits_max_deg: [150.0, 180.0, 0.0, 100.0, 75.0, 120.0, 105.0]
+
+robot:
+  type: piper
+  can_name: can_slave      # Use "can_master" if driving left arm
+  use_interpolation: true
+  interpolation_freq: 180.0
+  gripper_mode: direct     # Direct slave gripper angle matching BiPiperXRTeleop
+
+teleop:
+  type: piper_xr
+  hand: right              # "right" (can_slave) or "left" (can_master)
+  dt: 0.0333333
+  position_scale: 1.0
+  rotation_scale: 1.0
+  clutch_threshold: 0.9    # Hold controller Grip (>0.9) to move arm
+  euro_min_cutoff: 1.0
+  euro_beta: 0.01
+  euro_d_cutoff: 1.0
+  gripper_open_pos: 101.4  # Right arm default (use 90.0 / close 10.4 for calibrated left arm)
+  gripper_close_pos: 0.0
+  gripper_trigger_deadzone: 0.1
+  motion_tracker_serial: "" # Optional Pico Motion Tracker serial for link3 elbow retargeting
+  enable_vr_buttons: true   # Right stick ->: start/save, Right stick <-: discard, Y: quit
+
+cameras:
+  main:
+    type: innomaker
+    index_or_path: 0       # Replace with "/dev/v4l/by-path/pci-...-video-index0"
+    width: 640
+    height: 480
+    fps: 30
+    fourcc: MJPG
+    rotation: 0
+    auto_exposure: false
+    exposure: 150
+    auto_wb: false
+    wb_temperature: 4600
+  wrist:
+    type: innomaker
+    index_or_path: 2       # Replace with "/dev/v4l/by-path/pci-...-video-index0"
+    width: 640
+    height: 480
+    fps: 30
+    fourcc: MJPG
+    rotation: 180
+    auto_exposure: false
+    exposure: 150
+    auto_wb: false
+    wb_temperature: 4600
+
+bc:
+  policy: diffusion
+  steps: 50000
+  batch_size: 64
+  save_freq: 10000
+  ddim_steps: 10
+  n_obs_steps: 2
+  horizon: 16
+  n_action_steps: 8
+
+e2c:
+  mode: decoupled
+  z_dim: 8
+  epochs: 500
+  batch_size: 128
+  mse_tol: 0.01
+
+ipc:
+  bind_host: "0.0.0.0"
+  host: "127.0.0.1"
+  port: 6120
+  broadcast_port: 6121
+  stream_chunk_size: 20
+  sync_weights_in_episode: true
+
+agent:
+  actor_lr: 1.0e-6
+  critic_lr: 1.0e-4
+  critic_target_tau: 0.005
+  actor:
+    action_scale: 0.1
+    actor_last_layer_init_scale: 0.0
+    action_l2_reg_weight: 5.0e-5
+  critic:
+    num_q: 10
+    min_q_heads: 2
+
+algo:
+  batch_size: 256
+  buffer_size: 100000
+  learning_starts: 900
+  critic_warmup_steps: 1000
+  actor_lr_warmup_steps: 500
+  gamma: 0.99
+  n_step: 3
+  target_utd: 4.0
+  actor_update_cadence: 4
+  offline_fraction: 0.5
+  random_action_noise_scale: 0.08
+  use_base_policy_for_warmup: true
+  stddev_max: 0.05
+  stddev_min: 0.05
+  reward_type: reward_pbrs_no_mask_nstep_weighted_time
+  p_reward: 0.1
+  reward_beta: 1.0
+  reward_alpha: 0.98
+  reward_w_m: 0.3
+  reward_w_w: 0.7
+  e2c_mode: decoupled
+  z_dim: 8
+  freeze_e2c: true
+  weight_publish_interval: 50
+  checkpoint_interval: 1000
+  pause_update_during_episode: false

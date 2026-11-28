@@ -24,7 +24,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-piper = ["piper_sdk"]
+piper = ["piper_sdk", "placo"]
 nero = ["pyAgxArm", "placo"]
 cameras = ["pyrealsense2", "pyorbbecsdk"]
 logging = ["wandb", "tensorboard"]
@@ -32,3 +32,6 @@ dev = ["pytest>=7.0"]
 
 [tool.setuptools.packages.find]
 include = ["cover_real*"]
+
+[tool.setuptools.package-data]
+cover_real = ["assets/*.urdf"]

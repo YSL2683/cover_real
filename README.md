@@ -15,7 +15,7 @@
    - **HIL-SERL 실시간 인간 개입 (`--hil-teleop`, `i` 키 토글):** 롤아웃 도중 오퍼레이터가 개입해 교정한 전이는 `online_rb`뿐 아니라 전용 **`intvn_rb`(`intvn_data_store`)** 에도 자동 라우팅되어 RLPD 우선 샘플링에 반영됩니다.
 2. **단일 팔 + 듀얼 InnoMaker USB UVC 카메라 표준 규격**
    - **지원 로봇:**
-     - **AgileX PiPER (`piper_sdk`):** 6축 + 그리퍼 (`7D`, 단위: `deg`), 180Hz 3차 `TrajectoryStitcher` 보간, `PiperLeader` 마스터 팔 텔레오퍼레이션
+     - **AgileX PiPER (`piper_sdk`):** 6축 + 그리퍼 (`7D`, 단위: `deg`), 180Hz 3차 `TrajectoryStitcher` 보간, **Pico VR 단일팔 6-DoF IK (`PiperXRTeleop`, `configs/piper_pico_vr.yaml`)** 및 `PiperLeader` 마스터 팔 텔레오퍼레이션 모두 지원
      - **AgileX Nero (`pyAgxArm` `v112`):** 7축 + 그리퍼 (`8D`, 단위: `deg`), 180Hz 5차 웨이포인트 보간 + 안전 복귀 경유점(`recovery_waypoints`), 단일 팔 XR IK(`placo`) 텔레오퍼레이션
    - **기본 카메라 (`type: innomaker`, `observation.images.main`, `observation.images.wrist`):**
      - Linux `CAP_V4L2` + `MJPG` 저지연(`BUFFERSIZE=1`) 비동기 스레드 캡처 및 `128×128` RGB 자동 변환
@@ -53,9 +53,13 @@ python scripts/check_cameras.py --config configs/piper_default.yaml --save-previ
 # [Server PC] 중앙 데이터 수신 서버 실행
 python scripts/0_run_data_server.py --config configs/piper_default.yaml --port 6120
 
-# [Robot PC] CAN 활성화 후 원격 녹화 (로컬 저장 없이 Server PC로 즉시 전송)
+# [Robot PC - 마스터 팔 텔레옵] CAN 활성화 후 원격 녹화
 bash scripts/can_setup.sh can_master can_slave
 python scripts/1_record_demos.py --config configs/piper_default.yaml --server-host 192.168.0.10 --num-episodes 50
+
+# [Robot PC - Pico VR 단일팔 텔레옵] (Grip > 0.9 클러치, Trigger 그리퍼, 우측 스틱 -> 시작/저장, <- 폐기, Y 종료)
+bash scripts/can_setup.sh can_slave
+python scripts/1_record_demos.py --config configs/piper_pico_vr.yaml --server-host 192.168.0.10 --num-episodes 50
 ```
 
 ### 2. 기저 BC 정책 및 LaNE E2C 사전학습 (Server PC)

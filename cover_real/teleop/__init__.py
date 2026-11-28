@@ -1,8 +1,10 @@
 from cover_real.teleop.nero_xr import NeroXRTeleop
 from cover_real.teleop.piper_leader import BaseTeleop, MockTeleop, PiperLeaderTeleop
+from cover_real.teleop.piper_xr import PiperXRTeleop
 
 TELEOP_REGISTRY = {
     "piper_leader": PiperLeaderTeleop,
+    "piper_xr": PiperXRTeleop,
     "nero_xr": NeroXRTeleop,
     "mock": MockTeleop,
 }
@@ -16,4 +18,11 @@ def create_teleop(config: dict) -> BaseTeleop:
     return TELEOP_REGISTRY[t_type](**cfg)
 
 
-__all__ = ["BaseTeleop", "MockTeleop", "NeroXRTeleop", "PiperLeaderTeleop", "create_teleop"]
+__all__ = [
+    "BaseTeleop",
+    "MockTeleop",
+    "NeroXRTeleop",
+    "PiperLeaderTeleop",
+    "PiperXRTeleop",
+    "create_teleop",
+]
