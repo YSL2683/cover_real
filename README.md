@@ -124,19 +124,12 @@ Pico VR 텔레오퍼레이션은 **Robot PC 호스트에서 실행되는 PC Serv
 2. **PICO 헤드셋 연결:**
    - PICO 헤드셋과 Robot PC를 **동일 Wi-Fi / LAN 네트워크**에 연결합니다.
    - PICO 내 `XRoboToolkit` 앱에서 Robot PC의 LAN IP를 입력하고 연결 상태가 `WORKING`인지 확인합니다.
-3. **Docker 컨테이너에 `xrobotoolkit_sdk` 설치 및 이미지 커밋:**
-   - `cover-real:actor` 이미지에는 `cmake`, `build-essential`, `pybind11`이 이미 포함되어 있습니다. 아래와 같이 `XRoboToolkit-PC-Service-Pybind`를 빌드한 뒤 이미지에 반영하면 `docker compose up` 시마다 유지됩니다:
+3. **컨테이너 내부 `xrobotoolkit_sdk` 확인:**
+   - `Dockerfile`의 `actor` 타겟에 `xrobotoolkit-sdk`가 포함되어 있으므로 `docker compose --profile robot-web build` 시 자동으로 설치됩니다. 아래와 같이 호스트의 `RoboticsServiceProcess`를 띄운 상태에서 컨테이너 import 동작만 한 번 확인하면 됩니다:
    ```bash
-   # (호스트에서 바인딩 소스 클론 후 컨테이너 내에서 설치 -> cover-real:actor 이미지로 저장)
-   git clone https://github.com/XR-Robotics/XRoboToolkit-PC-Service-Pybind.git /tmp/xrt_pybind
-   docker run -it --name xrt_builder \
-     -v /tmp/xrt_pybind:/tmp/xrt_pybind \
-     cover-real:actor \
-     bash -c "cd /tmp/xrt_pybind && python3 setup.py install && python3 -c 'import xrobotoolkit_sdk; print(\"xrt OK\")'"
-   docker commit xrt_builder cover-real:actor
-   docker rm xrt_builder
+   docker compose --profile robot-web run --rm web-robot \
+     python3 -c "import xrobotoolkit_sdk; print('xrt OK')"
    ```
-   > 이후 `docker compose --profile robot-web up --no-build`로 실행하면 커밋된 `cover-real:actor` 이미지가 그대로 사용됩니다.
 
 ---
 

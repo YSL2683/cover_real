@@ -58,6 +58,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libglfw3 \
     && rm -rf /var/lib/apt/lists/*
 
-RUN python3 -m pip install pybind11 python-can "mujoco>=3.1" -e ".[piper,sim]"
+RUN python3 -m pip install pybind11 python-can "mujoco>=3.1" -e ".[piper,sim,vr]"
 
 CMD ["python3", "scripts/run_web_gui.py", "--role", "robot", "--config", "configs/piper_pico_vr.yaml"]
