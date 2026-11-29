@@ -79,6 +79,26 @@ def test_lz4_hmac_wire_packing_and_zmq_pubsub():
         srv.stop()
 
 
+def test_unpack_payload_cross_version_numpy_compat(monkeypatch):
+    from cover_real.runtime import ipc as ipc_mod
+
+    arr = np.arange(12, dtype=np.float32).reshape(3, 4)
+    wire = pack_payload({"arr": arr, "scalar": np.float32(1.5), "flag": np.bool_(True)})
+
+    orig_find = ipc_mod._CompatUnpickler._find_global
+
+    def _simulate_numpy1_find(self, module, name):
+        if module == "numpy._core" or module.startswith("numpy._core."):
+            raise ModuleNotFoundError(f"No module named {module!r}", name=module)
+        return orig_find(self, module, name)
+
+    monkeypatch.setattr(ipc_mod._CompatUnpickler, "_find_global", _simulate_numpy1_find)
+    restored = unpack_payload(wire)
+    assert np.array_equal(restored["arr"], arr)
+    assert float(restored["scalar"]) == pytest.approx(1.5)
+    assert bool(restored["flag"]) is True
+
+
 def test_hf_hub_dataset_upload_and_download_roundtrip(tmp_path):
     src_dir = tmp_path / "robot_pc" / "data" / "piper_task"
     rec = EpisodeRecorder(src_dir, robot_type="piper", fps=30.0, state_dim=PIPER_ACTION_DIM, action_dim=PIPER_ACTION_DIM)

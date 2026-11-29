@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import hmac
+import io
 import pickle
 import queue
+import sys
 import threading
 import time
 import zlib
@@ -34,6 +36,23 @@ def pack_payload(obj: Any, authkey: bytes = DEFAULT_AUTHKEY) -> bytes:
     return mac + body
 
 
+class _CompatUnpickler(pickle.Unpickler):
+    """Unpickler supporting cross-version NumPy module moves (`numpy._core` <-> `numpy.core`)."""
+
+    def _find_global(self, module: str, name: str) -> Any:
+        return super().find_class(module, name)
+
+    def find_class(self, module: str, name: str) -> Any:
+        try:
+            return self._find_global(module, name)
+        except ModuleNotFoundError:
+            if module == "numpy._core" or module.startswith("numpy._core."):
+                return self._find_global("numpy.core" + module[len("numpy._core") :], name)
+            if module == "numpy.core" or module.startswith("numpy.core."):
+                return self._find_global("numpy._core" + module[len("numpy.core") :], name)
+            raise
+
+
 def unpack_payload(wire: bytes, authkey: bytes = DEFAULT_AUTHKEY) -> Any:
     """Verify 0-RTT SHA256 HMAC, decompress LZ4/zlib frame, and unpickle."""
     if len(wire) <= _HMAC_LEN + 1:
@@ -53,7 +72,7 @@ def unpack_payload(wire: bytes, authkey: bytes = DEFAULT_AUTHKEY) -> Any:
         raw = zlib.decompress(comp)
     else:
         raise ValueError(f"Unknown IPC compression header {magic!r}")
-    return pickle.loads(raw)
+    return _CompatUnpickler(io.BytesIO(raw)).load()
 
 
 def _parse_bound_endpoint(endpoint: str, fallback_host: str) -> tuple[str, int]:
@@ -169,8 +188,13 @@ class EpisodeServer:
                 try:
                     msg = unpack_payload(wire, self.authkey)
                 except Exception as e:
+                    sys.stderr.write(f"[EpisodeServer] Failed to unpack incoming frame ({len(wire)} bytes): {e}\n")
+                    sys.stderr.flush()
                     err_wire = pack_payload({"ok": False, "error": str(e)}, self.authkey)
-                    self._router.send_multipart([identity, empty, err_wire])
+                    try:
+                        self._router.send_multipart([identity, empty, err_wire])
+                    except zmq.ZMQError:
+                        break
                     continue
 
                 if not isinstance(msg, dict):
@@ -323,6 +347,8 @@ class EpisodeClient:
 
     def _sender_loop(self) -> None:
         sock: zmq.Socket | None = None
+        last_err_msg: str | None = None
+        last_err_ts: float = 0.0
         try:
             while not self._closed.is_set():
                 with self._q_cond:
@@ -333,21 +359,36 @@ class EpisodeClient:
                     msg, buffer_on_fail = self._send_queue[0]
                     self._inflight = True
 
-                wire = pack_payload(msg, self.authkey)
                 delivered = False
-                if sock is None:
-                    sock = self._make_req_socket(timeout_ms=3000)
+                err_detail: str | None = None
                 try:
+                    wire = pack_payload(msg, self.authkey)
+                    if sock is None:
+                        sock = self._make_req_socket(timeout_ms=3000)
                     sock.send(wire)
                     ack_wire = sock.recv()
                     ack = unpack_payload(ack_wire, self.authkey)
                     delivered = bool(isinstance(ack, dict) and ack.get("ok", True))
-                except Exception:
-                    try:
-                        sock.close(0)
-                    except Exception:
-                        pass
-                    sock = None
+                    if not delivered:
+                        err_detail = f"server rejected {msg.get('type', '?')!r}: {ack.get('error', ack) if isinstance(ack, dict) else ack!r}"
+                except Exception as e:
+                    err_detail = f"send {msg.get('type', '?')!r} failed: {e}"
+                    if sock is not None:
+                        try:
+                            sock.close(0)
+                        except Exception:
+                            pass
+                        sock = None
+
+                if err_detail is not None:
+                    now = time.monotonic()
+                    if err_detail != last_err_msg or (now - last_err_ts) >= 2.0:
+                        sys.stderr.write(f"[EpisodeClient] {err_detail}\n")
+                        sys.stderr.flush()
+                        last_err_msg = err_detail
+                        last_err_ts = now
+                else:
+                    last_err_msg = None
 
                 with self._q_cond:
                     if delivered or not buffer_on_fail:
