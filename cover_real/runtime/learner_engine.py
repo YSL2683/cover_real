@@ -94,6 +94,10 @@ class LearnerEngine:
             batch_size=max(1, self.offline_batch_size),
             scratch_dir=offline_scratch,
         )
+        print(
+            f"[Learner] Populating offline buffer ({dataset.num_episodes} eps, {est_offline} steps) on {self.device}...",
+            flush=True,
+        )
         populate_offline_buffer(
             dataset=dataset,
             rb=self.offline_rb,

@@ -7,13 +7,8 @@
 """
 from __future__ import annotations
 
-import os
-
-os.environ.setdefault("OMP_NUM_THREADS", "1")
-os.environ.setdefault("MKL_NUM_THREADS", "1")
-os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
-
 import argparse
+import os
 import sys
 import time
 from pathlib import Path
@@ -52,6 +47,11 @@ def main():
     parser.add_argument("--wandb-project", type=str, default=None)
     parser.add_argument("--wandb-name", type=str, default=None)
     args = parser.parse_args()
+
+    if torch.device(args.device).type == "cpu":
+        torch.set_num_threads(min(8, os.cpu_count() or 4))
+    else:
+        torch.set_num_threads(1)
 
     cfg = load_yaml_config(args.config)
     task = cfg["task_name"]

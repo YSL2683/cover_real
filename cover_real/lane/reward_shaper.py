@@ -121,12 +121,17 @@ class LaNERewardShaper:
         dino_obs_list = []
         dino_next_list = []
         n = len(rb)
+        log_every = max(batch_size, ((n // 4) // batch_size + 1) * batch_size) if n > 0 else batch_size
+        print(f"[LaNE] Precomputing DINOv2 offline embeddings (0/{n}) on {self.device}...", flush=True)
         for i in range(0, n, batch_size):
-            b = rb[i : min(i + batch_size, n)]
+            end_i = min(i + batch_size, n)
+            b = rb[i:end_i]
             d_obs = self.embed_images(b["obs", self.main_cam_key], b["obs", self.wrist_cam_key]).cpu()
             d_nxt = self.embed_images(b["next", "obs", self.main_cam_key], b["next", "obs", self.wrist_cam_key]).cpu()
             dino_obs_list.append(d_obs)
             dino_next_list.append(d_nxt)
+            if end_i == n or (end_i % log_every) < batch_size:
+                print(f"[LaNE] Precomputing DINOv2 offline embeddings ({end_i}/{n})...", flush=True)
 
         storage_td = rb._storage._storage
         storage_size = storage_td.shape[0]
