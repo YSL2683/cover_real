@@ -79,6 +79,20 @@ def test_lz4_hmac_wire_packing_and_zmq_pubsub():
         srv.stop()
 
 
+def test_episode_server_rejects_unregistered_rpcs_while_initializing():
+    srv = EpisodeServer(host="127.0.0.1", port=0, broadcast_port=0)
+    srv.start()
+    cli = EpisodeClient(host="127.0.0.1", port=srv.address[1])
+    try:
+        for rpc_type in ("get_bootstrap", "get_weights", "get_status", "set_warmup"):
+            with pytest.raises(RuntimeError, match="not ready yet"):
+                cli.request({"type": rpc_type}, timeout_ms=1000)
+        assert srv.pop_all() == []
+    finally:
+        cli.close()
+        srv.stop()
+
+
 def test_unpack_payload_cross_version_numpy_compat(monkeypatch):
     from cover_real.runtime import ipc as ipc_mod
 

@@ -23,6 +23,7 @@ _HMAC_LEN = 32
 _MAGIC_LZ4 = b"\x01"
 _MAGIC_ZLIB = b"\x02"
 _WEIGHTS_TOPIC = b"weights"
+_UNREADY_RPC_TYPES = frozenset({"get_bootstrap", "get_weights", "get_status", "set_warmup"})
 
 
 def pack_payload(obj: Any, authkey: bytes = DEFAULT_AUTHKEY) -> bytes:
@@ -208,6 +209,8 @@ class EpisodeServer:
                         resp.setdefault("broadcast_port", self._bound_pub_port)
                     except Exception as e:
                         resp = {"ok": False, "error": str(e)}
+                elif mtype in _UNREADY_RPC_TYPES:
+                    resp = {"ok": False, "error": f"RPC handler {mtype!r} not ready yet (Learner initializing)"}
                 else:
                     self._queue.put(msg)
                     resp = {"ok": True}
