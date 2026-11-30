@@ -17,12 +17,98 @@ from cover_real.config_loader import load_yaml_config
 from cover_real.constants import IMAGE_SIZE
 
 
+def run_live_viewer(args) -> None:
+    import threading
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    import numpy as np
+
+    cfg = load_yaml_config(args.config) if args.config else {"cameras": {}}
+    if args.mock or not args.config:
+        cams = {"main": MockCamera(640, 480, 90), "wrist": MockCamera(640, 480, 150)}
+    else:
+        cams = {k: create_camera(v) for k, v in cfg["cameras"].items()}
+    for cam in cams.values():
+        cam.connect()
+
+    latest: dict[str, bytes] = {}
+    stop = threading.Event()
+
+    def grab_loop():
+        while not stop.is_set():
+            frames = []
+            for name, cam in cams.items():
+                rgb = cam.get_image()
+                bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+                cv2.putText(bgr, name, (10, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 255, 0), 2)
+                frames.append(cv2.resize(bgr, (640, 480)))
+            combo = np.hstack(frames)
+            if args.serve:
+                ok, jpg = cv2.imencode(".jpg", combo, [cv2.IMWRITE_JPEG_QUALITY, 80])
+                if ok:
+                    latest["jpg"] = jpg.tobytes()
+            if args.view:
+                cv2.imshow("cover_real cameras (q to quit)", combo)
+                if (cv2.waitKey(1) & 0xFF) == ord("q"):
+                    stop.set()
+                    return
+            time.sleep(0.01)
+
+    try:
+        if args.serve:
+            class Handler(BaseHTTPRequestHandler):
+                def log_message(self, *a):
+                    pass
+
+                def do_GET(self):
+                    if self.path.startswith("/stream"):
+                        self.send_response(200)
+                        self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+                        self.end_headers()
+                        try:
+                            while not stop.is_set():
+                                jpg = latest.get("jpg")
+                                if jpg:
+                                    self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n" % len(jpg) + jpg + b"\r\n")
+                                time.sleep(0.033)
+                        except (BrokenPipeError, ConnectionResetError):
+                            pass
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html")
+                    self.end_headers()
+                    self.wfile.write(b"<html><body style='background:#111;margin:0'><img src='/stream' style='width:100%'></body></html>")
+
+            server = ThreadingHTTPServer(("0.0.0.0", args.serve), Handler)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            print(f"[check_cameras] Live viewer: http://localhost:{args.serve}  (Ctrl+C to quit)", flush=True)
+        t = threading.Thread(target=grab_loop, daemon=True)
+        t.start()
+        while t.is_alive() and not stop.is_set():
+            time.sleep(0.2)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop.set()
+        for cam in cams.values():
+            cam.disconnect()
+        if args.view:
+            cv2.destroyAllWindows()
+
+
 def main():
     parser = argparse.ArgumentParser(description="List V4L2/InnoMaker USB cameras and verify config streams.")
     parser.add_argument("--config", type=str, default=None, help="Optional YAML config to test main & wrist cameras")
     parser.add_argument("--save-preview", type=str, default=None, help="Directory to save raw + 128x128 preview PNGs")
     parser.add_argument("--mock", action="store_true", help="Use mock cameras for dry-run verification")
+    parser.add_argument("--view", action="store_true", help="Live OpenCV window viewer (needs a display / X11). Quit with 'q'")
+    parser.add_argument("--serve", type=int, default=None, metavar="PORT", help="Live browser viewer: MJPEG at http://localhost:PORT (works inside Docker)")
     args = parser.parse_args()
+
+    if args.view or args.serve:
+        run_live_viewer(args)
+        return
 
     if not args.mock:
         cams = discover_v4l2_cameras()

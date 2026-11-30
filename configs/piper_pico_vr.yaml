@@ -12,7 +12,7 @@ joint_limits_max_deg: [150.0, 180.0, 0.0, 100.0, 75.0, 120.0, 105.0]
 
 robot:
   type: piper
-  can_name: can_slave
+  can_name: can0
   use_interpolation: true
   interpolation_freq: 180.0
   gripper_mode: direct
@@ -38,27 +38,31 @@ teleop:
 cameras:
   main:
     type: innomaker
-    index_or_path: 0       # Fixed main camera
+    index_or_path: "/dev/v4l/by-path/pci-0000:0e:00.0-usb-0:4.3:1.0-video-index0" # Fixed main camera
     width: 640
     height: 480
     fps: 30
-    fourcc: MJPG
+    fourcc: YUYV
     rotation: 0
     auto_exposure: false
-    exposure: 150
-    auto_wb: false
+    exposure: 83           # 83 x 100us = 1/120 s (multiple of mains half-period -> no banding)
+    power_line_frequency: 60   # Korea 60 Hz mains anti-flicker
+    gain: 0
+    auto_wb: true
     wb_temperature: 4600
   wrist:
     type: innomaker
-    index_or_path: 2       # Wrist-mounted camera
+    index_or_path: "/dev/v4l/by-path/pci-0000:10:00.4-usb-0:1.1:1.0-video-index0" # Wrist-mounted camera
     width: 640
     height: 480
     fps: 30
-    fourcc: MJPG
-    rotation: 180
+    fourcc: YUYV
+    rotation: 0
     auto_exposure: false
-    exposure: 150
-    auto_wb: false
+    exposure: 83           # 83 x 100us = 1/120 s (multiple of mains half-period -> no banding)
+    power_line_frequency: 60   # Korea 60 Hz mains anti-flicker
+    gain: 0
+    auto_wb: true
     wb_temperature: 4600
 
 hf:

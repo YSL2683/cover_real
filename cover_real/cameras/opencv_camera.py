@@ -75,6 +75,9 @@ class OpenCVCamera(BaseCamera):
         exposure: int | None = None,
         auto_wb: bool | None = None,
         wb_temperature: int | None = None,
+        power_line_frequency: int | None = None,
+        gain: int | None = None,
+        brightness: int | None = None,
     ):
         # Convert numeric string ("0", "2") to int index automatically if passed via CLI/env
         if isinstance(index_or_path, str) and index_or_path.isdigit():
@@ -90,6 +93,9 @@ class OpenCVCamera(BaseCamera):
         self.exposure = exposure
         self.auto_wb = auto_wb
         self.wb_temperature = wb_temperature
+        self.power_line_frequency = power_line_frequency  # anti-flicker: 50 or 60 (Hz); 0 = off
+        self.gain = gain
+        self.brightness = brightness
 
         self._cap: cv2.VideoCapture | None = None
         self._connected = False
@@ -114,10 +120,35 @@ class OpenCVCamera(BaseCamera):
             self._cap.set(cv2.CAP_PROP_EXPOSURE, float(self.exposure))
         if self.auto_wb is not None:
             self._cap.set(cv2.CAP_PROP_AUTO_WB, 1 if self.auto_wb else 0)
-        if self.wb_temperature is not None:
+        if self.wb_temperature is not None and not self.auto_wb:
             self._cap.set(cv2.CAP_PROP_AUTO_WB, 0)
             self._cap.set(cv2.CAP_PROP_WB_TEMPERATURE, float(self.wb_temperature))
+        if self.gain is not None:
+            self._cap.set(cv2.CAP_PROP_GAIN, float(self.gain))
+        if self.brightness is not None:
+            self._cap.set(cv2.CAP_PROP_BRIGHTNESS, float(self.brightness))
+        self._apply_power_line_frequency()
 
+    def _apply_power_line_frequency(self) -> None:
+        """Set UVC power_line_frequency (0=off, 1=50Hz, 2=60Hz) via v4l2-ctl to suppress mains flicker banding."""
+        if self.power_line_frequency is None or not isinstance(self.index_or_path, (str, int)):
+            return
+        menu = {0: 0, 50: 1, 60: 2}.get(int(self.power_line_frequency))
+        if menu is None:
+            return
+        dev = self.index_or_path if isinstance(self.index_or_path, str) else f"/dev/video{self.index_or_path}"
+        try:
+            import subprocess
+
+            subprocess.run(
+                ["v4l2-ctl", "-d", dev, f"--set-ctrl=power_line_frequency={menu}"],
+                check=False,
+                timeout=3.0,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            pass
     def _process_bgr(self, bgr: np.ndarray) -> np.ndarray:
         rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
         if self.crop is not None:
@@ -132,6 +163,7 @@ class OpenCVCamera(BaseCamera):
         return rgb
 
     def connect(self) -> None:
+        cv2.setNumThreads(1)
         backend = self._select_backend()
         self._cap = cv2.VideoCapture(self.index_or_path, backend)
         if not self._cap.isOpened():
@@ -141,7 +173,7 @@ class OpenCVCamera(BaseCamera):
         self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
         self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
         self._cap.set(cv2.CAP_PROP_FPS, self.fps)
-        self._cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        self._cap.set(cv2.CAP_PROP_BUFFERSIZE, 2)
         self._apply_v4l2_controls()
 
         # Read warmup frame synchronously and re-apply manual V4L2 exposure/WB after STREAMON
