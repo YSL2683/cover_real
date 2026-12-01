@@ -40,9 +40,13 @@ def run_live_viewer(args) -> None:
             frames = []
             for name, cam in cams.items():
                 rgb = cam.get_image()
-                bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-                cv2.putText(bgr, name, (10, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 255, 0), 2)
-                frames.append(cv2.resize(bgr, (640, 480)))
+                bgr = cv2.resize(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), (640, 480))
+                # Guide 1 (Green): 480x480 square center crop -> dataset 128x128 & RL ViT 84x84
+                cv2.rectangle(bgr, (80, 0), (560, 479), (0, 255, 0), 2)
+                # Guide 2 (Yellow): 420x420 inner crop -> Diffusion & LaNE DINOv2 112x112
+                cv2.rectangle(bgr, (110, 30), (530, 450), (0, 255, 255), 2)
+                cv2.putText(bgr, f"{name} (G:128 Y:112)", (10, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (0, 255, 0), 2)
+                frames.append(bgr)
             combo = np.hstack(frames)
             if args.serve:
                 ok, jpg = cv2.imencode(".jpg", combo, [cv2.IMWRITE_JPEG_QUALITY, 80])

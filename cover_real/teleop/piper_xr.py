@@ -294,6 +294,8 @@ class PiperXRTeleop(BaseTeleop):
                 if num > 0:
                     poses = self._xrt.get_motion_tracker_pose()
                     serials = self._xrt.get_motion_tracker_serial_numbers()
+                    if self.motion_tracker_serial == "auto":
+                        return np.asarray(poses[0], dtype=np.float64)
                     for i in range(num):
                         if serials[i] == self.motion_tracker_serial:
                             return np.asarray(poses[i], dtype=np.float64)

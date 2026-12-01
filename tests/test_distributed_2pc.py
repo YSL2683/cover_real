@@ -160,6 +160,33 @@ def test_hf_hub_dataset_upload_and_download_roundtrip(tmp_path):
     assert ds.num_episodes == 2 and len(ds) == 8
 
 
+def test_hf_hub_online_buffer_upload(tmp_path):
+    from cover_real.data.hf_hub import upload_online_buffer_to_hub
+
+    work_dir = tmp_path / "server_pc" / "outputs" / "piper_task"
+    ep_dir = work_dir / "online_episodes"
+    ep_dir.mkdir(parents=True)
+    for idx, succ in enumerate((True, False)):
+        np.savez_compressed(
+            ep_dir / f"online_ep_{idx:05d}.npz",
+            action=np.zeros((5, PIPER_ACTION_DIM), dtype=np.float32),
+            success=np.array(succ),
+        )
+
+    fake_api = MagicMock()
+    res = upload_online_buffer_to_hub(work_dir, "moai/piper_online_rl", private=True, api=fake_api)
+    assert res["ok"] is True
+    assert res["num_episodes"] == 2
+    assert res["num_successes"] == 1
+    assert res["total_steps"] == 10
+    assert (ep_dir / "online_meta.json").exists()
+    assert (ep_dir / "README.md").exists()
+    fake_api.create_repo.assert_called_once_with(
+        repo_id="moai/piper_online_rl", repo_type="dataset", private=True, exist_ok=True
+    )
+    fake_api.upload_folder.assert_called_once()
+
+
 def test_2pc_stateless_actor_bootstrap_and_rpc_weights(tmp_path):
     server_data_dir = tmp_path / "server_pc" / "data" / "piper_task"
     server_ckpt_dir = tmp_path / "server_pc" / "checkpoints"

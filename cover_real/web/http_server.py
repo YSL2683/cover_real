@@ -311,6 +311,12 @@ class WebGuiServer:
                             private=bool(data.get("private", False)),
                             token=data.get("token"),
                         )
+                    elif action == "hf_upload_online":
+                        res = cm.hf_upload_online(
+                            data.get("repo_id", ""),
+                            private=bool(data.get("private", False)),
+                            token=data.get("token"),
+                        )
                     elif action == "train_lane_start":
                         res = cm.train_lane_start(
                             mode=data.get("mode", "decoupled"),

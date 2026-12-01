@@ -93,6 +93,14 @@ function hfDownload() {
   });
 }
 
+function hfUploadOnline() {
+  apiPost("/api/compute/hf_upload_online", {
+    repo_id: document.getElementById("hf-repo-id").value.trim(),
+    token: document.getElementById("hf-token").value.trim() || null,
+    private: document.getElementById("hf-private").checked,
+  });
+}
+
 function startLaneTrain() {
   apiPost("/api/compute/train_lane_start", {
     mode: document.getElementById("lane-mode").value,

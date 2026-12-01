@@ -103,3 +103,75 @@ def download_dataset_from_hub(
         "num_episodes": int(meta.get("num_episodes", 0)),
         "total_frames": int(meta.get("total_frames", 0)),
     }
+
+
+def _build_online_buffer_card(repo_id: str, summary: dict[str, Any]) -> str:
+    return (
+        f"---\n"
+        f"tags:\n"
+        f"  - robotics\n"
+        f"  - cover_real\n"
+        f"  - online-rl-buffer\n"
+        f"  - agilex-piper\n"
+        f"---\n\n"
+        f"# {repo_id}\n\n"
+        f"Online RL episodic buffer recorded on Server PC (`cover_real`).\n\n"
+        f"- **Online Episodes:** `{summary['num_episodes']}`\n"
+        f"- **Online Successes:** `{summary['num_successes']}`\n"
+        f"- **Total Online Steps:** `{summary['total_steps']}`\n"
+    )
+
+
+def upload_online_buffer_to_hub(
+    work_dir: str | Path,
+    repo_id: str,
+    *,
+    token: str | None = None,
+    private: bool = False,
+    commit_message: str | None = None,
+    api: Any | None = None,
+) -> dict[str, Any]:
+    """Upload Server PC's persisted online RL episodes (`work_dir/online_episodes/online_ep_*.npz`) to HF Hub."""
+    import numpy as np
+
+    wdir = Path(work_dir)
+    ep_dir = wdir / "online_episodes"
+    ep_files = sorted(ep_dir.glob("online_ep_*.npz"))
+    if not ep_files:
+        raise FileNotFoundError(f"No online RL episodes found under {ep_dir}")
+
+    total_steps = 0
+    num_successes = 0
+    for f in ep_files:
+        with np.load(f, allow_pickle=False) as data:
+            total_steps += int(data["action"].shape[0])
+            if "success" in data and bool(data["success"].item()):
+                num_successes += 1
+
+    summary = {
+        "num_episodes": len(ep_files),
+        "num_successes": num_successes,
+        "total_steps": total_steps,
+    }
+    (ep_dir / "online_meta.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    (ep_dir / "README.md").write_text(_build_online_buffer_card(repo_id, summary), encoding="utf-8")
+
+    if api is None:
+        from huggingface_hub import HfApi
+
+        api = HfApi(token=token)
+
+    api.create_repo(repo_id=repo_id, repo_type="dataset", private=private, exist_ok=True)
+    msg = commit_message or f"Upload cover_real online RL buffer ({len(ep_files)} episodes, {total_steps} steps)"
+    api.upload_folder(
+        folder_path=str(ep_dir),
+        repo_id=repo_id,
+        repo_type="dataset",
+        commit_message=msg,
+    )
+    return {
+        "ok": True,
+        "repo_id": repo_id,
+        "url": f"https://huggingface.co/datasets/{repo_id}",
+        **summary,
+    }

@@ -10,7 +10,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
-from cover_real.data.hf_hub import download_dataset_from_hub, upload_dataset_to_hub
+from cover_real.data.hf_hub import download_dataset_from_hub, upload_dataset_to_hub, upload_online_buffer_to_hub
 from cover_real.rl.config import VALID_WARMUP_MODES
 from cover_real.runtime.ipc import EpisodeClient
 
@@ -159,6 +159,45 @@ class ComputeJobManager:
                     self._hf_status = {
                         "state": "error",
                         "action": "upload",
+                        "repo_id": repo_id,
+                        "message": "",
+                        "error": str(e),
+                    }
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return {"ok": True, "started": True}
+
+    def hf_upload_online(self, repo_id: str, *, private: bool = False, token: str | None = None) -> dict[str, Any]:
+        if not repo_id:
+            return {"ok": False, "error": "repo_id is required"}
+        with self._lock:
+            if self._hf_status.get("state") == "running":
+                return {"ok": False, "error": "HuggingFace transfer already in progress"}
+            self._hf_status = {
+                "state": "running",
+                "action": "upload_online",
+                "repo_id": repo_id,
+                "message": "Uploading online RL buffer...",
+                "error": None,
+            }
+
+        def _worker():
+            try:
+                res = upload_online_buffer_to_hub(self.work_dir, repo_id, token=token or None, private=private)
+                with self._lock:
+                    self._hf_status = {
+                        "state": "done",
+                        "action": "upload_online",
+                        "repo_id": repo_id,
+                        "url": res["url"],
+                        "message": f"Uploaded {res['num_episodes']} online episodes ({res['total_steps']} steps) -> {res['url']}",
+                        "error": None,
+                    }
+            except Exception as e:
+                with self._lock:
+                    self._hf_status = {
+                        "state": "error",
+                        "action": "upload_online",
                         "repo_id": repo_id,
                         "message": "",
                         "error": str(e),
