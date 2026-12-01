@@ -101,13 +101,75 @@ function hfUploadOnline() {
   });
 }
 
+const _CUSTOM_PATH_SENTINEL = "__custom__";
+
+function onPathSelectChange(id) {
+  const sel = document.getElementById(id);
+  const custom = document.getElementById(`${id}-custom`);
+  if (!sel || !custom) return;
+  const isCustom = sel.value === _CUSTOM_PATH_SENTINEL;
+  custom.classList.toggle("hidden", !isCustom);
+  if (isCustom) custom.focus();
+}
+
+function getSelectedPath(id) {
+  const sel = document.getElementById(id);
+  if (!sel) return undefined;
+  if (sel.value === _CUSTOM_PATH_SENTINEL) {
+    const custom = document.getElementById(`${id}-custom`);
+    return custom ? custom.value.trim() || undefined : undefined;
+  }
+  return sel.value.trim() || undefined;
+}
+
+function _syncPathSelect(id, items, defaultVal) {
+  const sel = document.getElementById(id);
+  if (!sel) return;
+  const options = [];
+  const seen = new Set();
+
+  (items || []).forEach((item) => {
+    const val = typeof item === "string" ? item : item.path;
+    if (!val || seen.has(val)) return;
+    seen.add(val);
+    const label =
+      typeof item === "string"
+        ? val
+        : `${val} (${item.num_episodes ?? 0} eps · ${item.total_frames ?? 0} frames)`;
+    options.push({ value: val, label });
+  });
+
+  if (defaultVal && !seen.has(defaultVal)) {
+    options.unshift({ value: defaultVal, label: `${defaultVal} (기본값)` });
+    seen.add(defaultVal);
+  }
+  options.push({ value: _CUSTOM_PATH_SENTINEL, label: "직접 입력..." });
+
+  const sig = JSON.stringify(options);
+  if (sel.dataset.optionsSig === sig) return;
+  const prev = sel.value;
+  sel.dataset.optionsSig = sig;
+  sel.innerHTML = options
+    .map((o) => `<option value="${o.value.replace(/"/g, "&quot;")}">${o.label}</option>`)
+    .join("");
+
+  if (prev && (seen.has(prev) || prev === _CUSTOM_PATH_SENTINEL)) {
+    sel.value = prev;
+  } else if (defaultVal && seen.has(defaultVal)) {
+    sel.value = defaultVal;
+  } else if (options.length > 1) {
+    sel.value = options[0].value;
+  }
+  onPathSelectChange(id);
+}
+
 function startLaneTrain() {
   apiPost("/api/compute/train_lane_start", {
     mode: document.getElementById("lane-mode").value,
     z_dim: Number(document.getElementById("lane-zdim").value),
     epochs: Number(document.getElementById("lane-epochs").value),
-    dataset_dir: document.getElementById("lane-dataset-dir").value.trim() || undefined,
-    save_dir: document.getElementById("lane-save-dir").value.trim() || undefined,
+    dataset_dir: getSelectedPath("lane-dataset-dir"),
+    save_dir: getSelectedPath("lane-save-dir"),
   });
 }
 
@@ -115,8 +177,8 @@ function startBcTrain() {
   apiPost("/api/compute/train_bc_start", {
     steps: Number(document.getElementById("bc-steps").value),
     batch_size: Number(document.getElementById("bc-batch").value),
-    dataset_dir: document.getElementById("bc-dataset-dir").value.trim() || undefined,
-    output_path: document.getElementById("bc-output-path").value.trim() || undefined,
+    dataset_dir: getSelectedPath("bc-dataset-dir"),
+    output_path: getSelectedPath("bc-output-path"),
   });
 }
 
@@ -130,26 +192,11 @@ function startLearner() {
     target_utd: Number(document.getElementById("rl-utd").value),
     e2c_mode: document.getElementById("rl-e2c-mode").value,
     moving_avg_window: Number(document.getElementById("rl-ma-window").value),
-    dataset_dir: document.getElementById("rl-dataset-dir").value.trim() || undefined,
-    bc_ckpt: document.getElementById("rl-bc-ckpt").value.trim() || undefined,
-    e2c_dir: document.getElementById("rl-e2c-dir").value.trim() || undefined,
-    work_dir: document.getElementById("rl-work-dir").value.trim() || undefined,
+    dataset_dir: getSelectedPath("rl-dataset-dir"),
+    bc_ckpt: getSelectedPath("rl-bc-ckpt"),
+    e2c_dir: getSelectedPath("rl-e2c-dir"),
+    work_dir: getSelectedPath("rl-work-dir"),
   });
-}
-
-let _initializedPathDefaults = false;
-
-function _syncDatalist(id, items) {
-  const dl = document.getElementById(id);
-  if (!dl) return;
-  const html = (items || [])
-    .map((item) => {
-      if (typeof item === "string") return `<option value="${item}"></option>`;
-      const label = item.num_episodes != null ? `${item.num_episodes} eps (${item.total_frames || 0} frames)` : "";
-      return `<option value="${item.path}" label="${label}"></option>`;
-    })
-    .join("");
-  if (dl.innerHTML !== html) dl.innerHTML = html;
 }
 
 function applyLiveWarmup(forceFinish) {
@@ -383,27 +430,15 @@ async function pollState() {
         `best_actor: ${c.artifacts.best_actor_ready ? "Ready" : "-"}\n` +
         `탐지된 리소스: Dataset ${avDs.length}개 · BC ckpt ${avBc.length}개 · E2C ${avE2c.length}개 · Work ${avWork.length}개`;
 
-      _syncDatalist("dl-datasets", avDs);
-      _syncDatalist("dl-bc-ckpts", avBc);
-      _syncDatalist("dl-e2c-dirs", avE2c);
-      _syncDatalist("dl-work-dirs", avWork);
-
-      if (!_initializedPathDefaults && c.artifacts.defaults) {
-        _initializedPathDefaults = true;
-        const def = c.artifacts.defaults;
-        const setIfEmpty = (id, val) => {
-          const el = document.getElementById(id);
-          if (el && !el.value && val) el.value = val;
-        };
-        setIfEmpty("lane-dataset-dir", def.dataset_dir);
-        setIfEmpty("lane-save-dir", def.e2c_dir);
-        setIfEmpty("bc-dataset-dir", def.dataset_dir);
-        setIfEmpty("bc-output-path", def.bc_ckpt);
-        setIfEmpty("rl-dataset-dir", def.dataset_dir);
-        setIfEmpty("rl-bc-ckpt", def.bc_ckpt);
-        setIfEmpty("rl-e2c-dir", def.e2c_dir);
-        setIfEmpty("rl-work-dir", def.work_dir);
-      }
+      const def = c.artifacts.defaults || {};
+      _syncPathSelect("lane-dataset-dir", avDs, def.dataset_dir);
+      _syncPathSelect("lane-save-dir", avE2c, def.e2c_dir);
+      _syncPathSelect("bc-dataset-dir", avDs, def.dataset_dir);
+      _syncPathSelect("bc-output-path", avBc, def.bc_ckpt);
+      _syncPathSelect("rl-dataset-dir", avDs, def.dataset_dir);
+      _syncPathSelect("rl-bc-ckpt", avBc, def.bc_ckpt);
+      _syncPathSelect("rl-e2c-dir", avE2c, def.e2c_dir);
+      _syncPathSelect("rl-work-dir", avWork, def.work_dir);
     }
 
     const job = c.active_job || c.last_job;

@@ -204,6 +204,9 @@ input, select {
   font-weight: 600;
   color: var(--muted);
 }
+.custom-path-input {
+  margin-top: 5px;
+}
 .kpi-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
 .kpi {
   background: var(--panel);

@@ -175,21 +175,19 @@
 
     <!-- TAB 3: LaNE & Diffusion Policy Training -->
     <section id="tab-pretrain" class="tab-panel">
-      <datalist id="dl-datasets"></datalist>
-      <datalist id="dl-e2c-dirs"></datalist>
-      <datalist id="dl-bc-ckpts"></datalist>
-      <datalist id="dl-work-dirs"></datalist>
       <div class="grid-2">
         <div class="card">
           <h3>5. LaNE Visual Encoder 학습 (Server PC)</h3>
           <div class="form-grid">
             <div>
               <label>Dataset 경로 (--dataset-dir)</label>
-              <input id="lane-dataset-dir" type="text" list="dl-datasets" placeholder="data/piper_task" />
+              <select id="lane-dataset-dir" onchange="onPathSelectChange('lane-dataset-dir')"></select>
+              <input id="lane-dataset-dir-custom" type="text" class="custom-path-input hidden" placeholder="data/piper_task" />
             </div>
             <div>
               <label>E2C 저장 경로 (--save-dir)</label>
-              <input id="lane-save-dir" type="text" list="dl-e2c-dirs" placeholder="checkpoints/piper_task/e2c" />
+              <select id="lane-save-dir" onchange="onPathSelectChange('lane-save-dir')"></select>
+              <input id="lane-save-dir-custom" type="text" class="custom-path-input hidden" placeholder="checkpoints/piper_task/e2c" />
             </div>
             <div>
               <label>E2C Mode</label>
@@ -218,11 +216,13 @@
           <div class="form-grid">
             <div>
               <label>Dataset 경로 (--dataset-dir)</label>
-              <input id="bc-dataset-dir" type="text" list="dl-datasets" placeholder="data/piper_task" />
+              <select id="bc-dataset-dir" onchange="onPathSelectChange('bc-dataset-dir')"></select>
+              <input id="bc-dataset-dir-custom" type="text" class="custom-path-input hidden" placeholder="data/piper_task" />
             </div>
             <div>
               <label>BC 체크포인트 저장 경로 (--output)</label>
-              <input id="bc-output-path" type="text" list="dl-bc-ckpts" placeholder="checkpoints/piper_task/bc_policy.pt" />
+              <select id="bc-output-path" onchange="onPathSelectChange('bc-output-path')"></select>
+              <input id="bc-output-path-custom" type="text" class="custom-path-input hidden" placeholder="checkpoints/piper_task/bc_policy.pt" />
             </div>
             <div>
               <label>Training Steps</label>
@@ -259,19 +259,23 @@
           <div class="form-grid">
             <div>
               <label>Dataset 경로 (--dataset-dir)</label>
-              <input id="rl-dataset-dir" type="text" list="dl-datasets" placeholder="data/piper_task" />
+              <select id="rl-dataset-dir" onchange="onPathSelectChange('rl-dataset-dir')"></select>
+              <input id="rl-dataset-dir-custom" type="text" class="custom-path-input hidden" placeholder="data/piper_task" />
             </div>
             <div>
               <label>Base BC 체크포인트 (--bc-ckpt)</label>
-              <input id="rl-bc-ckpt" type="text" list="dl-bc-ckpts" placeholder="checkpoints/piper_task/bc_policy.pt" />
+              <select id="rl-bc-ckpt" onchange="onPathSelectChange('rl-bc-ckpt')"></select>
+              <input id="rl-bc-ckpt-custom" type="text" class="custom-path-input hidden" placeholder="checkpoints/piper_task/bc_policy.pt" />
             </div>
             <div>
               <label>LaNE E2C 디렉터리 (--e2c-dir)</label>
-              <input id="rl-e2c-dir" type="text" list="dl-e2c-dirs" placeholder="checkpoints/piper_task/e2c" />
+              <select id="rl-e2c-dir" onchange="onPathSelectChange('rl-e2c-dir')"></select>
+              <input id="rl-e2c-dir-custom" type="text" class="custom-path-input hidden" placeholder="checkpoints/piper_task/e2c" />
             </div>
             <div>
               <label>Work / Online Buffer 경로 (--work-dir)</label>
-              <input id="rl-work-dir" type="text" list="dl-work-dirs" placeholder="outputs/piper_task" />
+              <select id="rl-work-dir" onchange="onPathSelectChange('rl-work-dir')"></select>
+              <input id="rl-work-dir-custom" type="text" class="custom-path-input hidden" placeholder="outputs/piper_task" />
             </div>
             <div>
               <label>Warmup 전략 (12번)</label>
