@@ -416,6 +416,14 @@ async function pollState() {
     document.getElementById("hf-status-box").textContent =
       `HF 상태: ${hfState.state}` + (hfState.message ? ` | ${hfState.message}` : "") + (hfState.error ? ` | ERR: ${hfState.error}` : "");
 
+    const taskName = (data.config && data.config.task_name) || "piper_task";
+    const fallbackDefaults = {
+      dataset_dir: `data/${taskName}`,
+      e2c_dir: `checkpoints/${taskName}/e2c`,
+      bc_ckpt: `checkpoints/${taskName}/bc_policy.pt`,
+      work_dir: `outputs/${taskName}`,
+    };
+
     if (c.artifacts) {
       const ds = c.artifacts.dataset || {};
       const avDs = c.artifacts.available_datasets || [];
@@ -430,7 +438,7 @@ async function pollState() {
         `best_actor: ${c.artifacts.best_actor_ready ? "Ready" : "-"}\n` +
         `탐지된 리소스: Dataset ${avDs.length}개 · BC ckpt ${avBc.length}개 · E2C ${avE2c.length}개 · Work ${avWork.length}개`;
 
-      const def = c.artifacts.defaults || {};
+      const def = Object.assign({}, fallbackDefaults, c.artifacts.defaults || {});
       _syncPathSelect("lane-dataset-dir", avDs, def.dataset_dir);
       _syncPathSelect("lane-save-dir", avE2c, def.e2c_dir);
       _syncPathSelect("bc-dataset-dir", avDs, def.dataset_dir);
@@ -439,6 +447,17 @@ async function pollState() {
       _syncPathSelect("rl-bc-ckpt", avBc, def.bc_ckpt);
       _syncPathSelect("rl-e2c-dir", avE2c, def.e2c_dir);
       _syncPathSelect("rl-work-dir", avWork, def.work_dir);
+    } else {
+      document.getElementById("server-artifacts-box").textContent =
+        "Server PC Web GUI 미연결 (--server-url 연결 시 Server 경로 목록 자동 표시)";
+      _syncPathSelect("lane-dataset-dir", [], fallbackDefaults.dataset_dir);
+      _syncPathSelect("lane-save-dir", [], fallbackDefaults.e2c_dir);
+      _syncPathSelect("bc-dataset-dir", [], fallbackDefaults.dataset_dir);
+      _syncPathSelect("bc-output-path", [], fallbackDefaults.bc_ckpt);
+      _syncPathSelect("rl-dataset-dir", [], fallbackDefaults.dataset_dir);
+      _syncPathSelect("rl-bc-ckpt", [], fallbackDefaults.bc_ckpt);
+      _syncPathSelect("rl-e2c-dir", [], fallbackDefaults.e2c_dir);
+      _syncPathSelect("rl-work-dir", [], fallbackDefaults.work_dir);
     }
 
     const job = c.active_job || c.last_job;
