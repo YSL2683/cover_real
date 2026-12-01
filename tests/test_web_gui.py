@@ -163,8 +163,17 @@ def test_web_gui_standalone_state_machine_and_2pc_proxy(tmp_path: Path):
         time.sleep(0.08)
         _, d_sv = _http_json(f"{base_url}/api/robot/demo_save", "POST", {})
         assert d_sv["ok"] and d_sv["num_saved_episodes"] == 3
+        _, st_after_save = _http_json(f"{base_url}/api/state", "GET")
+        demo_state = st_after_save["robot"]["demo"]
+        assert demo_state["num_saved_episodes"] == 3
+        assert len(demo_state["episodes"]) == 3
+        assert demo_state["episodes"][-1]["filename"] == "episode_0002.npz"
+        assert demo_state["total_frames"] >= 10
+        assert any("저장 완료: episode_0002.npz" in line for line in demo_state["logs"])
         _, d_del = _http_json(f"{base_url}/api/robot/demo_delete_last", "POST", {})
         assert d_del["deleted_episode"] == 2 and d_del["num_saved_episodes"] == 2
+        _, st_after_del = _http_json(f"{base_url}/api/state", "GET")
+        assert any("마지막 에피소드 삭제: episode_0002.npz" in line for line in st_after_del["robot"]["demo"]["logs"])
 
         # 3) RL Actor connect -> start rollout -> stop_to_judge -> judge success -> verify Learner ingested & MA SR
         _, rl_conn = _http_json(f"{base_url}/api/robot/rl_connect_learner", "POST", {"host": l_host, "port": l_port})
@@ -209,3 +218,100 @@ def test_web_gui_standalone_state_machine_and_2pc_proxy(tmp_path: Path):
         rm.shutdown()
         cm.shutdown()
         ep_srv.stop()
+
+
+def test_compute_manager_custom_paths_and_artifact_discovery(tmp_path: Path, monkeypatch):
+    cfg = load_yaml_config(Path("configs/piper_pico_vr.yaml"))
+    cfg["task_name"] = "task_a"
+
+    # Seed two datasets, two BC checkpoints, two E2C dirs, two work dirs
+    for name, n_eps in (("task_a", 2), ("task_b", 5)):
+        ds_dir = tmp_path / "data" / name
+        ds_dir.mkdir(parents=True)
+        (ds_dir / "meta.json").write_text(
+            json.dumps({"num_episodes": n_eps, "total_frames": n_eps * 100, "fps": 20.0}),
+            encoding="utf-8",
+        )
+    (tmp_path / "checkpoints" / "task_a" / "e2c").mkdir(parents=True)
+    (tmp_path / "checkpoints" / "task_a" / "e2c" / "e2c_main.pt").write_bytes(b"ok")
+    (tmp_path / "checkpoints" / "task_a" / "bc_policy.pt").write_bytes(b"ok")
+    (tmp_path / "checkpoints" / "task_b" / "e2c").mkdir(parents=True)
+    (tmp_path / "checkpoints" / "task_b" / "e2c" / "e2c_unified.pt").write_bytes(b"ok")
+    (tmp_path / "checkpoints" / "task_b" / "bc_v2.pt").write_bytes(b"ok")
+    (tmp_path / "outputs" / "run_1").mkdir(parents=True)
+    (tmp_path / "outputs" / "run_2").mkdir(parents=True)
+
+    cm = ComputeJobManager(repo_root=tmp_path, config_path=Path("configs/piper_pico_vr.yaml"), cfg=cfg, device="cpu")
+    try:
+        info = cm.get_artifacts_info()
+        ds_paths = [d["path"] for d in info["available_datasets"]]
+        assert "data/task_a" in ds_paths and "data/task_b" in ds_paths
+        assert "checkpoints/task_a/bc_policy.pt" in info["available_bc_ckpts"]
+        assert "checkpoints/task_b/bc_v2.pt" in info["available_bc_ckpts"]
+        assert "checkpoints/task_a/e2c" in info["available_e2c_dirs"]
+        assert "checkpoints/task_b/e2c" in info["available_e2c_dirs"]
+        assert "outputs/run_1" in info["available_work_dirs"] and "outputs/run_2" in info["available_work_dirs"]
+        assert info["defaults"]["dataset_dir"] == "data/task_a"
+
+        captured_cmds: list[tuple[str, list[str]]] = []
+
+        def fake_start(job_type: str, cmd: list[str]):
+            captured_cmds.append((job_type, cmd))
+            return {"ok": True, "job_type": job_type, "pid": 12345}
+
+        monkeypatch.setattr(cm, "_start_training_subprocess", fake_start)
+
+        res_lane = cm.train_lane_start(
+            mode="unified",
+            z_dim=16,
+            epochs=50,
+            dataset_dir="data/task_b",
+            save_dir="checkpoints/task_b/e2c",
+        )
+        assert res_lane["ok"] is True
+        lane_cmd = captured_cmds[-1][1]
+        assert lane_cmd[lane_cmd.index("--dataset-dir") + 1] == str(tmp_path / "data" / "task_b")
+        assert lane_cmd[lane_cmd.index("--save-dir") + 1] == str(tmp_path / "checkpoints" / "task_b" / "e2c")
+
+        res_bc = cm.train_bc_start(
+            steps=100,
+            batch_size=16,
+            dataset_dir="data/task_b",
+            output_path="checkpoints/task_b/bc_v2.pt",
+        )
+        assert res_bc["ok"] is True
+        bc_cmd = captured_cmds[-1][1]
+        assert bc_cmd[bc_cmd.index("--dataset-dir") + 1] == str(tmp_path / "data" / "task_b")
+        assert bc_cmd[bc_cmd.index("--output") + 1] == str(tmp_path / "checkpoints" / "task_b" / "bc_v2.pt")
+
+        learner_cmds: list[list[str]] = []
+
+        class _DummyProc:
+            pid = 99999
+            stdout = iter([])
+
+            def poll(self):
+                return 0
+
+            def wait(self, timeout=None):
+                return 0
+
+        def fake_popen(cmd, **kwargs):
+            learner_cmds.append(cmd)
+            return _DummyProc()
+
+        monkeypatch.setattr("cover_real.web.compute_manager.subprocess.Popen", fake_popen)
+        res_rl = cm.learner_start(
+            dataset_dir="data/task_b",
+            bc_ckpt="checkpoints/task_b/bc_v2.pt",
+            e2c_dir="checkpoints/task_b/e2c",
+            work_dir="outputs/run_2",
+        )
+        assert res_rl["ok"] is True
+        rl_cmd = learner_cmds[-1]
+        assert rl_cmd[rl_cmd.index("--dataset-dir") + 1] == str(tmp_path / "data" / "task_b")
+        assert rl_cmd[rl_cmd.index("--bc-ckpt") + 1] == str(tmp_path / "checkpoints" / "task_b" / "bc_v2.pt")
+        assert rl_cmd[rl_cmd.index("--e2c-dir") + 1] == str(tmp_path / "checkpoints" / "task_b" / "e2c")
+        assert rl_cmd[rl_cmd.index("--work-dir") + 1] == str(tmp_path / "outputs" / "run_2")
+    finally:
+        cm.shutdown()

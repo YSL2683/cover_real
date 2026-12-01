@@ -132,8 +132,13 @@
           <div class="stat-row">
             <div>저장 경로: <code id="demo-dir">-</code></div>
             <div>저장된 에피소드: <strong id="demo-saved">0</strong></div>
+            <div>총 프레임: <strong id="demo-total-frames">0</strong></div>
             <div>현재 녹화 스텝: <strong id="demo-steps">0</strong></div>
           </div>
+          <div class="sub-label">저장된 에피소드 목록 (최신순)</div>
+          <pre id="demo-episodes-box" class="log-box log-box-sm">저장된 에피소드가 없습니다.</pre>
+          <div class="sub-label">데이터셋 수집 로그</div>
+          <pre id="demo-logs-box" class="log-box log-box-sm">수집 로그 대기 중...</pre>
           <div id="sim-batch-box" class="sim-batch-box hidden">
             <hr />
             <div class="row">
@@ -170,10 +175,22 @@
 
     <!-- TAB 3: LaNE & Diffusion Policy Training -->
     <section id="tab-pretrain" class="tab-panel">
+      <datalist id="dl-datasets"></datalist>
+      <datalist id="dl-e2c-dirs"></datalist>
+      <datalist id="dl-bc-ckpts"></datalist>
+      <datalist id="dl-work-dirs"></datalist>
       <div class="grid-2">
         <div class="card">
           <h3>5. LaNE Visual Encoder 학습 (Server PC)</h3>
           <div class="form-grid">
+            <div>
+              <label>Dataset 경로 (--dataset-dir)</label>
+              <input id="lane-dataset-dir" type="text" list="dl-datasets" placeholder="data/piper_task" />
+            </div>
+            <div>
+              <label>E2C 저장 경로 (--save-dir)</label>
+              <input id="lane-save-dir" type="text" list="dl-e2c-dirs" placeholder="checkpoints/piper_task/e2c" />
+            </div>
             <div>
               <label>E2C Mode</label>
               <select id="lane-mode">
@@ -199,6 +216,14 @@
         <div class="card">
           <h3>6. Base Diffusion Policy 학습 (Server PC)</h3>
           <div class="form-grid">
+            <div>
+              <label>Dataset 경로 (--dataset-dir)</label>
+              <input id="bc-dataset-dir" type="text" list="dl-datasets" placeholder="data/piper_task" />
+            </div>
+            <div>
+              <label>BC 체크포인트 저장 경로 (--output)</label>
+              <input id="bc-output-path" type="text" list="dl-bc-ckpts" placeholder="checkpoints/piper_task/bc_policy.pt" />
+            </div>
             <div>
               <label>Training Steps</label>
               <input id="bc-steps" type="number" value="50000" />
@@ -232,6 +257,22 @@
         <div class="card">
           <h3>8–9, 12. Server PC Learner &amp; Online Buffer Warmup</h3>
           <div class="form-grid">
+            <div>
+              <label>Dataset 경로 (--dataset-dir)</label>
+              <input id="rl-dataset-dir" type="text" list="dl-datasets" placeholder="data/piper_task" />
+            </div>
+            <div>
+              <label>Base BC 체크포인트 (--bc-ckpt)</label>
+              <input id="rl-bc-ckpt" type="text" list="dl-bc-ckpts" placeholder="checkpoints/piper_task/bc_policy.pt" />
+            </div>
+            <div>
+              <label>LaNE E2C 디렉터리 (--e2c-dir)</label>
+              <input id="rl-e2c-dir" type="text" list="dl-e2c-dirs" placeholder="checkpoints/piper_task/e2c" />
+            </div>
+            <div>
+              <label>Work / Online Buffer 경로 (--work-dir)</label>
+              <input id="rl-work-dir" type="text" list="dl-work-dirs" placeholder="outputs/piper_task" />
+            </div>
             <div>
               <label>Warmup 전략 (12번)</label>
               <select id="rl-warmup-mode">

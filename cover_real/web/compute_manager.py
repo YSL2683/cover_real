@@ -42,6 +42,7 @@ class ComputeJobManager:
         self._learner_proc: subprocess.Popen | None = None
         self._learner_logs: deque[str] = deque(maxlen=120)
         self._learner_thread: threading.Thread | None = None
+        self._active_work_dir: Path = self.work_dir
 
         ipc_cfg = cfg.get("ipc", {})
         self._ipc_port = int(ipc_cfg.get("port", 6120))
@@ -60,6 +61,64 @@ class ComputeJobManager:
     @property
     def work_dir(self) -> Path:
         return self.repo_root / "outputs" / self.task_name
+
+    def _resolve_path(self, raw: str | None, default: Path) -> Path:
+        if raw is None or not str(raw).strip():
+            return default
+        p = Path(str(raw).strip()).expanduser()
+        return p if p.is_absolute() else (self.repo_root / p)
+
+    def _rel_path(self, p: Path) -> str:
+        try:
+            return str(p.relative_to(self.repo_root))
+        except ValueError:
+            return str(p)
+
+    def _scan_available_artifacts(self) -> dict[str, Any]:
+        datasets: list[dict[str, Any]] = []
+        data_root = self.repo_root / "data"
+        if data_root.exists():
+            for meta_p in sorted(data_root.rglob("meta.json")):
+                ds_dir = meta_p.parent
+                item: dict[str, Any] = {"path": self._rel_path(ds_dir)}
+                try:
+                    meta = json.loads(meta_p.read_text(encoding="utf-8"))
+                    item["num_episodes"] = int(meta.get("num_episodes", 0))
+                    item["total_frames"] = int(meta.get("total_frames", 0))
+                except Exception:
+                    item["num_episodes"] = 0
+                    item["total_frames"] = 0
+                datasets.append(item)
+
+        bc_ckpts: list[str] = []
+        e2c_dirs: set[str] = set()
+        ckpt_root = self.repo_root / "checkpoints"
+        if ckpt_root.exists():
+            for pt in sorted(ckpt_root.rglob("*.pt")):
+                if pt.name.startswith("e2c_"):
+                    e2c_dirs.add(self._rel_path(pt.parent))
+                else:
+                    bc_ckpts.append(self._rel_path(pt))
+
+        work_dirs: list[str] = []
+        out_root = self.repo_root / "outputs"
+        if out_root.exists():
+            for child in sorted(out_root.iterdir()):
+                if child.is_dir():
+                    work_dirs.append(self._rel_path(child))
+
+        return {
+            "available_datasets": datasets,
+            "available_bc_ckpts": bc_ckpts,
+            "available_e2c_dirs": sorted(e2c_dirs),
+            "available_work_dirs": work_dirs,
+            "defaults": {
+                "dataset_dir": self._rel_path(self.dataset_dir),
+                "e2c_dir": self._rel_path(self.checkpoints_dir / "e2c"),
+                "bc_ckpt": self._rel_path(self.checkpoints_dir / "bc_policy.pt"),
+                "work_dir": self._rel_path(self.work_dir),
+            },
+        }
 
     def _get_zmq_client(self, host: str = "127.0.0.1", port: int | None = None) -> EpisodeClient:
         target_port = int(port if port is not None else self._ipc_port)
@@ -93,7 +152,7 @@ class ComputeJobManager:
         bc_ckpt = self.checkpoints_dir / "bc_policy.pt"
         best_actor = self.work_dir / "checkpoints" / "best_actor.pt"
         latest_agent = self.work_dir / "checkpoints" / "agent_latest.pt"
-        return {
+        info: dict[str, Any] = {
             "dataset": ds_info,
             "e2c_decoupled_ready": (e2c_dir / "e2c_main.pt").exists() and (e2c_dir / "e2c_wrist.pt").exists(),
             "e2c_unified_ready": (e2c_dir / "e2c_unified.pt").exists(),
@@ -101,6 +160,8 @@ class ComputeJobManager:
             "best_actor_ready": best_actor.exists(),
             "resume_ready": latest_agent.exists() or any((self.work_dir / "online_episodes").glob("online_ep_*.npz")),
         }
+        info.update(self._scan_available_artifacts())
+        return info
 
     def hf_download(self, repo_id: str, *, token: str | None = None, revision: str | None = None) -> dict[str, Any]:
         if not repo_id:
@@ -285,16 +346,24 @@ class ComputeJobManager:
         z_dim: int = 8,
         epochs: int = 500,
         device: str | None = None,
+        dataset_dir: str | None = None,
+        save_dir: str | None = None,
     ) -> dict[str, Any]:
         if mode not in ("decoupled", "unified"):
             return {"ok": False, "error": f"Invalid LaNE mode: {mode!r}"}
-        if not (self.dataset_dir / "meta.json").exists():
-            return {"ok": False, "error": f"Dataset not found at {self.dataset_dir}"}
+        ds_dir = self._resolve_path(dataset_dir, self.dataset_dir)
+        out_dir = self._resolve_path(save_dir, self.checkpoints_dir / "e2c")
+        if not (ds_dir / "meta.json").exists():
+            return {"ok": False, "error": f"Dataset not found at {ds_dir}"}
         cmd = [
             sys.executable,
             str(self.repo_root / "scripts" / "3_train_e2c.py"),
             "--config",
             str(self.config_path),
+            "--dataset-dir",
+            str(ds_dir),
+            "--save-dir",
+            str(out_dir),
             "--mode",
             str(mode),
             "--z-dim",
@@ -312,14 +381,22 @@ class ComputeJobManager:
         steps: int = 50000,
         batch_size: int = 64,
         device: str | None = None,
+        dataset_dir: str | None = None,
+        output_path: str | None = None,
     ) -> dict[str, Any]:
-        if not (self.dataset_dir / "meta.json").exists():
-            return {"ok": False, "error": f"Dataset not found at {self.dataset_dir}"}
+        ds_dir = self._resolve_path(dataset_dir, self.dataset_dir)
+        out_ckpt = self._resolve_path(output_path, self.checkpoints_dir / "bc_policy.pt")
+        if not (ds_dir / "meta.json").exists():
+            return {"ok": False, "error": f"Dataset not found at {ds_dir}"}
         cmd = [
             sys.executable,
             str(self.repo_root / "scripts" / "2_train_bc.py"),
             "--config",
             str(self.config_path),
+            "--dataset-dir",
+            str(ds_dir),
+            "--output",
+            str(out_ckpt),
             "--steps",
             str(int(steps)),
             "--batch-size",
@@ -355,23 +432,40 @@ class ComputeJobManager:
         e2c_mode: str = "decoupled",
         moving_avg_window: int = 10,
         device: str | None = None,
+        dataset_dir: str | None = None,
+        bc_ckpt: str | None = None,
+        e2c_dir: str | None = None,
+        work_dir: str | None = None,
     ) -> dict[str, Any]:
         if warmup_mode not in VALID_WARMUP_MODES:
             return {"ok": False, "error": f"Invalid warmup_mode {warmup_mode!r}"}
-        if not (self.dataset_dir / "meta.json").exists():
-            return {"ok": False, "error": f"Dataset missing at {self.dataset_dir}"}
-        if not (self.checkpoints_dir / "bc_policy.pt").exists():
-            return {"ok": False, "error": f"Diffusion BC checkpoint missing at {self.checkpoints_dir / 'bc_policy.pt'}"}
+        ds_dir = self._resolve_path(dataset_dir, self.dataset_dir)
+        bc_path = self._resolve_path(bc_ckpt, self.checkpoints_dir / "bc_policy.pt")
+        e2c_path = self._resolve_path(e2c_dir, self.checkpoints_dir / "e2c")
+        w_dir = self._resolve_path(work_dir, self.work_dir)
+        if not (ds_dir / "meta.json").exists():
+            return {"ok": False, "error": f"Dataset missing at {ds_dir}"}
+        if not bc_path.exists():
+            return {"ok": False, "error": f"Diffusion BC checkpoint missing at {bc_path}"}
 
         with self._lock:
             if self._learner_proc is not None and self._learner_proc.poll() is None:
                 return {"ok": False, "error": "Learner process is already running."}
             self._learner_logs.clear()
+            self._active_work_dir = w_dir
             cmd = [
                 sys.executable,
                 str(self.repo_root / "scripts" / "4_run_learner.py"),
                 "--config",
                 str(self.config_path),
+                "--dataset-dir",
+                str(ds_dir),
+                "--bc-ckpt",
+                str(bc_path),
+                "--e2c-dir",
+                str(e2c_path),
+                "--work-dir",
+                str(w_dir),
                 "--warmup-mode",
                 str(warmup_mode),
                 "--warmup-pure-base-episodes",
@@ -450,7 +544,7 @@ class ComputeJobManager:
             return {"ok": False, "error": str(e)}
 
     def _read_disk_history_tail(self, limit: int = 50) -> list[dict[str, Any]]:
-        hist_path = self.work_dir / "metrics_history.jsonl"
+        hist_path = self._active_work_dir / "metrics_history.jsonl"
         if not hist_path.exists():
             return []
         lines = hist_path.read_text(encoding="utf-8").splitlines()[-limit:]

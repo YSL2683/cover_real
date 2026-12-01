@@ -106,6 +106,8 @@ function startLaneTrain() {
     mode: document.getElementById("lane-mode").value,
     z_dim: Number(document.getElementById("lane-zdim").value),
     epochs: Number(document.getElementById("lane-epochs").value),
+    dataset_dir: document.getElementById("lane-dataset-dir").value.trim() || undefined,
+    save_dir: document.getElementById("lane-save-dir").value.trim() || undefined,
   });
 }
 
@@ -113,6 +115,8 @@ function startBcTrain() {
   apiPost("/api/compute/train_bc_start", {
     steps: Number(document.getElementById("bc-steps").value),
     batch_size: Number(document.getElementById("bc-batch").value),
+    dataset_dir: document.getElementById("bc-dataset-dir").value.trim() || undefined,
+    output_path: document.getElementById("bc-output-path").value.trim() || undefined,
   });
 }
 
@@ -126,7 +130,26 @@ function startLearner() {
     target_utd: Number(document.getElementById("rl-utd").value),
     e2c_mode: document.getElementById("rl-e2c-mode").value,
     moving_avg_window: Number(document.getElementById("rl-ma-window").value),
+    dataset_dir: document.getElementById("rl-dataset-dir").value.trim() || undefined,
+    bc_ckpt: document.getElementById("rl-bc-ckpt").value.trim() || undefined,
+    e2c_dir: document.getElementById("rl-e2c-dir").value.trim() || undefined,
+    work_dir: document.getElementById("rl-work-dir").value.trim() || undefined,
   });
+}
+
+let _initializedPathDefaults = false;
+
+function _syncDatalist(id, items) {
+  const dl = document.getElementById(id);
+  if (!dl) return;
+  const html = (items || [])
+    .map((item) => {
+      if (typeof item === "string") return `<option value="${item}"></option>`;
+      const label = item.num_episodes != null ? `${item.num_episodes} eps (${item.total_frames || 0} frames)` : "";
+      return `<option value="${item.path}" label="${label}"></option>`;
+    })
+    .join("");
+  if (dl.innerHTML !== html) dl.innerHTML = html;
 }
 
 function applyLiveWarmup(forceFinish) {
@@ -286,7 +309,34 @@ async function pollState() {
 
       document.getElementById("demo-dir").textContent = r.demo ? r.demo.dataset_dir : "-";
       document.getElementById("demo-saved").textContent = r.demo ? r.demo.num_saved_episodes : 0;
+      document.getElementById("demo-total-frames").textContent = r.demo && r.demo.total_frames != null ? r.demo.total_frames : 0;
       document.getElementById("demo-steps").textContent = r.demo ? r.demo.recording_step : 0;
+
+      const epList = (r.demo && r.demo.episodes) || [];
+      const epBox = document.getElementById("demo-episodes-box");
+      if (epBox) {
+        epBox.textContent = epList.length
+          ? epList
+              .slice()
+              .reverse()
+              .map((ep) => {
+                const st = ep.steps != null ? `${ep.steps} steps` : "-";
+                const dur = ep.duration_s != null ? ` (${ep.duration_s}s)` : "";
+                return `#${String(ep.index).padStart(4, "0")} ${ep.filename} · ${st}${dur} · ${ep.size_mb.toFixed(2)} MB`;
+              })
+              .join("\n")
+          : "저장된 에피소드가 없습니다.";
+      }
+
+      const demoLogs = (r.demo && r.demo.logs) || [];
+      const logBox = document.getElementById("demo-logs-box");
+      if (logBox) {
+        const nextText = demoLogs.length ? demoLogs.join("\n") : "수집 로그 대기 중...";
+        if (logBox.textContent !== nextText) {
+          logBox.textContent = nextText;
+          logBox.scrollTop = logBox.scrollHeight;
+        }
+      }
 
       const simTask = r.health && r.health.robot && r.health.robot.task;
       document.getElementById("sim-task-line").classList.toggle("hidden", !simTask);
@@ -321,12 +371,39 @@ async function pollState() {
 
     if (c.artifacts) {
       const ds = c.artifacts.dataset || {};
+      const avDs = c.artifacts.available_datasets || [];
+      const avBc = c.artifacts.available_bc_ckpts || [];
+      const avE2c = c.artifacts.available_e2c_dirs || [];
+      const avWork = c.artifacts.available_work_dirs || [];
       document.getElementById("server-artifacts-box").textContent =
-        `Server 데이터셋: ${ds.exists ? `${ds.num_episodes} eps (${ds.total_frames} frames)` : "없음"}\n` +
+        `Server 기본 데이터셋: ${ds.exists ? `${ds.num_episodes} eps (${ds.total_frames} frames)` : "없음"}\n` +
         `LaNE(decoupled): ${c.artifacts.e2c_decoupled_ready ? "Ready" : "-"} | ` +
         `LaNE(unified): ${c.artifacts.e2c_unified_ready ? "Ready" : "-"} | ` +
         `Diffusion BC: ${c.artifacts.bc_ready ? "Ready" : "-"} | ` +
-        `best_actor: ${c.artifacts.best_actor_ready ? "Ready" : "-"}`;
+        `best_actor: ${c.artifacts.best_actor_ready ? "Ready" : "-"}\n` +
+        `탐지된 리소스: Dataset ${avDs.length}개 · BC ckpt ${avBc.length}개 · E2C ${avE2c.length}개 · Work ${avWork.length}개`;
+
+      _syncDatalist("dl-datasets", avDs);
+      _syncDatalist("dl-bc-ckpts", avBc);
+      _syncDatalist("dl-e2c-dirs", avE2c);
+      _syncDatalist("dl-work-dirs", avWork);
+
+      if (!_initializedPathDefaults && c.artifacts.defaults) {
+        _initializedPathDefaults = true;
+        const def = c.artifacts.defaults;
+        const setIfEmpty = (id, val) => {
+          const el = document.getElementById(id);
+          if (el && !el.value && val) el.value = val;
+        };
+        setIfEmpty("lane-dataset-dir", def.dataset_dir);
+        setIfEmpty("lane-save-dir", def.e2c_dir);
+        setIfEmpty("bc-dataset-dir", def.dataset_dir);
+        setIfEmpty("bc-output-path", def.bc_ckpt);
+        setIfEmpty("rl-dataset-dir", def.dataset_dir);
+        setIfEmpty("rl-bc-ckpt", def.bc_ckpt);
+        setIfEmpty("rl-e2c-dir", def.e2c_dir);
+        setIfEmpty("rl-work-dir", def.work_dir);
+      }
     }
 
     const job = c.active_job || c.last_job;

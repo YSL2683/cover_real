@@ -323,12 +323,16 @@ class WebGuiServer:
                             z_dim=int(data.get("z_dim", 8)),
                             epochs=int(data.get("epochs", 500)),
                             device=data.get("device"),
+                            dataset_dir=data.get("dataset_dir"),
+                            save_dir=data.get("save_dir"),
                         )
                     elif action == "train_bc_start":
                         res = cm.train_bc_start(
                             steps=int(data.get("steps", 50000)),
                             batch_size=int(data.get("batch_size", 64)),
                             device=data.get("device"),
+                            dataset_dir=data.get("dataset_dir"),
+                            output_path=data.get("output_path"),
                         )
                     elif action == "job_stop":
                         res = cm.stop_job()
@@ -343,6 +347,10 @@ class WebGuiServer:
                             e2c_mode=data.get("e2c_mode", "decoupled"),
                             moving_avg_window=int(data.get("moving_avg_window", 10)),
                             device=data.get("device"),
+                            dataset_dir=data.get("dataset_dir"),
+                            bc_ckpt=data.get("bc_ckpt"),
+                            e2c_dir=data.get("e2c_dir"),
+                            work_dir=data.get("work_dir"),
                         )
                     elif action == "learner_stop":
                         res = cm.learner_stop()

@@ -194,6 +194,16 @@ input, select {
   font-size: 12px;
   margin: 0;
 }
+.log-box-sm {
+  height: 115px;
+}
+.sub-label {
+  margin-top: 10px;
+  margin-bottom: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
 .kpi-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
 .kpi {
   background: var(--panel);

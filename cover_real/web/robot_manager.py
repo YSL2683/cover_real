@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import copy
+import json
 import queue
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -95,6 +97,7 @@ class RobotSessionManager:
         self._rl_mode: str = "rl"
         self._rl_rollout_kind: str = "train"
         self._demo_step: int = 0
+        self._demo_logs: deque[str] = deque(maxlen=100)
         self._sim_batch_remaining: int = 0
         self._sim_batch_target: int = 0
         self._sim_batch_attempts_left: int = 0
@@ -129,6 +132,47 @@ class RobotSessionManager:
             state_dim=PIPER_ACTION_DIM,
             action_dim=PIPER_ACTION_DIM,
         )
+
+    def _append_demo_log(self, message: str) -> None:
+        ts = time.strftime("%H:%M:%S")
+        with self._state_lock:
+            self._demo_logs.append(f"[{ts}] {message}")
+
+    def _list_saved_episodes(self) -> tuple[list[dict[str, Any]], int]:
+        if not self.dataset_dir.exists():
+            return [], 0
+        ep_files = sorted(self.dataset_dir.glob("episode_*.npz"))
+        if not ep_files:
+            return [], 0
+        ep_lengths: list[int] = []
+        fps = float(self.cfg.get("control_freq", 20.0))
+        meta_path = self.dataset_dir / "meta.json"
+        if meta_path.exists():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                ep_lengths = [int(x) for x in meta.get("episode_lengths", [])]
+                fps = float(meta.get("fps", fps))
+            except Exception:
+                ep_lengths = []
+        episodes: list[dict[str, Any]] = []
+        for idx, f in enumerate(ep_files):
+            try:
+                size_mb = round(f.stat().st_size / (1024 * 1024), 2)
+            except OSError:
+                size_mb = 0.0
+            steps = ep_lengths[idx] if idx < len(ep_lengths) else None
+            duration_s = round(steps / fps, 1) if (steps is not None and fps > 0) else None
+            episodes.append(
+                {
+                    "index": idx,
+                    "filename": f.name,
+                    "steps": steps,
+                    "duration_s": duration_s,
+                    "size_mb": size_mb,
+                }
+            )
+        total_frames = int(sum(ep_lengths)) if ep_lengths else 0
+        return episodes, total_frames
 
     def _set_state(self, new_state: str, event: str | None = None, error: str | None = None) -> None:
         assert new_state in VALID_ROBOT_STATES
@@ -380,7 +424,9 @@ class RobotSessionManager:
             if hasattr(self._teleop, "reset_reference"):
                 self._teleop.reset_reference()
             self._demo_step = 0
-            self._set_state("DEMO_RECORDING", event=f"Recording demo episode #{self._recorder.num_saved_episodes}")
+            next_id = self._recorder.num_saved_episodes
+            self._append_demo_log(f"녹화 시작: episode_{next_id:04d}.npz")
+            self._set_state("DEMO_RECORDING", event=f"Recording demo episode #{next_id}")
             return {"ok": True, "state": self.state}
 
         if name == "demo_save":
@@ -392,11 +438,17 @@ class RobotSessionManager:
             self._set_state("RESETTING", event="Saving demo & resetting arm...")
             if self._recorder.current_length >= 2:
                 ep_id = self._recorder.save_episode()
+                ep_file = self.dataset_dir / f"episode_{ep_id:04d}.npz"
+                size_mb = (ep_file.stat().st_size / (1024 * 1024)) if ep_file.exists() else 0.0
                 ev = f"Saved demo episode #{ep_id} ({self._demo_step} steps)"
+                self._append_demo_log(
+                    f"저장 완료: episode_{ep_id:04d}.npz ({self._demo_step} steps, {size_mb:.2f} MB) — 총 {self._recorder.num_saved_episodes}개"
+                )
             else:
                 self._recorder.discard_episode()
                 ep_id = None
                 ev = "Demo too short (<2 steps), discarded"
+                self._append_demo_log(f"저장 취소: 스텝 부족 ({self._demo_step} steps < 2), 폐기됨")
             obs, info = self._env.safe_reset(open_gripper_first=True, move_to_init=not self.mock, duration=4.0)
             self._latest_state_deg = obs[STATE_KEY].numpy().tolist()
             self._update_frames(info["raw_display"], force=True)
@@ -409,7 +461,9 @@ class RobotSessionManager:
             self._sim_batch_remaining = 0
             self._sim_batch_target = 0
             self._sim_batch_attempts_left = 0
+            discarded_steps = self._demo_step
             self._recorder.discard_episode()
+            self._append_demo_log(f"녹화 폐기됨 ({discarded_steps} steps)")
             self._set_state("RESETTING", event="Discarded demo & resetting arm...")
             obs, info = self._env.safe_reset(open_gripper_first=True, move_to_init=not self.mock, duration=4.0)
             self._latest_state_deg = obs[STATE_KEY].numpy().tolist()
@@ -421,6 +475,12 @@ class RobotSessionManager:
             if self.state != "IDLE_READY":
                 return {"ok": False, "error": f"Delete allowed only in IDLE_READY (state={self.state})"}
             deleted = self._recorder.delete_last_episode()
+            if deleted is not None:
+                self._append_demo_log(
+                    f"마지막 에피소드 삭제: episode_{deleted:04d}.npz — 남은 에피소드 {self._recorder.num_saved_episodes}개"
+                )
+            else:
+                self._append_demo_log("삭제할 에피소드가 없습니다.")
             return {"ok": True, "deleted_episode": deleted, "num_saved_episodes": self._recorder.num_saved_episodes}
 
         if name == "demo_collect_sim_batch":
@@ -605,7 +665,9 @@ class RobotSessionManager:
                             if hasattr(self._teleop, "reset_reference"):
                                 self._teleop.reset_reference()
                             self._demo_step = 0
-                            self._set_state("DEMO_RECORDING", event=f"VR started demo #{self._recorder.num_saved_episodes}")
+                            next_id = self._recorder.num_saved_episodes
+                            self._append_demo_log(f"VR 녹화 시작: episode_{next_id:04d}.npz")
+                            self._set_state("DEMO_RECORDING", event=f"VR started demo #{next_id}")
                     continue
 
                 if self._env is not None and self.state == "DEMO_RECORDING":
@@ -637,10 +699,12 @@ class RobotSessionManager:
                                 self._sim_batch_remaining -= 1
                                 done_cnt = self._sim_batch_target - self._sim_batch_remaining
                                 ev = f"Sim batch saved ep #{ep_id} ({done_cnt}/{self._sim_batch_target}, {self._demo_step} steps)"
+                                self._append_demo_log(ev)
                             else:
                                 self._recorder.discard_episode()
                                 done_cnt = self._sim_batch_target - self._sim_batch_remaining
                                 ev = f"Sim batch discarded ep ({self._demo_step} steps, retrying; {done_cnt}/{self._sim_batch_target})"
+                                self._append_demo_log(ev)
                             self._sim_batch_attempts_left -= 1
                             obs, info = self._env.safe_reset(open_gripper_first=True, move_to_init=True, duration=0.0)
                             self._latest_state_deg = obs[STATE_KEY].numpy().tolist()
@@ -700,6 +764,7 @@ class RobotSessionManager:
             rl_mode = self._rl_mode
             rl_kind = self._rl_rollout_kind
             demo_step = self._demo_step
+            demo_logs = list(self._demo_logs)
             sim_batch_remaining = self._sim_batch_remaining
             sim_batch_target = self._sim_batch_target
             local_rl_hist = list(self._local_rl_history[-50:])
@@ -726,11 +791,15 @@ class RobotSessionManager:
             "moving_avg_sr": self._actor.moving_avg_sr if self._actor is not None else 0.0,
             "best_ma_sr": self._actor.best_ma_sr if self._actor is not None else 0.0,
         }
+        episodes, total_frames = self._list_saved_episodes()
         demo_info = {
             "dataset_dir": str(self.dataset_dir),
-            "num_saved_episodes": self._recorder.num_saved_episodes if self._recorder is not None else 0,
+            "num_saved_episodes": self._recorder.num_saved_episodes if self._recorder is not None else len(episodes),
+            "total_frames": total_frames,
             "current_length": self._recorder.current_length if self._recorder is not None else 0,
             "recording_step": demo_step,
+            "episodes": episodes,
+            "logs": demo_logs,
             "sim_batch_remaining": sim_batch_remaining,
             "sim_batch_target": sim_batch_target,
         }
