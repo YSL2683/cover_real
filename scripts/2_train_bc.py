@@ -33,7 +33,12 @@ def main():
     parser.add_argument("--n-obs-steps", type=int, default=None)
     parser.add_argument("--horizon", type=int, default=None)
     parser.add_argument("--n-action-steps", type=int, default=None)
-    parser.add_argument("--output", type=str, default=None, help="Output checkpoint file (default: checkpoints/<task>/bc_policy.pt)")
+    parser.add_argument(
+        "--output",
+        type=str,
+        default=None,
+        help="Output checkpoint file or directory (default: checkpoints/<dataset_name>/base/bc_policy.pt)",
+    )
     parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args()
 
@@ -47,7 +52,12 @@ def main():
     n_act = int(args.n_action_steps or bc_cfg_raw.get("n_action_steps", 8))
 
     dataset_dir = Path(args.dataset_dir or (REPO_ROOT / "data" / cfg["task_name"]))
-    out_path = Path(args.output or (REPO_ROOT / "checkpoints" / cfg["task_name"] / "bc_policy.pt"))
+    ds_name = dataset_dir.resolve().name
+    if args.output:
+        raw_out = Path(args.output)
+        out_path = raw_out if raw_out.suffix == ".pt" else (raw_out / "bc_policy.pt")
+    else:
+        out_path = REPO_ROOT / "checkpoints" / ds_name / "base" / "bc_policy.pt"
 
     ds = EpisodeDataset(dataset_dir, n_obs_steps=n_obs, action_horizon=horizon, squeeze_single_obs=False)
     p_cfg = DiffusionConfig(

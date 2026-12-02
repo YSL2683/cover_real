@@ -694,3 +694,134 @@ def test_web_gui_data_viewer_delete_selected_episodes_and_renumbering(tmp_path: 
     finally:
         gui.shutdown()
         rm.shutdown()
+
+
+def test_compute_manager_shared_config_and_dataset_derived_checkpoint_dirs(tmp_path: Path, monkeypatch):
+    base_cfg = load_yaml_config(Path("configs/piper_pico_vr.yaml"))
+    (tmp_path / "configs").mkdir(parents=True)
+    import yaml
+
+    cfg_default_path = tmp_path / "configs" / "piper_pico_vr.yaml"
+    cfg_default_path.write_text(yaml.safe_dump(base_cfg), encoding="utf-8")
+
+    pnp_cfg = dict(base_cfg)
+    pnp_cfg["task_name"] = "piper_pick_and_place"
+    pnp_cfg["max_episode_steps"] = 450
+    pnp_cfg["bc"] = dict(base_cfg["bc"], steps=12345)
+    pnp_cfg["algo"] = dict(base_cfg["algo"], learning_starts=1500)
+    cfg_pnp_path = tmp_path / "configs" / "piper_pick_and_place.yaml"
+    cfg_pnp_path.write_text(yaml.safe_dump(pnp_cfg), encoding="utf-8")
+
+    ds_dir = tmp_path / "data" / "piper_pick_and_place"
+    ds_dir.mkdir(parents=True)
+    (ds_dir / "meta.json").write_text(
+        json.dumps({"num_episodes": 36, "total_frames": 10708, "fps": 20.0}),
+        encoding="utf-8",
+    )
+
+    cm = ComputeJobManager(repo_root=tmp_path, config_path=cfg_default_path, cfg=base_cfg, device="cpu")
+    gui = WebGuiServer(host="127.0.0.1", port=0, role="server", cfg=base_cfg, compute_manager=cm)
+    gui.start()
+    host, port = gui.address
+    base = f"http://{host}:{port}"
+    try:
+        info = cm.get_artifacts_info()
+        assert "configs/piper_pico_vr.yaml" in info["available_configs"]
+        assert "configs/piper_pick_and_place.yaml" in info["available_configs"]
+        assert "checkpoints/piper_pick_and_place/e2c" in info["available_e2c_dirs"]
+        assert "checkpoints/piper_pick_and_place/base" in info["available_bc_dirs"]
+
+        # Shared config selection via HTTP POST updates ComputeJobManager & /api/state
+        code, set_res = _http_json(
+            f"{base}/api/compute/set_config",
+            method="POST",
+            payload={"config_path": "configs/piper_pick_and_place.yaml"},
+        )
+        assert code == 200 and set_res["ok"] is True
+        assert set_res["config_path"] == "configs/piper_pick_and_place.yaml"
+        assert set_res["task_name"] == "piper_pick_and_place"
+        assert set_res["config"]["bc"]["steps"] == 12345
+        assert set_res["config"]["algo"]["learning_starts"] == 1500
+
+        code, state_res = _http_json(f"{base}/api/state")
+        assert code == 200 and state_res["config_path"] == "configs/piper_pick_and_place.yaml"
+        assert state_res["task_name"] == "piper_pick_and_place"
+
+        captured_cmds: list[tuple[str, list[str]]] = []
+        monkeypatch.setattr(
+            cm,
+            "_start_training_subprocess",
+            lambda job_type, cmd: (captured_cmds.append((job_type, cmd)), {"ok": True, "job_type": job_type, "pid": 11})[1],
+        )
+
+        # Dataset-based default E2C save path -> checkpoints/<dataset>/e2c
+        res_lane = cm.train_lane_start(
+            dataset_dir="data/piper_pick_and_place",
+            save_dir=None,
+            config_path="configs/piper_pick_and_place.yaml",
+        )
+        assert res_lane["ok"] is True
+        lane_cmd = captured_cmds[-1][1]
+        assert lane_cmd[lane_cmd.index("--config") + 1] == str(cfg_pnp_path)
+        assert lane_cmd[lane_cmd.index("--save-dir") + 1] == str(tmp_path / "checkpoints" / "piper_pick_and_place" / "e2c")
+
+        # BC save path accepts directory (checkpoints/<dataset>/base) or None -> .../base/bc_policy.pt
+        for out_arg in ("checkpoints/piper_pick_and_place/base", None):
+            res_bc = cm.train_bc_start(
+                dataset_dir="data/piper_pick_and_place",
+                output_path=out_arg,
+                config_path="configs/piper_pick_and_place.yaml",
+            )
+            assert res_bc["ok"] is True
+            bc_cmd = captured_cmds[-1][1]
+            assert bc_cmd[bc_cmd.index("--config") + 1] == str(cfg_pnp_path)
+            assert bc_cmd[bc_cmd.index("--output") + 1] == str(
+                tmp_path / "checkpoints" / "piper_pick_and_place" / "base" / "bc_policy.pt"
+            )
+
+        # Learner accepts checkpoints/<dataset>/base directory and resolves base/bc_policy.pt + shared config
+        bc_base_file = tmp_path / "checkpoints" / "piper_pick_and_place" / "base" / "bc_policy.pt"
+        bc_base_file.parent.mkdir(parents=True, exist_ok=True)
+        bc_base_file.write_bytes(b"ok")
+
+        learner_cmds: list[list[str]] = []
+
+        class _DummyProc:
+            pid = 7777
+
+            def __init__(self, cmd, **kwargs):
+                del kwargs
+                learner_cmds.append(cmd)
+                import io
+                self.stdout = io.StringIO("")
+
+            def poll(self):
+                return 0
+
+            def wait(self, timeout=None):
+                return 0
+
+            def terminate(self):
+                pass
+
+        monkeypatch.setattr("cover_real.web.compute_manager.subprocess.Popen", _DummyProc)
+        res_lr = cm.learner_start(
+            dataset_dir="data/piper_pick_and_place",
+            bc_ckpt="checkpoints/piper_pick_and_place/base",
+            config_path="configs/piper_pick_and_place.yaml",
+        )
+        assert res_lr["ok"] is True
+        l_cmd = learner_cmds[-1]
+        assert l_cmd[l_cmd.index("--config") + 1] == str(cfg_pnp_path)
+        assert l_cmd[l_cmd.index("--bc-ckpt") + 1] == str(bc_base_file)
+        assert l_cmd[l_cmd.index("--e2c-dir") + 1] == str(tmp_path / "checkpoints" / "piper_pick_and_place" / "e2c")
+
+        # UI contains shared config selectors
+        code, html_bytes = _http_bytes(f"{base}/")
+        html = html_bytes.decode("utf-8")
+        assert code == 200
+        for marker in ("train-config-path", "train-config-badge", "rl-config-badge"):
+            assert marker in html
+    finally:
+        gui.shutdown()
+        cm.shutdown()

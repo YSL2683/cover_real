@@ -193,19 +193,34 @@
 
     <!-- TAB 3: LaNE & Diffusion Policy Training -->
     <section id="tab-pretrain" class="tab-panel">
+      <div class="card" style="margin-bottom: 12px;">
+        <div class="card-head">
+          <span>공통 학습 Config 선택 (LaNE · Diffusion BC · RL Learner 공통 적용)</span>
+          <span id="train-config-badge" class="muted">적용 중: -</span>
+        </div>
+        <div class="form-grid" style="grid-template-columns: 1fr auto; align-items: end; margin-bottom: 0;">
+          <div>
+            <label>Config YAML 경로 (--config)</label>
+            <select id="train-config-path" onchange="onTrainConfigChange()"></select>
+            <input id="train-config-path-custom" type="text" class="custom-path-input hidden" placeholder="configs/piper_pick_and_place.yaml" />
+          </div>
+          <button class="btn btn-secondary" onclick="applyTrainConfig()">Config 적용</button>
+        </div>
+      </div>
+
       <div class="grid-2">
         <div class="card">
           <h3>5. LaNE Visual Encoder 학습 (Server PC)</h3>
           <div class="form-grid">
             <div>
               <label>Dataset 경로 (--dataset-dir)</label>
-              <select id="lane-dataset-dir" onchange="onPathSelectChange('lane-dataset-dir')"></select>
-              <input id="lane-dataset-dir-custom" type="text" class="custom-path-input hidden" placeholder="data/piper_task" />
+              <select id="lane-dataset-dir" onchange="onLaneDatasetChange()"></select>
+              <input id="lane-dataset-dir-custom" type="text" class="custom-path-input hidden" placeholder="data/piper_pick_and_place" oninput="syncSavePathFromDataset('lane-dataset-dir', 'lane-save-dir', 'e2c')" />
             </div>
             <div>
               <label>E2C 저장 경로 (--save-dir)</label>
               <select id="lane-save-dir" onchange="onPathSelectChange('lane-save-dir')"></select>
-              <input id="lane-save-dir-custom" type="text" class="custom-path-input hidden" placeholder="checkpoints/piper_task/e2c" />
+              <input id="lane-save-dir-custom" type="text" class="custom-path-input hidden" placeholder="checkpoints/piper_pick_and_place/e2c" />
             </div>
             <div>
               <label>E2C Mode</label>
@@ -234,13 +249,13 @@
           <div class="form-grid">
             <div>
               <label>Dataset 경로 (--dataset-dir)</label>
-              <select id="bc-dataset-dir" onchange="onPathSelectChange('bc-dataset-dir')"></select>
-              <input id="bc-dataset-dir-custom" type="text" class="custom-path-input hidden" placeholder="data/piper_task" />
+              <select id="bc-dataset-dir" onchange="onBcDatasetChange()"></select>
+              <input id="bc-dataset-dir-custom" type="text" class="custom-path-input hidden" placeholder="data/piper_pick_and_place" oninput="syncSavePathFromDataset('bc-dataset-dir', 'bc-output-path', 'base')" />
             </div>
             <div>
-              <label>BC 체크포인트 저장 경로 (--output)</label>
+              <label>BC 체크포인트 저장 경로 (--output, 디렉터리 또는 .pt)</label>
               <select id="bc-output-path" onchange="onPathSelectChange('bc-output-path')"></select>
-              <input id="bc-output-path-custom" type="text" class="custom-path-input hidden" placeholder="checkpoints/piper_task/bc_policy.pt" />
+              <input id="bc-output-path-custom" type="text" class="custom-path-input hidden" placeholder="checkpoints/piper_pick_and_place/base" />
             </div>
             <div>
               <label>Training Steps</label>
@@ -274,16 +289,17 @@
         <!-- Learner Control -->
         <div class="card">
           <h3>8–9, 12. Server PC Learner &amp; Online Buffer Warmup</h3>
+          <p class="muted" style="margin:0 0 8px;">적용 Config: <code id="rl-config-badge">-</code> (Tab 3 상단에서 변경)</p>
           <div class="form-grid">
             <div>
               <label>Dataset 경로 (--dataset-dir)</label>
-              <select id="rl-dataset-dir" onchange="onPathSelectChange('rl-dataset-dir')"></select>
-              <input id="rl-dataset-dir-custom" type="text" class="custom-path-input hidden" placeholder="data/piper_task" />
+              <select id="rl-dataset-dir" onchange="onRlDatasetChange()"></select>
+              <input id="rl-dataset-dir-custom" type="text" class="custom-path-input hidden" placeholder="data/piper_pick_and_place" />
             </div>
             <div>
               <label>Base BC 체크포인트 (--bc-ckpt)</label>
               <select id="rl-bc-ckpt" onchange="onPathSelectChange('rl-bc-ckpt')"></select>
-              <input id="rl-bc-ckpt-custom" type="text" class="custom-path-input hidden" placeholder="checkpoints/piper_task/bc_policy.pt" />
+              <input id="rl-bc-ckpt-custom" type="text" class="custom-path-input hidden" placeholder="checkpoints/piper_pick_and_place/base/bc_policy.pt" />
             </div>
             <div>
               <label>LaNE E2C 디렉터리 (--e2c-dir)</label>

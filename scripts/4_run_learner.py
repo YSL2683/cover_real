@@ -56,9 +56,17 @@ def main():
     cfg = load_yaml_config(args.config)
     task = cfg["task_name"]
     dataset_dir = Path(args.dataset_dir or (REPO_ROOT / "data" / task))
-    bc_ckpt = Path(args.bc_ckpt or (REPO_ROOT / "checkpoints" / task / "bc_policy.pt"))
-    e2c_dir = Path(args.e2c_dir or (REPO_ROOT / "checkpoints" / task / "e2c"))
-    work_dir = Path(args.work_dir or (REPO_ROOT / "outputs" / task))
+    ds_name = dataset_dir.resolve().name
+    if args.bc_ckpt:
+        raw_bc = Path(args.bc_ckpt)
+        bc_ckpt = raw_bc if raw_bc.suffix == ".pt" else (raw_bc / "bc_policy.pt")
+    else:
+        bc_ckpt = REPO_ROOT / "checkpoints" / ds_name / "base" / "bc_policy.pt"
+        legacy_bc = REPO_ROOT / "checkpoints" / ds_name / "bc_policy.pt"
+        if not bc_ckpt.exists() and legacy_bc.exists():
+            bc_ckpt = legacy_bc
+    e2c_dir = Path(args.e2c_dir or (REPO_ROOT / "checkpoints" / ds_name / "e2c"))
+    work_dir = Path(args.work_dir or (REPO_ROOT / "outputs" / ds_name))
 
     agent_cfg, algo_cfg = build_rl_configs(cfg, device=args.device)
     if args.warmup_mode is not None:

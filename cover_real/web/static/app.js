@@ -144,6 +144,11 @@ function _syncPathSelect(id, items, defaultVal) {
     options.push({ value: val, label });
   });
 
+  const pinnedVal = sel.dataset.pinnedValue || "";
+  if (pinnedVal && !seen.has(pinnedVal)) {
+    options.unshift({ value: pinnedVal, label: pinnedVal });
+    seen.add(pinnedVal);
+  }
   if (defaultVal && !seen.has(defaultVal)) {
     options.unshift({ value: defaultVal, label: `${defaultVal} (기본값)` });
     seen.add(defaultVal);
@@ -153,6 +158,7 @@ function _syncPathSelect(id, items, defaultVal) {
   const sig = JSON.stringify(options);
   const defChanged = Boolean(defaultVal && sel.dataset.syncedDefault && sel.dataset.syncedDefault !== defaultVal);
   if (defaultVal) sel.dataset.syncedDefault = defaultVal;
+  if (defChanged) delete sel.dataset.pinnedValue;
   if (sel.dataset.optionsSig === sig && !defChanged) return;
   const prev = sel.value;
   sel.dataset.optionsSig = sig;
@@ -168,6 +174,99 @@ function _syncPathSelect(id, items, defaultVal) {
     sel.value = options[0].value;
   }
   onPathSelectChange(id);
+}
+
+function extractDatasetName(dsPath) {
+  if (!dsPath) return "";
+  const parts = String(dsPath).trim().replace(/[\\/]+$/, "").split(/[\\/]/).filter(Boolean);
+  return parts.length > 0 ? parts[parts.length - 1] : "";
+}
+
+function setSelectOrInsert(selectId, value) {
+  const sel = document.getElementById(selectId);
+  if (!sel || !value) return;
+  sel.dataset.pinnedValue = value;
+  let opt = Array.from(sel.options).find((o) => o.value === value);
+  if (!opt) {
+    opt = document.createElement("option");
+    opt.value = value;
+    opt.textContent = value;
+    const customOpt = Array.from(sel.options).find((o) => o.value === _CUSTOM_PATH_SENTINEL);
+    if (customOpt) sel.insertBefore(opt, customOpt);
+    else sel.appendChild(opt);
+  }
+  sel.value = value;
+  onPathSelectChange(selectId);
+}
+
+function syncSavePathFromDataset(dsSelectId, saveSelectId, subdir) {
+  const dsName = extractDatasetName(getSelectedPath(dsSelectId));
+  if (!dsName) return;
+  setSelectOrInsert(saveSelectId, `checkpoints/${dsName}/${subdir}`);
+}
+
+function onLaneDatasetChange() {
+  onPathSelectChange("lane-dataset-dir");
+  syncSavePathFromDataset("lane-dataset-dir", "lane-save-dir", "e2c");
+}
+
+function onBcDatasetChange() {
+  onPathSelectChange("bc-dataset-dir");
+  syncSavePathFromDataset("bc-dataset-dir", "bc-output-path", "base");
+}
+
+function onRlDatasetChange() {
+  onPathSelectChange("rl-dataset-dir");
+  const dsName = extractDatasetName(getSelectedPath("rl-dataset-dir"));
+  if (!dsName) return;
+  setSelectOrInsert("rl-e2c-dir", `checkpoints/${dsName}/e2c`);
+  const bcSel = document.getElementById("rl-bc-ckpt");
+  const basePt = `checkpoints/${dsName}/base/bc_policy.pt`;
+  const legacyPt = `checkpoints/${dsName}/bc_policy.pt`;
+  const hasLegacy = bcSel && Array.from(bcSel.options).some((o) => o.value === legacyPt);
+  const hasBase = bcSel && Array.from(bcSel.options).some((o) => o.value === basePt);
+  setSelectOrInsert("rl-bc-ckpt", !hasBase && hasLegacy ? legacyPt : basePt);
+  setSelectOrInsert("rl-work-dir", `outputs/${dsName}`);
+}
+
+function applyConfigFieldsToForm(cfgObj) {
+  if (!cfgObj) return;
+  const algo = cfgObj.algo || {};
+  if (algo.warmup_mode) document.getElementById("rl-warmup-mode").value = algo.warmup_mode;
+  if (algo.warmup_pure_base_episodes !== undefined) document.getElementById("rl-pure-eps").value = algo.warmup_pure_base_episodes;
+  if (algo.random_action_noise_scale !== undefined) document.getElementById("rl-noise-scale").value = algo.random_action_noise_scale;
+  if (algo.learning_starts !== undefined) document.getElementById("rl-learning-starts").value = algo.learning_starts;
+  if (algo.target_utd !== undefined) document.getElementById("rl-utd").value = algo.target_utd;
+  if (algo.e2c_mode) document.getElementById("rl-e2c-mode").value = algo.e2c_mode;
+  if (algo.moving_avg_window !== undefined) document.getElementById("rl-ma-window").value = algo.moving_avg_window;
+  const e2c = cfgObj.e2c || {};
+  if (e2c.mode) document.getElementById("lane-mode").value = e2c.mode;
+  if (e2c.z_dim !== undefined) document.getElementById("lane-zdim").value = e2c.z_dim;
+  if (e2c.epochs !== undefined) document.getElementById("lane-epochs").value = e2c.epochs;
+  const bc = cfgObj.bc || {};
+  if (bc.steps !== undefined) document.getElementById("bc-steps").value = bc.steps;
+  if (bc.batch_size !== undefined) document.getElementById("bc-batch").value = bc.batch_size;
+}
+
+function onTrainConfigChange() {
+  onPathSelectChange("train-config-path");
+  const sel = document.getElementById("train-config-path");
+  if (sel && sel.value !== _CUSTOM_PATH_SENTINEL) {
+    applyTrainConfig();
+  }
+}
+
+async function applyTrainConfig() {
+  const cfgPath = getSelectedPath("train-config-path");
+  if (!cfgPath) {
+    setAlert("적용할 Config YAML 경로를 선택하거나 입력하세요.", true);
+    return;
+  }
+  const res = await apiPost("/api/compute/set_config", { config_path: cfgPath });
+  if (res && res.ok) {
+    if (res.config) applyConfigFieldsToForm(res.config);
+    setAlert(`Config 적용 완료: ${res.config_path} (task: ${res.task_name})`);
+  }
 }
 
 async function applyDemoDatasetDir() {
@@ -192,6 +291,7 @@ async function applyDemoDatasetDir() {
 
 function startLaneTrain() {
   apiPost("/api/compute/train_lane_start", {
+    config_path: getSelectedPath("train-config-path"),
     mode: document.getElementById("lane-mode").value,
     z_dim: Number(document.getElementById("lane-zdim").value),
     epochs: Number(document.getElementById("lane-epochs").value),
@@ -202,6 +302,7 @@ function startLaneTrain() {
 
 function startBcTrain() {
   apiPost("/api/compute/train_bc_start", {
+    config_path: getSelectedPath("train-config-path"),
     steps: Number(document.getElementById("bc-steps").value),
     batch_size: Number(document.getElementById("bc-batch").value),
     dataset_dir: getSelectedPath("bc-dataset-dir"),
@@ -211,6 +312,7 @@ function startBcTrain() {
 
 function startLearner() {
   apiPost("/api/compute/learner_start", {
+    config_path: getSelectedPath("train-config-path"),
     resume: document.getElementById("rl-resume").checked,
     warmup_mode: document.getElementById("rl-warmup-mode").value,
     warmup_pure_base_episodes: Number(document.getElementById("rl-pure-eps").value),
@@ -324,21 +426,7 @@ async function pollState() {
       _initializedDefaults = true;
       document.getElementById("hf-repo-id").value = data.default_hf_repo || "";
       document.getElementById("rl-learner-host").value = data.learner_host || "127.0.0.1";
-      const algo = (data.config && data.config.algo) || {};
-      if (algo.warmup_mode) document.getElementById("rl-warmup-mode").value = algo.warmup_mode;
-      if (algo.warmup_pure_base_episodes !== undefined) document.getElementById("rl-pure-eps").value = algo.warmup_pure_base_episodes;
-      if (algo.random_action_noise_scale !== undefined) document.getElementById("rl-noise-scale").value = algo.random_action_noise_scale;
-      if (algo.learning_starts !== undefined) document.getElementById("rl-learning-starts").value = algo.learning_starts;
-      if (algo.target_utd !== undefined) document.getElementById("rl-utd").value = algo.target_utd;
-      if (algo.e2c_mode) document.getElementById("rl-e2c-mode").value = algo.e2c_mode;
-      if (algo.moving_avg_window !== undefined) document.getElementById("rl-ma-window").value = algo.moving_avg_window;
-      const e2c = (data.config && data.config.e2c) || {};
-      if (e2c.mode) document.getElementById("lane-mode").value = e2c.mode;
-      if (e2c.z_dim !== undefined) document.getElementById("lane-zdim").value = e2c.z_dim;
-      if (e2c.epochs !== undefined) document.getElementById("lane-epochs").value = e2c.epochs;
-      const bc = (data.config && data.config.bc) || {};
-      if (bc.steps !== undefined) document.getElementById("bc-steps").value = bc.steps;
-      if (bc.batch_size !== undefined) document.getElementById("bc-batch").value = bc.batch_size;
+      applyConfigFieldsToForm(data.config);
       if (data.robot && data.robot.cameras_config) {
         const mc = data.robot.cameras_config.main || {};
         const wc = data.robot.cameras_config.wrist || {};
@@ -470,15 +558,25 @@ async function pollState() {
       `HF 상태: ${hfState.state}` + (hfState.message ? ` | ${hfState.message}` : "") + (hfState.error ? ` | ERR: ${hfState.error}` : "");
 
     const fallbackDefaults = {
+      config_path: data.config_path || `configs/${taskName}.yaml`,
       dataset_dir: `data/${taskName}`,
       e2c_dir: `checkpoints/${taskName}/e2c`,
-      bc_ckpt: `checkpoints/${taskName}/bc_policy.pt`,
+      bc_save_dir: `checkpoints/${taskName}/base`,
+      bc_ckpt: `checkpoints/${taskName}/base/bc_policy.pt`,
       work_dir: `outputs/${taskName}`,
     };
 
+    const activeCfgPath = (c && c.config_path) || data.config_path || fallbackDefaults.config_path;
+    const trainCfgBadge = document.getElementById("train-config-badge");
+    if (trainCfgBadge) trainCfgBadge.textContent = `적용 중: ${activeCfgPath}`;
+    const rlCfgBadge = document.getElementById("rl-config-badge");
+    if (rlCfgBadge) rlCfgBadge.textContent = activeCfgPath;
+
     if (c.artifacts) {
       const ds = c.artifacts.dataset || {};
+      const avCfg = c.artifacts.available_configs || [];
       const avDs = c.artifacts.available_datasets || [];
+      const avBcDirs = c.artifacts.available_bc_dirs || [];
       const avBc = c.artifacts.available_bc_ckpts || [];
       const avE2c = c.artifacts.available_e2c_dirs || [];
       const avWork = c.artifacts.available_work_dirs || [];
@@ -491,21 +589,32 @@ async function pollState() {
         `탐지된 리소스: Dataset ${avDs.length}개 · BC ckpt ${avBc.length}개 · E2C ${avE2c.length}개 · Work ${avWork.length}개`;
 
       const def = Object.assign({}, fallbackDefaults, c.artifacts.defaults || {});
+      _syncPathSelect("train-config-path", avCfg, def.config_path);
       _syncPathSelect("lane-dataset-dir", avDs, def.dataset_dir);
       _syncPathSelect("lane-save-dir", avE2c, def.e2c_dir);
       _syncPathSelect("bc-dataset-dir", avDs, def.dataset_dir);
-      _syncPathSelect("bc-output-path", avBc, def.bc_ckpt);
+      _syncPathSelect("bc-output-path", avBcDirs, def.bc_save_dir);
       _syncPathSelect("rl-dataset-dir", avDs, def.dataset_dir);
       _syncPathSelect("rl-bc-ckpt", avBc, def.bc_ckpt);
       _syncPathSelect("rl-e2c-dir", avE2c, def.e2c_dir);
       _syncPathSelect("rl-work-dir", avWork, def.work_dir);
+
+      const laneSaveSel = document.getElementById("lane-save-dir");
+      if (laneSaveSel && !laneSaveSel.dataset.pinnedValue && getSelectedPath("lane-dataset-dir")) {
+        syncSavePathFromDataset("lane-dataset-dir", "lane-save-dir", "e2c");
+      }
+      const bcSaveSel = document.getElementById("bc-output-path");
+      if (bcSaveSel && !bcSaveSel.dataset.pinnedValue && getSelectedPath("bc-dataset-dir")) {
+        syncSavePathFromDataset("bc-dataset-dir", "bc-output-path", "base");
+      }
     } else {
       document.getElementById("server-artifacts-box").textContent =
         "Server PC Web GUI 미연결 (--server-url 연결 시 Server 경로 목록 자동 표시)";
+      _syncPathSelect("train-config-path", [], fallbackDefaults.config_path);
       _syncPathSelect("lane-dataset-dir", [], fallbackDefaults.dataset_dir);
       _syncPathSelect("lane-save-dir", [], fallbackDefaults.e2c_dir);
       _syncPathSelect("bc-dataset-dir", [], fallbackDefaults.dataset_dir);
-      _syncPathSelect("bc-output-path", [], fallbackDefaults.bc_ckpt);
+      _syncPathSelect("bc-output-path", [], fallbackDefaults.bc_save_dir);
       _syncPathSelect("rl-dataset-dir", [], fallbackDefaults.dataset_dir);
       _syncPathSelect("rl-bc-ckpt", [], fallbackDefaults.bc_ckpt);
       _syncPathSelect("rl-e2c-dir", [], fallbackDefaults.e2c_dir);

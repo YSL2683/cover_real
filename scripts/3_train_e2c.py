@@ -37,7 +37,7 @@ def main():
     parser = argparse.ArgumentParser(description="Pretrain Decoupled or Unified MLPE2C on recorded real-robot demos.")
     parser.add_argument("--config", type=str, default="configs/piper_pico_vr.yaml")
     parser.add_argument("--dataset-dir", type=str, default=None)
-    parser.add_argument("--save-dir", type=str, default=None, help="Output directory (default: checkpoints/<task>/e2c)")
+    parser.add_argument("--save-dir", type=str, default=None, help="Output directory (default: checkpoints/<dataset_name>/e2c)")
     parser.add_argument("--mode", type=str, default=None, choices=["decoupled", "unified"])
     parser.add_argument("--z-dim", type=int, default=None)
     parser.add_argument("--epochs", type=int, default=None)
@@ -54,7 +54,8 @@ def main():
     action_scale = float(cfg.get("agent", {}).get("actor", {}).get("action_scale", 0.1))
 
     dataset_dir = Path(args.dataset_dir or (REPO_ROOT / "data" / cfg["task_name"]))
-    save_dir = Path(args.save_dir or (REPO_ROOT / "checkpoints" / cfg["task_name"] / "e2c"))
+    ds_name = dataset_dir.resolve().name
+    save_dir = Path(args.save_dir or (REPO_ROOT / "checkpoints" / ds_name / "e2c"))
     save_dir.mkdir(parents=True, exist_ok=True)
 
     ds = EpisodeDataset(dataset_dir)

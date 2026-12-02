@@ -10,6 +10,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
+from cover_real.config_loader import load_yaml_config
 from cover_real.data.hf_hub import download_dataset_from_hub, upload_dataset_to_hub, upload_online_buffer_to_hub
 from cover_real.rl.config import VALID_WARMUP_MODES
 from cover_real.runtime.ipc import EpisodeClient
@@ -68,13 +69,61 @@ class ComputeJobManager:
         p = Path(str(raw).strip()).expanduser()
         return p if p.is_absolute() else (self.repo_root / p)
 
+    def _resolve_config_path(self, raw: str | None) -> Path:
+        if raw is None or not str(raw).strip():
+            return self.config_path
+        p = Path(str(raw).strip()).expanduser()
+        return p if p.is_absolute() else (self.repo_root / p)
+
+    def _resolve_bc_output(self, raw: str | None, ds_name: str) -> Path:
+        default_file = self.repo_root / "checkpoints" / ds_name / "base" / "bc_policy.pt"
+        if raw is None or not str(raw).strip():
+            return default_file
+        p = self._resolve_path(raw, default_file)
+        return p if p.suffix == ".pt" else (p / "bc_policy.pt")
+
     def _rel_path(self, p: Path) -> str:
         try:
             return str(p.relative_to(self.repo_root))
         except ValueError:
             return str(p)
 
+    def set_config(self, config_path: str) -> dict[str, Any]:
+        cfg_path = self._resolve_config_path(config_path)
+        if not cfg_path.is_file():
+            return {"ok": False, "error": f"Config file not found at {cfg_path}"}
+        try:
+            new_cfg = load_yaml_config(cfg_path)
+        except Exception as e:
+            return {"ok": False, "error": f"Failed to load config {cfg_path}: {e}"}
+        with self._lock:
+            self.config_path = cfg_path
+            self.cfg = new_cfg
+            self.task_name = str(new_cfg.get("task_name", self.task_name))
+            self._ipc_port = int(new_cfg.get("ipc", {}).get("port", self._ipc_port))
+        return {
+            "ok": True,
+            "config_path": self._rel_path(cfg_path),
+            "task_name": self.task_name,
+            "config": {
+                "bc": new_cfg.get("bc", {}),
+                "e2c": new_cfg.get("e2c", {}),
+                "algo": new_cfg.get("algo", {}),
+                "ipc": new_cfg.get("ipc", {}),
+                "safety": new_cfg.get("safety", {}),
+            },
+        }
+
     def _scan_available_artifacts(self) -> dict[str, Any]:
+        configs: set[str] = set()
+        cfg_root = self.repo_root / "configs"
+        if cfg_root.exists():
+            for p in list(cfg_root.glob("*.yaml")) + list(cfg_root.glob("*.yml")):
+                if p.is_file():
+                    configs.add(self._rel_path(p))
+        if self.config_path.exists():
+            configs.add(self._rel_path(self.config_path))
+
         datasets: list[dict[str, Any]] = []
         data_root = self.repo_root / "data"
         if data_root.exists():
@@ -91,6 +140,7 @@ class ComputeJobManager:
                 datasets.append(item)
 
         bc_ckpts: list[str] = []
+        bc_save_dirs: set[str] = set()
         e2c_dirs: set[str] = set()
         ckpt_root = self.repo_root / "checkpoints"
         if ckpt_root.exists():
@@ -99,6 +149,12 @@ class ComputeJobManager:
                     e2c_dirs.add(self._rel_path(pt.parent))
                 else:
                     bc_ckpts.append(self._rel_path(pt))
+                    bc_save_dirs.add(self._rel_path(pt.parent))
+
+        for d in datasets:
+            ds_name = Path(d["path"]).name
+            e2c_dirs.add(f"checkpoints/{ds_name}/e2c")
+            bc_save_dirs.add(f"checkpoints/{ds_name}/base")
 
         work_dirs: list[str] = []
         out_root = self.repo_root / "outputs"
@@ -107,15 +163,23 @@ class ComputeJobManager:
                 if child.is_dir():
                     work_dirs.append(self._rel_path(child))
 
+        base_ckpt = self.checkpoints_dir / "base" / "bc_policy.pt"
+        legacy_ckpt = self.checkpoints_dir / "bc_policy.pt"
+        default_bc_ckpt = legacy_ckpt if (not base_ckpt.exists() and legacy_ckpt.exists()) else base_ckpt
+
         return {
+            "available_configs": sorted(configs),
             "available_datasets": datasets,
+            "available_bc_dirs": sorted(bc_save_dirs),
             "available_bc_ckpts": bc_ckpts,
             "available_e2c_dirs": sorted(e2c_dirs),
             "available_work_dirs": work_dirs,
             "defaults": {
+                "config_path": self._rel_path(self.config_path),
                 "dataset_dir": self._rel_path(self.dataset_dir),
                 "e2c_dir": self._rel_path(self.checkpoints_dir / "e2c"),
-                "bc_ckpt": self._rel_path(self.checkpoints_dir / "bc_policy.pt"),
+                "bc_save_dir": self._rel_path(self.checkpoints_dir / "base"),
+                "bc_ckpt": self._rel_path(default_bc_ckpt),
                 "work_dir": self._rel_path(self.work_dir),
             },
         }
@@ -149,14 +213,15 @@ class ComputeJobManager:
                 ds_info["error"] = str(e)
 
         e2c_dir = self.checkpoints_dir / "e2c"
-        bc_ckpt = self.checkpoints_dir / "bc_policy.pt"
+        bc_ckpt = self.checkpoints_dir / "base" / "bc_policy.pt"
+        legacy_bc_ckpt = self.checkpoints_dir / "bc_policy.pt"
         best_actor = self.work_dir / "checkpoints" / "best_actor.pt"
         latest_agent = self.work_dir / "checkpoints" / "agent_latest.pt"
         info: dict[str, Any] = {
             "dataset": ds_info,
             "e2c_decoupled_ready": (e2c_dir / "e2c_main.pt").exists() and (e2c_dir / "e2c_wrist.pt").exists(),
             "e2c_unified_ready": (e2c_dir / "e2c_unified.pt").exists(),
-            "bc_ready": bc_ckpt.exists(),
+            "bc_ready": bc_ckpt.exists() or legacy_bc_ckpt.exists(),
             "best_actor_ready": best_actor.exists(),
             "resume_ready": latest_agent.exists() or any((self.work_dir / "online_episodes").glob("online_ep_*.npz")),
         }
@@ -348,18 +413,22 @@ class ComputeJobManager:
         device: str | None = None,
         dataset_dir: str | None = None,
         save_dir: str | None = None,
+        config_path: str | None = None,
     ) -> dict[str, Any]:
         if mode not in ("decoupled", "unified"):
             return {"ok": False, "error": f"Invalid LaNE mode: {mode!r}"}
+        cfg_path = self._resolve_config_path(config_path)
+        if not cfg_path.is_file():
+            return {"ok": False, "error": f"Config file not found at {cfg_path}"}
         ds_dir = self._resolve_path(dataset_dir, self.dataset_dir)
-        out_dir = self._resolve_path(save_dir, self.checkpoints_dir / "e2c")
+        out_dir = self._resolve_path(save_dir, self.repo_root / "checkpoints" / ds_dir.name / "e2c")
         if not (ds_dir / "meta.json").exists():
             return {"ok": False, "error": f"Dataset not found at {ds_dir}"}
         cmd = [
             sys.executable,
             str(self.repo_root / "scripts" / "3_train_e2c.py"),
             "--config",
-            str(self.config_path),
+            str(cfg_path),
             "--dataset-dir",
             str(ds_dir),
             "--save-dir",
@@ -383,16 +452,20 @@ class ComputeJobManager:
         device: str | None = None,
         dataset_dir: str | None = None,
         output_path: str | None = None,
+        config_path: str | None = None,
     ) -> dict[str, Any]:
+        cfg_path = self._resolve_config_path(config_path)
+        if not cfg_path.is_file():
+            return {"ok": False, "error": f"Config file not found at {cfg_path}"}
         ds_dir = self._resolve_path(dataset_dir, self.dataset_dir)
-        out_ckpt = self._resolve_path(output_path, self.checkpoints_dir / "bc_policy.pt")
+        out_ckpt = self._resolve_bc_output(output_path, ds_dir.name)
         if not (ds_dir / "meta.json").exists():
             return {"ok": False, "error": f"Dataset not found at {ds_dir}"}
         cmd = [
             sys.executable,
             str(self.repo_root / "scripts" / "2_train_bc.py"),
             "--config",
-            str(self.config_path),
+            str(cfg_path),
             "--dataset-dir",
             str(ds_dir),
             "--output",
@@ -436,13 +509,22 @@ class ComputeJobManager:
         bc_ckpt: str | None = None,
         e2c_dir: str | None = None,
         work_dir: str | None = None,
+        config_path: str | None = None,
     ) -> dict[str, Any]:
         if warmup_mode not in VALID_WARMUP_MODES:
             return {"ok": False, "error": f"Invalid warmup_mode {warmup_mode!r}"}
+        cfg_path = self._resolve_config_path(config_path)
+        if not cfg_path.is_file():
+            return {"ok": False, "error": f"Config file not found at {cfg_path}"}
         ds_dir = self._resolve_path(dataset_dir, self.dataset_dir)
-        bc_path = self._resolve_path(bc_ckpt, self.checkpoints_dir / "bc_policy.pt")
-        e2c_path = self._resolve_path(e2c_dir, self.checkpoints_dir / "e2c")
-        w_dir = self._resolve_path(work_dir, self.work_dir)
+        if bc_ckpt is not None and str(bc_ckpt).strip():
+            bc_path = self._resolve_bc_output(bc_ckpt, ds_dir.name)
+        else:
+            base_bc = self.repo_root / "checkpoints" / ds_dir.name / "base" / "bc_policy.pt"
+            legacy_bc = self.repo_root / "checkpoints" / ds_dir.name / "bc_policy.pt"
+            bc_path = legacy_bc if (not base_bc.exists() and legacy_bc.exists()) else base_bc
+        e2c_path = self._resolve_path(e2c_dir, self.repo_root / "checkpoints" / ds_dir.name / "e2c")
+        w_dir = self._resolve_path(work_dir, self.repo_root / "outputs" / ds_dir.name)
         if not (ds_dir / "meta.json").exists():
             return {"ok": False, "error": f"Dataset missing at {ds_dir}"}
         if not bc_path.exists():
@@ -457,7 +539,7 @@ class ComputeJobManager:
                 sys.executable,
                 str(self.repo_root / "scripts" / "4_run_learner.py"),
                 "--config",
-                str(self.config_path),
+                str(cfg_path),
                 "--dataset-dir",
                 str(ds_dir),
                 "--bc-ckpt",
@@ -602,6 +684,13 @@ class ComputeJobManager:
             hf_status = dict(self._hf_status)
 
         return {
+            "config_path": self._rel_path(self.config_path),
+            "task_name": self.task_name,
+            "config": {
+                "bc": self.cfg.get("bc", {}),
+                "e2c": self.cfg.get("e2c", {}),
+                "algo": self.cfg.get("algo", {}),
+            },
             "artifacts": self.get_artifacts_info(),
             "hf_status": hf_status,
             "active_job": active,

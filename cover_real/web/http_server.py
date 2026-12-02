@@ -195,21 +195,33 @@ class WebGuiServer:
                 if path == "/api/state":
                     robot_st = gui.robot_manager.get_state() if gui.robot_manager is not None else None
                     compute_st = gui._handle_compute_get_state()
+                    active_cfg = gui.compute_manager.cfg if gui.compute_manager is not None else gui.cfg
+                    comp_cfg = compute_st.get("config") if isinstance(compute_st, dict) else None
+                    cfg_path_rel = (
+                        gui.compute_manager._rel_path(gui.compute_manager.config_path)
+                        if gui.compute_manager is not None
+                        else (compute_st.get("config_path") if isinstance(compute_st, dict) else None)
+                    )
                     self._send_json(
                         200,
                         {
                             "ok": True,
                             "role": gui.role,
-                            "task_name": gui.cfg.get("task_name", "piper_task"),
-                            "default_hf_repo": gui.cfg.get("hf", {}).get("repo_id", ""),
+                            "task_name": (
+                                gui.compute_manager.task_name
+                                if gui.compute_manager is not None
+                                else (compute_st.get("task_name") if isinstance(compute_st, dict) and compute_st.get("task_name") else active_cfg.get("task_name", "piper_task"))
+                            ),
+                            "config_path": cfg_path_rel,
+                            "default_hf_repo": active_cfg.get("hf", {}).get("repo_id", ""),
                             "learner_host": gui.learner_host,
                             "server_url": gui.server_url,
                             "config": {
-                                "bc": gui.cfg.get("bc", {}),
-                                "e2c": gui.cfg.get("e2c", {}),
-                                "algo": gui.cfg.get("algo", {}),
-                                "ipc": gui.cfg.get("ipc", {}),
-                                "safety": gui.cfg.get("safety", {}),
+                                "bc": (comp_cfg.get("bc") if comp_cfg else None) or active_cfg.get("bc", {}),
+                                "e2c": (comp_cfg.get("e2c") if comp_cfg else None) or active_cfg.get("e2c", {}),
+                                "algo": (comp_cfg.get("algo") if comp_cfg else None) or active_cfg.get("algo", {}),
+                                "ipc": active_cfg.get("ipc", {}),
+                                "safety": active_cfg.get("safety", {}),
                             },
                             "robot": robot_st,
                             "compute": compute_st,
@@ -362,7 +374,9 @@ class WebGuiServer:
                         return
                     action = path[len("/api/compute/") :]
                     cm = gui.compute_manager
-                    if action == "hf_download":
+                    if action == "set_config":
+                        res = cm.set_config(str(data.get("config_path", "")))
+                    elif action == "hf_download":
                         res = cm.hf_download(
                             data.get("repo_id", ""),
                             token=data.get("token"),
@@ -388,6 +402,7 @@ class WebGuiServer:
                             device=data.get("device"),
                             dataset_dir=data.get("dataset_dir"),
                             save_dir=data.get("save_dir"),
+                            config_path=data.get("config_path"),
                         )
                     elif action == "train_bc_start":
                         res = cm.train_bc_start(
@@ -396,6 +411,7 @@ class WebGuiServer:
                             device=data.get("device"),
                             dataset_dir=data.get("dataset_dir"),
                             output_path=data.get("output_path"),
+                            config_path=data.get("config_path"),
                         )
                     elif action == "job_stop":
                         res = cm.stop_job()
@@ -414,6 +430,7 @@ class WebGuiServer:
                             bc_ckpt=data.get("bc_ckpt"),
                             e2c_dir=data.get("e2c_dir"),
                             work_dir=data.get("work_dir"),
+                            config_path=data.get("config_path"),
                         )
                     elif action == "learner_stop":
                         res = cm.learner_stop()
