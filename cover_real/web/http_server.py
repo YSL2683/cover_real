@@ -431,6 +431,39 @@ class WebGuiServer:
                     self._send_json(200 if res.get("ok", True) else 400, res)
                     return
 
+                if path == "/api/data_viewer/delete_episodes":
+                    ds_dir_raw = str(data.get("dir", "")) if isinstance(data, dict) else ""
+                    episodes = data.get("episodes", []) if isinstance(data, dict) else []
+                    if gui.robot_manager is not None:
+                        target_dir = gui.dataset_viewer.resolve_dataset_dir(ds_dir_raw)
+                        if (
+                            gui.robot_manager.state == "DEMO_RECORDING"
+                            and target_dir.exists()
+                            and target_dir.resolve() == gui.robot_manager.dataset_dir.resolve()
+                        ):
+                            self._send_json(
+                                409,
+                                {
+                                    "ok": False,
+                                    "error": "현재 해당 데이터셋에 녹화 중입니다. 녹화를 저장하거나 폐기한 뒤 삭제하세요.",
+                                },
+                            )
+                            return
+                    code, res = gui.dataset_viewer.delete_episodes(ds_dir_raw, episodes)
+                    if code == 200 and gui.robot_manager is not None:
+                        try:
+                            if (
+                                gui.dataset_viewer.resolve_dataset_dir(ds_dir_raw).resolve()
+                                == gui.robot_manager.dataset_dir.resolve()
+                            ):
+                                gui.robot_manager._append_demo_log(
+                                    f"Data Viewer 에피소드 삭제: {', '.join(res['deleted'])} — 남은 {res['num_episodes']}개"
+                                )
+                        except OSError:
+                            pass
+                    self._send_json(code, res)
+                    return
+
                 self.send_error(404, "Not Found")
 
         return _Handler

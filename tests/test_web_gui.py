@@ -595,3 +595,102 @@ def test_web_gui_data_viewer_endpoints_and_static_assets(tmp_path: Path):
             assert marker in html
     finally:
         gui.shutdown()
+
+
+def test_web_gui_data_viewer_delete_selected_episodes_and_renumbering(tmp_path: Path):
+    cfg = load_yaml_config(Path("configs/piper_pico_vr.yaml"))
+    cfg["task_name"] = "dv_delete_test"
+    cfg["control_freq"] = 100.0
+    ds_dir = tmp_path / "data" / "dv_delete_test"
+
+    rec = EpisodeRecorder(ds_dir, robot_type="piper", fps=20.0, state_dim=PIPER_ACTION_DIM, action_dim=PIPER_ACTION_DIM)
+    for ep_len, sig in ((4, 0.0), (6, 100.0), (8, 200.0), (10, 300.0)):
+        for t in range(ep_len):
+            st = np.full(PIPER_ACTION_DIM, sig + float(t), dtype=np.float32)
+            rec.add_step(
+                state=st,
+                main_img=np.full((3, *IMAGE_SIZE), int((sig + t) % 250), dtype=np.uint8),
+                wrist_img=np.full((3, *IMAGE_SIZE), 80, dtype=np.uint8),
+                action=st + 1.0,
+            )
+        rec.save_episode()
+
+    rm = RobotSessionManager(repo_root=tmp_path, cfg=cfg, mock=True, device="cpu")
+    gui = WebGuiServer(host="127.0.0.1", port=0, role="standalone", cfg=cfg, robot_manager=rm)
+    gui.start()
+    host, port = gui.address
+    base = f"http://{host}:{port}"
+    try:
+        # Warm cache for episode_0001.npz before deletion
+        q_ep1 = urllib.parse.urlencode({"dir": "data/dv_delete_test", "episode": "episode_0001.npz"})
+        code, warm = _http_json(f"{base}/api/data_viewer/episode?{q_ep1}")
+        assert code == 200 and warm["num_steps"] == 6 and warm["states"][0][0] == pytest.approx(100.0)
+
+        # Validation errors (400 / 404)
+        for payload, expected_code in [
+            ({"dir": "data/dv_delete_test", "episodes": []}, 400),
+            ({"dir": "data/dv_delete_test", "episodes": ["../secret.npz"]}, 400),
+            ({"dir": "data/dv_delete_test", "episodes": ["episode_9999.npz"]}, 404),
+        ]:
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                _http_json(f"{base}/api/data_viewer/delete_episodes", method="POST", payload=payload)
+            assert exc_info.value.code == expected_code
+
+        # Conflict guard (409) while DEMO_RECORDING targets the same dataset dir
+        assert rm.connect()["ok"] is True
+        assert rm.demo_start()["state"] == "DEMO_RECORDING"
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            _http_json(
+                f"{base}/api/data_viewer/delete_episodes",
+                method="POST",
+                payload={"dir": "data/dv_delete_test", "episodes": ["episode_0000.npz"]},
+            )
+        assert exc_info.value.code == 409
+        assert rm.demo_discard()["state"] == "IDLE_READY"
+
+        # Multi-select delete episodes 1 and 3 -> remaining 0 (len=4, sig=0) and 2 (len=8, sig=200) renumbered to 0000, 0001
+        code, del_res = _http_json(
+            f"{base}/api/data_viewer/delete_episodes",
+            method="POST",
+            payload={"dir": "data/dv_delete_test", "episodes": ["episode_0001.npz", "episode_0003.npz"]},
+        )
+        assert code == 200 and del_res["ok"] is True
+        assert del_res["deleted_count"] == 2
+        assert del_res["renumbered"] is True
+        assert del_res["num_episodes"] == 2
+        assert del_res["total_frames"] == 12
+        assert [f.name for f in sorted(ds_dir.glob("episode_*.npz"))] == ["episode_0000.npz", "episode_0001.npz"]
+
+        meta = json.loads((ds_dir / "meta.json").read_text(encoding="utf-8"))
+        assert meta["episode_lengths"] == [4, 8]
+        assert meta["total_frames"] == 12
+        assert meta["fps"] == pytest.approx(20.0)
+        assert meta["stats"]["observation.state"]["max"][0] < 250.0
+
+        # Cache must be invalidated: episode_0001.npz now serves original ep 2 (len=8, sig=200.0)
+        code, refreshed = _http_json(f"{base}/api/data_viewer/episode?{q_ep1}")
+        assert code == 200 and refreshed["num_steps"] == 8 and refreshed["states"][0][0] == pytest.approx(200.0)
+
+        # Dataset still loads cleanly via EpisodeDataset
+        ds = EpisodeDataset(ds_dir)
+        assert ds.num_episodes == 2
+        assert len(ds) == 12
+
+        # Delete all remaining episodes -> meta.json removed cleanly
+        code, clear_res = _http_json(
+            f"{base}/api/data_viewer/delete_episodes",
+            method="POST",
+            payload={"dir": "data/dv_delete_test", "episodes": ["episode_0000.npz", "episode_0001.npz"]},
+        )
+        assert code == 200 and clear_res["num_episodes"] == 0
+        assert not (ds_dir / "meta.json").exists()
+
+        # Verify deletion UI elements are present in HTML
+        code, html_bytes = _http_bytes(f"{base}/")
+        html = html_bytes.decode("utf-8")
+        assert code == 200
+        for marker in ("dv-delete-current-btn", "dv-delete-selected-btn", "dv-episode-list"):
+            assert marker in html
+    finally:
+        gui.shutdown()
+        rm.shutdown()

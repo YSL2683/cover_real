@@ -10,6 +10,25 @@ from typing import Any
 import cv2
 import numpy as np
 
+from cover_real.data.episode_dataset import rebuild_dataset_metadata
+
+
+def _renumber_files(files: list[Path], fmt: str) -> bool:
+    """Contiguously renumber sorted episode files using two-phase temp renames."""
+    if not files:
+        return False
+    if not any(f.name != fmt.format(i) for i, f in enumerate(files)):
+        return False
+    parent = files[0].parent
+    tmps: list[tuple[Path, Path]] = []
+    for i, src in enumerate(files):
+        tmp = parent / f".tmp_renum_{i:05d}.npz"
+        src.rename(tmp)
+        tmps.append((tmp, parent / fmt.format(i)))
+    for tmp, dst in tmps:
+        tmp.rename(dst)
+    return True
+
 
 def _normalize_video_hwc(arr: np.ndarray) -> np.ndarray:
     """Convert stored episode video array from (T, 3, H, W) or (T, H, W, 3) uint8 into (T, H, W, 3)."""
@@ -24,7 +43,7 @@ def _normalize_video_hwc(arr: np.ndarray) -> np.ndarray:
 
 
 class DatasetViewerService:
-    """Read-only service for inspecting recorded offline and online .npz episode datasets."""
+    """Service for inspecting and managing recorded offline and online .npz episode datasets."""
 
     def __init__(
         self,
@@ -350,3 +369,73 @@ class DatasetViewerService:
             with self._lock:
                 entry["jpeg_cache"][cache_key] = jpg
         return 200, jpg, None
+
+    def delete_episodes(
+        self,
+        dataset_dir: str,
+        episodes: list[str],
+    ) -> tuple[int, dict[str, Any]]:
+        """Delete selected episodes, contiguously renumber remaining files, rebuild meta.json, and clear cache."""
+        if not isinstance(episodes, list) or len(episodes) == 0:
+            return 400, {"ok": False, "error": "삭제할 에피소드를 1개 이상 선택하세요."}
+
+        targets: list[str] = []
+        seen_names: set[str] = set()
+        for raw_name in episodes:
+            if not isinstance(raw_name, str):
+                return 400, {"ok": False, "error": f"Invalid episode name type: {type(raw_name).__name__}"}
+            try:
+                ep_name = self._validate_episode_name(raw_name)
+            except ValueError as e:
+                return 400, {"ok": False, "error": str(e)}
+            if ep_name not in seen_names:
+                seen_names.add(ep_name)
+                targets.append(ep_name)
+
+        ds_dir = self.resolve_dataset_dir(dataset_dir)
+        if not ds_dir.is_dir():
+            return 404, {"ok": False, "error": f"Dataset directory not found: {dataset_dir}"}
+
+        ds_resolved = ds_dir.resolve()
+        target_paths: list[Path] = []
+        for ep_name in targets:
+            ep_path = ds_dir / ep_name
+            try:
+                ep_resolved = ep_path.resolve()
+            except OSError as e:
+                return 404, {"ok": False, "error": str(e)}
+            if ep_resolved.parent != ds_resolved or not ep_resolved.is_file():
+                return 404, {"ok": False, "error": f"Episode file not found: {ep_name}"}
+            target_paths.append(ep_resolved)
+
+        existing_meta = self._read_meta(ds_dir)
+        is_online_only = all(n.startswith("online_ep_") for n in targets) and not (ds_dir / "meta.json").exists()
+
+        with self._lock:
+            for ep_resolved in target_paths:
+                ep_resolved.unlink()
+
+            if is_online_only:
+                remaining = sorted(ds_dir.glob("online_ep_*.npz"))
+                renumbered = _renumber_files(remaining, "online_ep_{:05d}.npz")
+            else:
+                remaining = sorted(ds_dir.glob("episode_*.npz"))
+                renumbered = _renumber_files(remaining, "episode_{:04d}.npz")
+                rebuild_dataset_metadata(ds_dir, fps=None if existing_meta else self.default_fps)
+
+            stale_keys = [k for k in self._cache if Path(k[0]).parent == ds_resolved]
+            for k in stale_keys:
+                self._cache.pop(k, None)
+
+        _, list_res = self.list_episodes(dataset_dir)
+        return 200, {
+            "ok": True,
+            "dataset_dir": list_res.get("dataset_dir", str(ds_dir)),
+            "dataset_dir_rel": list_res.get("dataset_dir_rel", self._rel_path(ds_dir)),
+            "deleted": targets,
+            "deleted_count": len(targets),
+            "renumbered": renumbered,
+            "num_episodes": list_res.get("num_episodes", 0),
+            "total_frames": list_res.get("total_frames", 0),
+            "episodes": list_res.get("episodes", []),
+        }

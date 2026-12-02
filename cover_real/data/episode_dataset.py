@@ -29,6 +29,82 @@ def _ensure_chw_uint8(img: np.ndarray) -> np.ndarray:
     raise ValueError(f"Expected image shape (3, {IMAGE_SIZE[0]}, {IMAGE_SIZE[1]}) or HWC, got {arr.shape}")
 
 
+def rebuild_dataset_metadata(
+    root_dir: str | Path,
+    *,
+    robot_type: str | None = None,
+    fps: float | None = None,
+    state_dim: int | None = None,
+    action_dim: int | None = None,
+) -> dict | None:
+    """Rebuild dataset meta.json from remaining episode_*.npz files, or remove it if none remain."""
+    root = Path(root_dir)
+    meta_path = root / "meta.json"
+    ep_files = sorted(root.glob("episode_*.npz"))
+    if not ep_files:
+        if meta_path.exists():
+            meta_path.unlink()
+        return None
+
+    existing_meta: dict = {}
+    if meta_path.exists():
+        try:
+            loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing_meta = loaded
+        except Exception:
+            existing_meta = {}
+
+    all_states = []
+    all_actions = []
+    ep_lengths = []
+    for f in ep_files:
+        with np.load(f, allow_pickle=False) as data:
+            st = data["state"].astype(np.float32)
+            ac = data["action"].astype(np.float32)
+            all_states.append(st)
+            all_actions.append(ac)
+            ep_lengths.append(int(st.shape[0]))
+
+    cat_states = np.concatenate(all_states, axis=0)
+    cat_actions = np.concatenate(all_actions, axis=0)
+
+    def _vec_stats(arr: np.ndarray) -> dict[str, list[float]]:
+        return {
+            "min": arr.min(axis=0).tolist(),
+            "max": arr.max(axis=0).tolist(),
+            "mean": arr.mean(axis=0).tolist(),
+            "std": np.maximum(arr.std(axis=0), 1e-6).tolist(),
+        }
+
+    eff_robot_type = str(robot_type if robot_type is not None else existing_meta.get("robot_type", "piper"))
+    eff_fps = float(fps if fps is not None else existing_meta.get("fps", 20.0))
+    eff_state_dim = int(state_dim if state_dim is not None else cat_states.shape[1])
+    eff_action_dim = int(action_dim if action_dim is not None else cat_actions.shape[1])
+
+    meta = {
+        "robot_type": eff_robot_type,
+        "fps": eff_fps,
+        "state_dim": eff_state_dim,
+        "action_dim": eff_action_dim,
+        "image_shape": [3, IMAGE_SIZE[0], IMAGE_SIZE[1]],
+        "num_episodes": len(ep_files),
+        "total_frames": int(sum(ep_lengths)),
+        "episode_lengths": ep_lengths,
+        "stats": {
+            STATE_KEY: _vec_stats(cat_states),
+            "action": _vec_stats(cat_actions),
+            MAIN_CAM_KEY: IMAGENET_STATS,
+            WRIST_CAM_KEY: IMAGENET_STATS,
+        },
+    }
+    tmp_meta = root / "meta.json.tmp"
+    with open(tmp_meta, "w", encoding="utf-8") as fp:
+        json.dump(meta, fp, indent=2)
+    tmp_meta.replace(meta_path)
+    return meta
+
+
 class EpisodeRecorder:
     """Records real-robot demonstration episodes to disk as .npz files + meta.json."""
 
@@ -123,49 +199,13 @@ class EpisodeRecorder:
         return ep_idx
 
     def _rebuild_metadata(self) -> None:
-        ep_files = sorted(self.root_dir.glob("episode_*.npz"))
-        all_states = []
-        all_actions = []
-        ep_lengths = []
-        for f in ep_files:
-            with np.load(f) as data:
-                st = data["state"].astype(np.float32)
-                ac = data["action"].astype(np.float32)
-                all_states.append(st)
-                all_actions.append(ac)
-                ep_lengths.append(int(st.shape[0]))
-
-        cat_states = np.concatenate(all_states, axis=0)
-        cat_actions = np.concatenate(all_actions, axis=0)
-
-        def _vec_stats(arr: np.ndarray) -> dict[str, list[float]]:
-            return {
-                "min": arr.min(axis=0).tolist(),
-                "max": arr.max(axis=0).tolist(),
-                "mean": arr.mean(axis=0).tolist(),
-                "std": np.maximum(arr.std(axis=0), 1e-6).tolist(),
-            }
-
-        meta = {
-            "robot_type": self.robot_type,
-            "fps": self.fps,
-            "state_dim": self.state_dim,
-            "action_dim": self.action_dim,
-            "image_shape": [3, IMAGE_SIZE[0], IMAGE_SIZE[1]],
-            "num_episodes": len(ep_files),
-            "total_frames": int(sum(ep_lengths)),
-            "episode_lengths": ep_lengths,
-            "stats": {
-                STATE_KEY: _vec_stats(cat_states),
-                "action": _vec_stats(cat_actions),
-                MAIN_CAM_KEY: IMAGENET_STATS,
-                WRIST_CAM_KEY: IMAGENET_STATS,
-            },
-        }
-        tmp_meta = self.root_dir / "meta.json.tmp"
-        with open(tmp_meta, "w") as fp:
-            json.dump(meta, fp, indent=2)
-        tmp_meta.replace(self.root_dir / "meta.json")
+        rebuild_dataset_metadata(
+            self.root_dir,
+            robot_type=self.robot_type,
+            fps=self.fps,
+            state_dim=self.state_dim,
+            action_dim=self.action_dim,
+        )
 
 
 class EpisodeDataset(Dataset):

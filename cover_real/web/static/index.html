@@ -414,10 +414,22 @@
               <button class="btn btn-secondary" onclick="dvSwitchEpisode(-1)">◀ 이전</button>
               <select id="dv-episode-select" onchange="dvLoadSelectedEpisode()"></select>
               <button class="btn btn-secondary" onclick="dvSwitchEpisode(1)">다음 ▶</button>
+              <button id="dv-delete-current-btn" class="btn btn-danger" onclick="dvDeleteCurrentEpisode()" title="현재 보고 있는 에피소드 삭제" disabled>현재 삭제</button>
             </div>
           </div>
         </div>
         <div id="dv-ep-meta" class="muted">데이터셋과 에피소드를 선택하면 저장된 이미지와 State/Action 궤적을 타임스텝별로 확인할 수 있습니다.</div>
+        <div class="dv-manage-bar">
+          <span class="sub-label" style="margin:0">에피소드 목록 (클릭: 보기 · 체크박스: 다중 선택 삭제)</span>
+          <div class="row" style="margin:0">
+            <button class="btn btn-secondary btn-xs" onclick="dvSelectAllEpisodes(true)">전체 선택</button>
+            <button class="btn btn-secondary btn-xs" onclick="dvSelectAllEpisodes(false)">선택 해제</button>
+            <button id="dv-delete-selected-btn" class="btn btn-danger btn-xs" onclick="dvDeleteSelectedEpisodes()" disabled>선택 삭제 (0개)</button>
+          </div>
+        </div>
+        <div id="dv-episode-list" class="dv-episode-list">
+          <div class="muted" style="padding:6px">에피소드를 불러오는 중...</div>
+        </div>
       </div>
 
       <div class="card mt-12">

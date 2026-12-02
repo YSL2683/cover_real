@@ -576,6 +576,7 @@ const dv = {
   rafId: null,
   visibleArmJoints: [true, true, true, true, true, true],
   frameCache: new Map(),
+  selectedEpisodes: new Set(),
   loadToken: 0,
 };
 
@@ -645,12 +646,15 @@ function _dvClearCanvasPlaceholder(canvasId, msg) {
   }
 }
 
-async function dvLoadEpisodes() {
+async function dvLoadEpisodes(preferredIndex = null) {
   dvPause();
   const dir = getSelectedPath("dv-dataset-select");
   const epSel = document.getElementById("dv-episode-select");
+  dv.selectedEpisodes.clear();
   if (!dir) {
     _dvSetMeta("데이터셋 경로를 선택하세요.");
+    dvRenderEpisodeList();
+    dvUpdateDeleteButtons();
     return;
   }
   try {
@@ -660,9 +664,12 @@ async function dvLoadEpisodes() {
       _dvSetMeta(res.error || `경로를 열 수 없습니다: ${dir}`, true);
       if (epSel) epSel.innerHTML = "";
       dv.episodes = [];
+      dv.episodeName = "";
       dv.data = null;
       _dvClearCanvasPlaceholder("dv-cam-main", "No Data");
       _dvClearCanvasPlaceholder("dv-cam-wrist", "No Data");
+      dvRenderEpisodeList();
+      dvUpdateDeleteButtons();
       dvDrawCharts();
       return;
     }
@@ -678,7 +685,10 @@ async function dvLoadEpisodes() {
           return `<option value="${ep.filename}">${ep.filename} (${st}${dur} · ${ep.size_mb.toFixed(2)} MB)</option>`;
         })
         .join("");
-      if (prevEp && dv.episodes.some((e) => e.filename === prevEp)) {
+      if (preferredIndex !== null && dv.episodes.length > 0) {
+        const idx = Math.max(0, Math.min(dv.episodes.length - 1, Number(preferredIndex)));
+        epSel.selectedIndex = idx;
+      } else if (prevEp && dv.episodes.some((e) => e.filename === prevEp)) {
         epSel.value = prevEp;
       } else if (dv.episodes.length > 0) {
         epSel.value = dv.episodes[0].filename;
@@ -686,18 +696,167 @@ async function dvLoadEpisodes() {
     }
 
     if (dv.episodes.length === 0) {
+      dv.episodeName = "";
       dv.data = null;
       _dvSetMeta(`${dv.datasetDir}: 저장된 .npz 에피소드가 없습니다.`);
       _dvClearCanvasPlaceholder("dv-cam-main", "Empty Dataset");
       _dvClearCanvasPlaceholder("dv-cam-wrist", "Empty Dataset");
       document.getElementById("dv-step-table").innerHTML = "";
+      const timeLbl = document.getElementById("dv-time-label");
+      if (timeLbl) timeLbl.textContent = "Step 0 / 0 (0.00s / 0.00s)";
+      const badge = document.getElementById("dv-step-badge");
+      if (badge) badge.textContent = "t = -";
+      const scrubber = document.getElementById("dv-scrubber");
+      if (scrubber) {
+        scrubber.max = "0";
+        scrubber.value = "0";
+      }
+      dvRenderEpisodeList();
+      dvUpdateDeleteButtons();
       dvDrawCharts();
       return;
     }
 
+    dvRenderEpisodeList();
+    dvUpdateDeleteButtons();
     await dvLoadSelectedEpisode();
   } catch (err) {
     _dvSetMeta(`에피소드 목록 조회 실패: ${err}`, true);
+  }
+}
+
+function dvRenderEpisodeList() {
+  const box = document.getElementById("dv-episode-list");
+  if (!box) return;
+  box.innerHTML = "";
+  if (!dv.episodes || dv.episodes.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "muted";
+    empty.style.padding = "6px";
+    empty.textContent = "저장된 에피소드가 없습니다.";
+    box.appendChild(empty);
+    return;
+  }
+
+  dv.episodes.forEach((ep) => {
+    const row = document.createElement("div");
+    row.className = "dv-ep-row" + (ep.filename === dv.episodeName ? " active" : "");
+
+    const chk = document.createElement("input");
+    chk.type = "checkbox";
+    chk.checked = dv.selectedEpisodes.has(ep.filename);
+    chk.addEventListener("change", () => {
+      if (chk.checked) dv.selectedEpisodes.add(ep.filename);
+      else dv.selectedEpisodes.delete(ep.filename);
+      dvUpdateDeleteButtons();
+    });
+
+    const info = document.createElement("span");
+    info.className = "dv-ep-info";
+    const st = ep.steps != null ? `${ep.steps} steps` : "-";
+    const dur = ep.duration_s != null ? ` · ${ep.duration_s.toFixed(1)}s` : "";
+    info.textContent = `${ep.filename} (${st}${dur} · ${ep.size_mb.toFixed(2)} MB)`;
+    info.title = "클릭하여 이 에피소드 보기";
+    info.addEventListener("click", () => {
+      const epSel = document.getElementById("dv-episode-select");
+      if (epSel) {
+        epSel.value = ep.filename;
+        dvLoadSelectedEpisode();
+      }
+    });
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "btn btn-danger btn-xs";
+    delBtn.textContent = "삭제";
+    delBtn.addEventListener("click", () => dvDeleteEpisodes([ep.filename]));
+
+    row.appendChild(chk);
+    row.appendChild(info);
+    row.appendChild(delBtn);
+    box.appendChild(row);
+  });
+}
+
+function dvUpdateDeleteButtons() {
+  const selBtn = document.getElementById("dv-delete-selected-btn");
+  if (selBtn) {
+    const n = dv.selectedEpisodes.size;
+    selBtn.textContent = `선택 삭제 (${n}개)`;
+    selBtn.disabled = n === 0;
+  }
+  const curBtn = document.getElementById("dv-delete-current-btn");
+  if (curBtn) {
+    curBtn.disabled = !dv.episodeName;
+  }
+}
+
+function dvSelectAllEpisodes(checked) {
+  dv.selectedEpisodes.clear();
+  if (checked) {
+    dv.episodes.forEach((ep) => dv.selectedEpisodes.add(ep.filename));
+  }
+  dvRenderEpisodeList();
+  dvUpdateDeleteButtons();
+}
+
+function dvDeleteCurrentEpisode() {
+  if (!dv.episodeName) return;
+  dvDeleteEpisodes([dv.episodeName]);
+}
+
+function dvDeleteSelectedEpisodes() {
+  const list = Array.from(dv.selectedEpisodes);
+  if (list.length === 0) return;
+  dvDeleteEpisodes(list);
+}
+
+async function dvDeleteEpisodes(filenames) {
+  if (!dv.datasetDir || !filenames || filenames.length === 0) return;
+  const preview = filenames.slice(0, 5).join(", ") + (filenames.length > 5 ? ` 외 ${filenames.length - 5}개` : "");
+  const ok = window.confirm(
+    `${dv.datasetDir}에서 ${filenames.length}개 에피소드(${preview})를 삭제할까요?\n` +
+    `삭제 후 남은 에피소드는 0000번부터 재정렬되며 meta.json 통계가 다시 계산됩니다.`
+  );
+  if (!ok) return;
+
+  dvPause();
+  const epSel = document.getElementById("dv-episode-select");
+  const prevIdx = epSel && epSel.selectedIndex >= 0 ? epSel.selectedIndex : 0;
+
+  try {
+    const resp = await fetch("/api/data_viewer/delete_episodes", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ dir: dv.datasetDir, episodes: filenames }),
+    });
+    const res = await resp.json();
+    if (!resp.ok || !res.ok) {
+      setAlert(res.error || `에피소드 삭제 실패 (${resp.status})`, true);
+      return;
+    }
+
+    dv.frameCache.clear();
+    dv.selectedEpisodes.clear();
+    setAlert(`${res.deleted_count}개 에피소드 삭제 완료 (남은 ${res.num_episodes}개)`);
+
+    // Refresh dataset counts without resetting selected directory
+    try {
+      const dsResp = await fetch("/api/data_viewer/datasets");
+      const dsRes = await dsResp.json();
+      if (dsResp.ok && dsRes.ok) {
+        const dsSel = document.getElementById("dv-dataset-select");
+        if (dsSel) dsSel.dataset.optionsSig = "";
+        _syncPathSelect("dv-dataset-select", dsRes.datasets || [], dv.datasetDir);
+      }
+    } catch (_) {
+      // ignore dataset dropdown metadata refresh errors
+    }
+
+    await dvLoadEpisodes(prevIdx);
+    await pollState();
+  } catch (err) {
+    setAlert(`에피소드 삭제 요청 오류: ${err}`, true);
   }
 }
 
@@ -733,6 +892,8 @@ async function dvLoadSelectedEpisode() {
 
     dv.episodeName = res.episode;
     dv.data = res;
+    dvRenderEpisodeList();
+    dvUpdateDeleteButtons();
 
     const armCount = res.state_dim > 1 ? res.state_dim - 1 : res.state_dim;
     if (dv.visibleArmJoints.length !== armCount) {
