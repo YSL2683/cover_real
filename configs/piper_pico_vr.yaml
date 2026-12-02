@@ -141,9 +141,9 @@ algo:
 safety:
   workspace_bounds:
     enabled: true
-    tip_offset_z: 0.1358      # gripper_base -> fingertip offset (m) from piper_kinematics.urdf
+    tip_offset_z: 0.180       # link6 flange -> attached fingertip (6.5cm gripper base + 11.5cm fingers)
     check_wrist_link: true
-    z_min: 0.02               # Table collision floor only (m, relative to PiPER base_link z=0); X/Y unbounded
+    z_min: -0.005             # 5mm safety margin above desk surface (z=-0.010m under 1cm base plate)
   watchdog:
     enabled: true
     max_camera_age_ms: 500.0  # Auto-stop if camera frame is stale > 500 ms
