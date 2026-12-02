@@ -81,6 +81,7 @@
     <button class="tab" data-tab="tab-data">2–4. Pico VR · 수집 · HF Hub</button>
     <button class="tab" data-tab="tab-pretrain">5–6. LaNE · Diffusion 학습</button>
     <button class="tab" data-tab="tab-rl">7–13. Residual RL · 성공률</button>
+    <button class="tab" data-tab="tab-viewer">5. Data Viewer</button>
   </nav>
 
   <main class="panels">
@@ -390,6 +391,102 @@
             </table>
           </div>
         </div>
+      </div>
+    </section>
+
+    <!-- TAB 5: Dataset Episode & State/Action Trajectory Viewer -->
+    <section id="tab-viewer" class="tab-panel">
+      <div class="card">
+        <h3>데이터셋 선택 · 에피소드 탐색 (Data Viewer)</h3>
+        <div class="dv-top-grid">
+          <div>
+            <label>데이터셋 경로 선택 (드롭다운)</label>
+            <div class="dv-select-row">
+              <select id="dv-dataset-select" onchange="onDvDatasetChange()"></select>
+              <button class="btn btn-secondary" onclick="dvLoadEpisodes()" title="선택한 경로 불러오기">불러오기</button>
+              <button class="btn btn-secondary" onclick="dvLoadDatasets(true)" title="데이터셋 목록 새로고침">새로고침</button>
+            </div>
+            <input id="dv-dataset-select-custom" type="text" class="custom-path-input hidden" placeholder="예: data/piper_pick_and_place 또는 절대경로" onkeydown="if(event.key==='Enter') dvLoadEpisodes()" />
+          </div>
+          <div>
+            <label>에피소드 선택</label>
+            <div class="dv-select-row">
+              <button class="btn btn-secondary" onclick="dvSwitchEpisode(-1)">◀ 이전</button>
+              <select id="dv-episode-select" onchange="dvLoadSelectedEpisode()"></select>
+              <button class="btn btn-secondary" onclick="dvSwitchEpisode(1)">다음 ▶</button>
+            </div>
+          </div>
+        </div>
+        <div id="dv-ep-meta" class="muted">데이터셋과 에피소드를 선택하면 저장된 이미지와 State/Action 궤적을 타임스텝별로 확인할 수 있습니다.</div>
+      </div>
+
+      <div class="card mt-12">
+        <div class="dv-media-grid">
+          <div class="dv-cam-box">
+            <div class="card-head">
+              <span>Main Camera (저장 128×128)</span>
+              <label class="checkbox-inline dv-inline-chk"><input id="dv-show-crop" type="checkbox" checked onchange="dvRedrawCurrentFrames()" /> 112×112 크롭선</label>
+            </div>
+            <canvas id="dv-cam-main" class="dv-cam-canvas" width="256" height="256"></canvas>
+          </div>
+          <div class="dv-cam-box">
+            <div class="card-head">
+              <span>Wrist Camera (저장 128×128)</span>
+              <span class="muted">Yellow = Policy/LaNE</span>
+            </div>
+            <canvas id="dv-cam-wrist" class="dv-cam-canvas" width="256" height="256"></canvas>
+          </div>
+          <div class="dv-step-readout">
+            <div class="card-head">
+              <span>현재 타임스텝 State vs Action (°)</span>
+              <span id="dv-step-badge" class="muted">t = -</span>
+            </div>
+            <div class="table-wrap dv-table-wrap">
+              <table>
+                <thead>
+                  <tr><th>Joint</th><th>━━ State</th><th>╌╌ Action</th><th>Δ (A−S)</th></tr>
+                </thead>
+                <tbody id="dv-step-table"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div class="dv-player-bar">
+          <div class="dv-transport-row">
+            <button class="btn btn-secondary" onclick="dvSetStep(0)" title="처음으로">⏮</button>
+            <button class="btn btn-secondary" onclick="dvStepDelta(-1)" title="1스텝 뒤로 (←)">◀ -1</button>
+            <button id="dv-play-btn" class="btn btn-primary" onclick="dvTogglePlay()">▶ 재생</button>
+            <button class="btn btn-secondary" onclick="dvStepDelta(1)" title="1스텝 앞으로 (→)">+1 ▶</button>
+            <button class="btn btn-secondary" onclick="dvSetStepEnd()" title="끝으로">⏭</button>
+            <label class="dv-speed-wrap">속도
+              <select id="dv-speed" onchange="dvRestartPlayClock()">
+                <option value="0.25">0.25x</option>
+                <option value="0.5">0.5x</option>
+                <option value="1" selected>1x</option>
+                <option value="2">2x</option>
+              </select>
+            </label>
+            <label class="checkbox-inline dv-inline-chk"><input id="dv-loop" type="checkbox" checked /> 반복(Loop)</label>
+            <span id="dv-time-label" class="dv-time-label">Step 0 / 0 (0.00s / 0.00s)</span>
+          </div>
+          <input id="dv-scrubber" class="dv-scrubber" type="range" min="0" max="0" value="0" step="1" oninput="dvOnScrub(this.value)" />
+        </div>
+      </div>
+
+      <div class="card mt-12">
+        <div class="dv-chart-toolbar">
+          <div class="dv-series-toggles">
+            <label class="checkbox-inline dv-inline-chk"><input id="dv-show-state" type="checkbox" checked onchange="dvDrawCharts()" /> <strong>━━ State (실선)</strong></label>
+            <label class="checkbox-inline dv-inline-chk"><input id="dv-show-action" type="checkbox" checked onchange="dvDrawCharts()" /> <strong>╌╌ Action (대쉬선)</strong></label>
+            <span class="muted">같은 Joint = 동일 색상 · 그래프 클릭/드래그로 타임라인 탐색 · Chip Shift/더블클릭: 단독 보기</span>
+          </div>
+          <div id="dv-joint-toggles" class="dv-joint-toggles"></div>
+        </div>
+        <div class="sub-label">Arm Joints (J1–J6, deg) — 실선: State / 대쉬선: Action</div>
+        <canvas id="dv-arm-chart" class="dv-chart-arm"></canvas>
+        <div class="sub-label">Gripper (Grip, deg) — 실선: State / 대쉬선: Action</div>
+        <canvas id="dv-grip-chart" class="dv-chart-grip"></canvas>
       </div>
     </section>
   </main>

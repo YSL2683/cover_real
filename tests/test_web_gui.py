@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -501,3 +502,96 @@ def test_web_gui_crop_guide_overlay_geometry_and_immutability():
         bgr_plain = cv2.imdecode(np.frombuffer(jpg_plain, dtype=np.uint8), cv2.IMREAD_COLOR)
         assert bgr_plain is not None
         assert int(np.max(bgr_plain[ym, green_xs[0]])) < 50
+
+
+def test_web_gui_data_viewer_endpoints_and_static_assets(tmp_path: Path):
+    cfg = load_yaml_config(Path("configs/piper_pico_vr.yaml"))
+    ds_pnp = tmp_path / "data" / "piper_pick_and_place"
+    rec1 = EpisodeRecorder(ds_pnp, robot_type="piper", fps=20.0, state_dim=PIPER_ACTION_DIM, action_dim=PIPER_ACTION_DIM)
+    for ep_len, offset in ((10, 0), (6, 20)):
+        for t in range(ep_len):
+            main_chw = np.zeros((3, *IMAGE_SIZE), dtype=np.uint8)
+            main_chw[0] = (t * 20 + offset) % 255
+            main_chw[1] = 40
+            wrist_chw = np.zeros((3, *IMAGE_SIZE), dtype=np.uint8)
+            wrist_chw[2] = (t * 15 + 50) % 255
+            state = np.array([t * 1.0 + j for j in range(PIPER_ACTION_DIM)], dtype=np.float32)
+            action = state + 2.5
+            rec1.add_step(state=state, main_img=main_chw, wrist_img=wrist_chw, action=action)
+        rec1.save_episode()
+
+    ds_other = tmp_path / "data" / "other_task"
+    rec2 = EpisodeRecorder(ds_other, robot_type="piper", fps=20.0, state_dim=PIPER_ACTION_DIM, action_dim=PIPER_ACTION_DIM)
+    for t in range(4):
+        rec2.add_step(
+            state=np.full(PIPER_ACTION_DIM, float(t), dtype=np.float32),
+            main_img=np.full((3, *IMAGE_SIZE), 30, dtype=np.uint8),
+            wrist_img=np.full((3, *IMAGE_SIZE), 60, dtype=np.uint8),
+            action=np.full(PIPER_ACTION_DIM, float(t + 1), dtype=np.float32),
+        )
+    rec2.save_episode()
+
+    gui = WebGuiServer(host="127.0.0.1", port=0, role="standalone", cfg=cfg, repo_root=tmp_path)
+    gui.start()
+    host, port = gui.address
+    base = f"http://{host}:{port}"
+    try:
+        # 1) Dataset discovery & default_dir
+        code, ds_res = _http_json(f"{base}/api/data_viewer/datasets")
+        assert code == 200 and ds_res["ok"] is True
+        paths = {d["path"]: d for d in ds_res["datasets"]}
+        assert "data/piper_pick_and_place" in paths
+        assert paths["data/piper_pick_and_place"]["num_episodes"] == 2
+        assert "data/other_task" in paths
+        assert ds_res["default_dir"] in paths
+
+        # 2) Episode list
+        q_dir = urllib.parse.urlencode({"dir": "data/piper_pick_and_place"})
+        code, ep_list = _http_json(f"{base}/api/data_viewer/episodes?{q_dir}")
+        assert code == 200 and ep_list["num_episodes"] == 2
+        assert ep_list["fps"] == pytest.approx(20.0)
+        assert ep_list["episodes"][0]["filename"] == "episode_0000.npz"
+        assert ep_list["episodes"][0]["steps"] == 10
+        assert ep_list["episodes"][1]["steps"] == 6
+
+        # 3) Episode state/action data
+        q_ep = urllib.parse.urlencode({"dir": "data/piper_pick_and_place", "episode": "episode_0000.npz"})
+        code, ep_data = _http_json(f"{base}/api/data_viewer/episode?{q_ep}")
+        assert code == 200 and ep_data["num_steps"] == 10
+        assert ep_data["state_dim"] == 7 and ep_data["action_dim"] == 7
+        assert ep_data["has_main"] is True and ep_data["has_wrist"] is True
+        assert ep_data["joint_labels"][-1] == "Grip"
+        assert ep_data["states"][3][0] == pytest.approx(3.0)
+        assert ep_data["actions"][3][0] == pytest.approx(5.5)
+
+        # 4) Frame JPEG retrieval + color verification
+        q_frame = urllib.parse.urlencode(
+            {"dir": "data/piper_pick_and_place", "episode": "episode_0000.npz", "cam": "main", "step": 3}
+        )
+        code, jpg = _http_bytes(f"{base}/api/data_viewer/frame?{q_frame}")
+        assert code == 200 and len(jpg) > 0
+        bgr = cv2.imdecode(np.frombuffer(jpg, dtype=np.uint8), cv2.IMREAD_COLOR)
+        assert bgr is not None and bgr.shape == (128, 128, 3)
+        # step=3 main RGB=(60, 40, 0) -> BGR=(0, 40, 60)
+        mean_bgr = bgr.mean(axis=(0, 1))
+        assert mean_bgr[2] > 50 and abs(mean_bgr[1] - 40) < 12 and mean_bgr[0] < 15
+
+        # 5) Validation & error handling (400 / 404)
+        for bad_url, expected_code in [
+            (f"{base}/api/data_viewer/episode?{urllib.parse.urlencode({'dir': 'data/piper_pick_and_place', 'episode': '../secret.npz'})}", 400),
+            (f"{base}/api/data_viewer/frame?{urllib.parse.urlencode({'dir': 'data/piper_pick_and_place', 'episode': 'episode_0000.npz', 'cam': 'bad', 'step': 0})}", 400),
+            (f"{base}/api/data_viewer/frame?{urllib.parse.urlencode({'dir': 'data/piper_pick_and_place', 'episode': 'episode_0000.npz', 'cam': 'main', 'step': 999})}", 400),
+            (f"{base}/api/data_viewer/episodes?{urllib.parse.urlencode({'dir': 'data/nonexistent_dir'})}", 404),
+        ]:
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                urllib.request.urlopen(bad_url, timeout=5.0)
+            assert exc_info.value.code == expected_code
+
+        # 6) Static HTML contains Data Viewer tab & elements
+        code, html_bytes = _http_bytes(f"{base}/")
+        html = html_bytes.decode("utf-8")
+        assert code == 200
+        for marker in ("tab-viewer", "dv-dataset-select", "dv-scrubber", "dv-arm-chart", "dv-grip-chart"):
+            assert marker in html
+    finally:
+        gui.shutdown()

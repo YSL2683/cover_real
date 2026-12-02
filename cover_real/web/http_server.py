@@ -8,9 +8,10 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from cover_real.web.compute_manager import ComputeJobManager
+from cover_real.web.dataset_viewer import DatasetViewerService
 from cover_real.web.robot_manager import RobotSessionManager
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -30,6 +31,7 @@ class WebGuiServer:
         compute_manager: ComputeJobManager | None = None,
         server_url: str | None = None,
         learner_host: str = "127.0.0.1",
+        repo_root: str | Path | None = None,
     ):
         if role not in ("standalone", "robot", "server"):
             raise ValueError(f"role must be 'standalone', 'robot', or 'server', got {role!r}")
@@ -41,6 +43,18 @@ class WebGuiServer:
         self.compute_manager = compute_manager
         self.server_url = server_url.rstrip("/") if server_url else None
         self.learner_host = learner_host
+        if repo_root is not None:
+            resolved_root = Path(repo_root)
+        elif robot_manager is not None:
+            resolved_root = robot_manager.repo_root
+        elif compute_manager is not None:
+            resolved_root = compute_manager.repo_root
+        else:
+            resolved_root = Path(__file__).resolve().parents[2]
+        self.dataset_viewer = DatasetViewerService(
+            repo_root=resolved_root,
+            default_fps=float(cfg.get("control_freq", 20.0)),
+        )
 
         self._httpd = ThreadingHTTPServer((self.host, self.port), self._make_handler())
         self._httpd.daemon_threads = True
@@ -223,6 +237,52 @@ class WebGuiServer:
                     self.send_header("Cache-Control", "no-store")
                     self.end_headers()
                     self.wfile.write(jpg)
+                    return
+
+                if path.startswith("/api/data_viewer/"):
+                    qs = parse_qs(parsed.query)
+                    first = lambda k, d="": (qs.get(k) or [d])[0]  # noqa: E731
+                    sub = path[len("/api/data_viewer/") :]
+                    if sub == "datasets":
+                        preferred = (
+                            gui.robot_manager._rel_path(gui.robot_manager.dataset_dir)
+                            if gui.robot_manager is not None
+                            else None
+                        )
+                        res = gui.dataset_viewer.list_datasets(
+                            preferred_dir=preferred,
+                            default_task=str(gui.cfg.get("task_name", "piper_task")),
+                        )
+                        self._send_json(200, res)
+                        return
+                    if sub == "episodes":
+                        code, res = gui.dataset_viewer.list_episodes(first("dir"))
+                        self._send_json(code, res)
+                        return
+                    if sub == "episode":
+                        code, res = gui.dataset_viewer.get_episode_data(first("dir"), first("episode"))
+                        self._send_json(code, res)
+                        return
+                    if sub == "frame":
+                        try:
+                            step = int(first("step", "0"))
+                        except ValueError:
+                            self._send_json(400, {"ok": False, "error": "Invalid integer 'step' parameter"})
+                            return
+                        code, jpg, err = gui.dataset_viewer.get_frame_jpeg(
+                            first("dir"), first("episode"), first("cam", "main"), step
+                        )
+                        if code != 200 or jpg is None:
+                            self._send_json(code, {"ok": False, "error": err or "Frame unavailable"})
+                            return
+                        self.send_response(200)
+                        self.send_header("Content-Type", "image/jpeg")
+                        self.send_header("Content-Length", str(len(jpg)))
+                        self.send_header("Cache-Control", "no-store")
+                        self.end_headers()
+                        self.wfile.write(jpg)
+                        return
+                    self._send_json(404, {"ok": False, "error": f"Unknown data_viewer endpoint: {sub}"})
                     return
 
                 self.send_error(404, "Not Found")

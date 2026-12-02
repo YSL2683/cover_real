@@ -6,6 +6,11 @@ document.querySelectorAll(".tab").forEach((btn) => {
     document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
     btn.classList.add("active");
     document.getElementById(btn.dataset.tab).classList.add("active");
+    if (btn.dataset.tab === "tab-viewer") {
+      dvOnTabActivated();
+    } else {
+      dvPause();
+    }
   });
 });
 
@@ -545,8 +550,734 @@ async function pollState() {
   }
 }
 
+// ===========================================================================
+// TAB 5: Data Viewer (Saved Images + State Solid / Action Dashed Charts)
+// ===========================================================================
+const DV_JOINT_COLORS = [
+  "#38bdf8", // J1 sky
+  "#f97316", // J2 orange
+  "#4ade80", // J3 green
+  "#c084fc", // J4 purple
+  "#facc15", // J5 yellow
+  "#f43f5e", // J6 rose
+  "#2dd4bf", // Grip teal
+];
+
+const dv = {
+  initialized: false,
+  datasetDir: "",
+  episodes: [],
+  episodeName: "",
+  data: null,
+  step: 0,
+  playing: false,
+  playStartWall: 0,
+  playStartStep: 0,
+  rafId: null,
+  visibleArmJoints: [true, true, true, true, true, true],
+  frameCache: new Map(),
+  loadToken: 0,
+};
+
+function dvIsActive() {
+  const panel = document.getElementById("tab-viewer");
+  return Boolean(panel && panel.classList.contains("active"));
+}
+
+function dvOnTabActivated() {
+  if (!dv.initialized) {
+    dvLoadDatasets(false);
+  } else {
+    requestAnimationFrame(() => dvDrawCharts());
+  }
+}
+
+function _dvSetMeta(msg, isError = false) {
+  const el = document.getElementById("dv-ep-meta");
+  if (!el) return;
+  el.textContent = msg;
+  el.style.color = isError ? "#fecaca" : "";
+}
+
+async function dvLoadDatasets(forceReload = false) {
+  try {
+    const resp = await fetch("/api/data_viewer/datasets");
+    const res = await resp.json();
+    if (!resp.ok || !res.ok) {
+      _dvSetMeta(res.error || "데이터셋 목록을 불러오지 못했습니다.", true);
+      return;
+    }
+    const sel = document.getElementById("dv-dataset-select");
+    if (forceReload && sel) {
+      sel.dataset.optionsSig = "";
+    }
+    _syncPathSelect("dv-dataset-select", res.datasets || [], res.default_dir || "");
+    const wasInit = dv.initialized;
+    dv.initialized = true;
+    if (!wasInit || forceReload) {
+      await dvLoadEpisodes();
+    }
+  } catch (err) {
+    _dvSetMeta(`데이터셋 목록 조회 오류: ${err}`, true);
+  }
+}
+
+function onDvDatasetChange() {
+  onPathSelectChange("dv-dataset-select");
+  const sel = document.getElementById("dv-dataset-select");
+  if (sel && sel.value !== _CUSTOM_PATH_SENTINEL) {
+    dvLoadEpisodes();
+  }
+}
+
+function _dvClearCanvasPlaceholder(canvasId, msg) {
+  const c = document.getElementById(canvasId);
+  if (!c) return;
+  const ctx = c.getContext("2d");
+  ctx.fillStyle = "#070b14";
+  ctx.fillRect(0, 0, c.width, c.height);
+  if (msg) {
+    ctx.fillStyle = "#64748b";
+    ctx.font = "12px sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText(msg, c.width / 2, c.height / 2);
+    ctx.textAlign = "left";
+  }
+}
+
+async function dvLoadEpisodes() {
+  dvPause();
+  const dir = getSelectedPath("dv-dataset-select");
+  const epSel = document.getElementById("dv-episode-select");
+  if (!dir) {
+    _dvSetMeta("데이터셋 경로를 선택하세요.");
+    return;
+  }
+  try {
+    const resp = await fetch(`/api/data_viewer/episodes?dir=${encodeURIComponent(dir)}`);
+    const res = await resp.json();
+    if (!resp.ok || !res.ok) {
+      _dvSetMeta(res.error || `경로를 열 수 없습니다: ${dir}`, true);
+      if (epSel) epSel.innerHTML = "";
+      dv.episodes = [];
+      dv.data = null;
+      _dvClearCanvasPlaceholder("dv-cam-main", "No Data");
+      _dvClearCanvasPlaceholder("dv-cam-wrist", "No Data");
+      dvDrawCharts();
+      return;
+    }
+
+    const prevEp = epSel ? epSel.value : "";
+    dv.datasetDir = res.dataset_dir_rel || dir;
+    dv.episodes = res.episodes || [];
+    if (epSel) {
+      epSel.innerHTML = dv.episodes
+        .map((ep) => {
+          const st = ep.steps != null ? `${ep.steps} steps` : "-";
+          const dur = ep.duration_s != null ? ` · ${ep.duration_s.toFixed(1)}s` : "";
+          return `<option value="${ep.filename}">${ep.filename} (${st}${dur} · ${ep.size_mb.toFixed(2)} MB)</option>`;
+        })
+        .join("");
+      if (prevEp && dv.episodes.some((e) => e.filename === prevEp)) {
+        epSel.value = prevEp;
+      } else if (dv.episodes.length > 0) {
+        epSel.value = dv.episodes[0].filename;
+      }
+    }
+
+    if (dv.episodes.length === 0) {
+      dv.data = null;
+      _dvSetMeta(`${dv.datasetDir}: 저장된 .npz 에피소드가 없습니다.`);
+      _dvClearCanvasPlaceholder("dv-cam-main", "Empty Dataset");
+      _dvClearCanvasPlaceholder("dv-cam-wrist", "Empty Dataset");
+      document.getElementById("dv-step-table").innerHTML = "";
+      dvDrawCharts();
+      return;
+    }
+
+    await dvLoadSelectedEpisode();
+  } catch (err) {
+    _dvSetMeta(`에피소드 목록 조회 실패: ${err}`, true);
+  }
+}
+
+function dvSwitchEpisode(delta) {
+  const sel = document.getElementById("dv-episode-select");
+  if (!sel || sel.options.length === 0) return;
+  const next = Math.max(0, Math.min(sel.options.length - 1, sel.selectedIndex + delta));
+  if (next !== sel.selectedIndex) {
+    sel.selectedIndex = next;
+    dvLoadSelectedEpisode();
+  }
+}
+
+async function dvLoadSelectedEpisode() {
+  dvPause();
+  const sel = document.getElementById("dv-episode-select");
+  if (!sel || !sel.value) return;
+  const epName = sel.value;
+  const token = ++dv.loadToken;
+  dv.frameCache.clear();
+  _dvSetMeta(`로딩 중: ${dv.datasetDir} / ${epName} ...`);
+
+  try {
+    const url = `/api/data_viewer/episode?dir=${encodeURIComponent(dv.datasetDir)}&episode=${encodeURIComponent(epName)}`;
+    const resp = await fetch(url);
+    const res = await resp.json();
+    if (token !== dv.loadToken) return;
+    if (!resp.ok || !res.ok) {
+      _dvSetMeta(res.error || `에피소드 로드 실패: ${epName}`, true);
+      dv.data = null;
+      return;
+    }
+
+    dv.episodeName = res.episode;
+    dv.data = res;
+
+    const armCount = res.state_dim > 1 ? res.state_dim - 1 : res.state_dim;
+    if (dv.visibleArmJoints.length !== armCount) {
+      dv.visibleArmJoints = Array.from({ length: armCount }, () => true);
+    }
+    dvRenderJointToggles();
+
+    const scrubber = document.getElementById("dv-scrubber");
+    if (scrubber) {
+      scrubber.min = "0";
+      scrubber.max = String(Math.max(0, res.num_steps - 1));
+      scrubber.value = "0";
+    }
+
+    const durS = res.fps > 0 ? ((Math.max(0, res.num_steps - 1)) / res.fps).toFixed(2) : "0.00";
+    _dvSetMeta(
+      `${res.dataset_dir_rel} / ${res.episode} · ${res.num_steps} steps @ ${res.fps} Hz (${durS}s)` +
+      ` · State ${res.state_dim}D${res.has_actions ? ` / Action ${res.action_dim}D` : " (Action 없음)"}`
+    );
+
+    dvSetStep(0);
+  } catch (err) {
+    if (token === dv.loadToken) {
+      _dvSetMeta(`에피소드 로드 오류: ${err}`, true);
+    }
+  }
+}
+
+function dvRenderJointToggles() {
+  const wrap = document.getElementById("dv-joint-toggles");
+  if (!wrap || !dv.data) return;
+  wrap.innerHTML = "";
+  const labels = dv.data.joint_labels || [];
+  const armCount = dv.data.state_dim > 1 ? dv.data.state_dim - 1 : dv.data.state_dim;
+
+  for (let j = 0; j < armCount; j++) {
+    const color = DV_JOINT_COLORS[j % DV_JOINT_COLORS.length];
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "dv-joint-chip" + (dv.visibleArmJoints[j] ? "" : " off");
+    btn.style.borderColor = dv.visibleArmJoints[j] ? color : "";
+    btn.title = "클릭: 켜기/끄기 · Shift+클릭 또는 더블클릭: 단독 보기";
+    btn.innerHTML = `<span class="dv-swatch" style="background:${color};margin-right:0"></span>${labels[j] || `J${j + 1}`}`;
+    btn.addEventListener("click", (e) => {
+      if (e.shiftKey) {
+        _dvSoloArmJoint(j);
+      } else {
+        dv.visibleArmJoints[j] = !dv.visibleArmJoints[j];
+        dvRenderJointToggles();
+        dvDrawCharts();
+      }
+    });
+    btn.addEventListener("dblclick", () => _dvSoloArmJoint(j));
+    wrap.appendChild(btn);
+  }
+
+  const allBtn = document.createElement("button");
+  allBtn.type = "button";
+  allBtn.className = "dv-joint-chip";
+  allBtn.textContent = "전체";
+  allBtn.addEventListener("click", () => {
+    dv.visibleArmJoints = dv.visibleArmJoints.map(() => true);
+    dvRenderJointToggles();
+    dvDrawCharts();
+  });
+  wrap.appendChild(allBtn);
+}
+
+function _dvSoloArmJoint(idx) {
+  const onlyThis = dv.visibleArmJoints.every((v, i) => (i === idx ? v : !v));
+  dv.visibleArmJoints = dv.visibleArmJoints.map((_, i) => (onlyThis ? true : i === idx));
+  dvRenderJointToggles();
+  dvDrawCharts();
+}
+
+function dvFrameUrl(cam, step) {
+  return (
+    `/api/data_viewer/frame?dir=${encodeURIComponent(dv.datasetDir)}` +
+    `&episode=${encodeURIComponent(dv.episodeName)}` +
+    `&cam=${encodeURIComponent(cam)}&step=${step}`
+  );
+}
+
+function _dvDrawFrameOnCanvas(canvasId, img) {
+  const canvas = document.getElementById(canvasId);
+  if (!canvas) return;
+  const ctx = canvas.getContext("2d");
+  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+  const showCrop = document.getElementById("dv-show-crop")?.checked;
+  if (showCrop) {
+    const margin = Math.round((canvas.width * ((128 - 112) / 128)) / 2);
+    ctx.save();
+    ctx.strokeStyle = "#facc15";
+    ctx.lineWidth = 2;
+    ctx.strokeRect(
+      margin + 0.5,
+      margin + 0.5,
+      canvas.width - 2 * margin - 1,
+      canvas.height - 2 * margin - 1
+    );
+    ctx.restore();
+  }
+}
+
+function _dvLoadAndDrawCam(cam, canvasId, step, epKey) {
+  if (!dv.data) return;
+  const hasCam = cam === "main" ? dv.data.has_main : dv.data.has_wrist;
+  if (!hasCam) {
+    _dvClearCanvasPlaceholder(canvasId, `${cam.toUpperCase()} N/A`);
+    return;
+  }
+  const cacheKey = `${epKey}|${cam}|${step}`;
+  const cached = dv.frameCache.get(cacheKey);
+  if (cached && cached.loaded) {
+    _dvDrawFrameOnCanvas(canvasId, cached.img);
+    return;
+  }
+  if (cached) return;
+
+  const img = new Image();
+  const entry = { img, loaded: false };
+  dv.frameCache.set(cacheKey, entry);
+  img.onload = () => {
+    entry.loaded = true;
+    if (`${dv.datasetDir}|${dv.episodeName}` === epKey && dv.step === step) {
+      _dvDrawFrameOnCanvas(canvasId, img);
+    }
+  };
+  img.src = dvFrameUrl(cam, step);
+}
+
+function _dvPrefetchCam(cam, step, epKey) {
+  if (!dv.data || step < 0 || step >= dv.data.num_steps) return;
+  const hasCam = cam === "main" ? dv.data.has_main : dv.data.has_wrist;
+  if (!hasCam) return;
+  const cacheKey = `${epKey}|${cam}|${step}`;
+  if (dv.frameCache.has(cacheKey)) return;
+  const img = new Image();
+  const entry = { img, loaded: false };
+  dv.frameCache.set(cacheKey, entry);
+  img.onload = () => {
+    entry.loaded = true;
+  };
+  img.src = dvFrameUrl(cam, step);
+}
+
+function dvRenderImages(step) {
+  if (!dv.data) return;
+  const epKey = `${dv.datasetDir}|${dv.episodeName}`;
+  _dvLoadAndDrawCam("main", "dv-cam-main", step, epKey);
+  _dvLoadAndDrawCam("wrist", "dv-cam-wrist", step, epKey);
+  _dvPrefetchCam("main", step + 1, epKey);
+  _dvPrefetchCam("wrist", step + 1, epKey);
+  _dvPrefetchCam("main", step + 2, epKey);
+  _dvPrefetchCam("wrist", step + 2, epKey);
+}
+
+function dvRedrawCurrentFrames() {
+  dvRenderImages(dv.step);
+}
+
+function dvUpdateStepReadout(step) {
+  if (!dv.data) return;
+  const total = dv.data.num_steps;
+  const fps = dv.data.fps || 20.0;
+  const curS = (step / fps).toFixed(2);
+  const totS = ((Math.max(0, total - 1)) / fps).toFixed(2);
+  const lbl = document.getElementById("dv-time-label");
+  if (lbl) lbl.textContent = `Step ${step} / ${Math.max(0, total - 1)} (${curS}s / ${totS}s)`;
+  const badge = document.getElementById("dv-step-badge");
+  if (badge) badge.textContent = `t = ${step}`;
+
+  const tbody = document.getElementById("dv-step-table");
+  if (!tbody) return;
+  const stRow = dv.data.states[step] || [];
+  const acRow = dv.data.actions ? dv.data.actions[step] : null;
+  const labels = dv.data.joint_labels || [];
+
+  tbody.innerHTML = stRow
+    .map((sVal, j) => {
+      const color = DV_JOINT_COLORS[j % DV_JOINT_COLORS.length];
+      const name = labels[j] || `D${j}`;
+      const aVal = acRow && j < acRow.length ? acRow[j] : null;
+      const diff = aVal != null ? (aVal - sVal).toFixed(2) : "-";
+      return (
+        `<tr>` +
+        `<td><span class="dv-swatch" style="background:${color}"></span><strong>${name}</strong></td>` +
+        `<td>${sVal.toFixed(2)}</td>` +
+        `<td>${aVal != null ? aVal.toFixed(2) : "-"}</td>` +
+        `<td class="muted">${diff}</td>` +
+        `</tr>`
+      );
+    })
+    .join("");
+}
+
+function dvSetStep(step) {
+  if (!dv.data || dv.data.num_steps <= 0) return;
+  const maxStep = dv.data.num_steps - 1;
+  dv.step = Math.max(0, Math.min(maxStep, Math.round(step)));
+  const scrubber = document.getElementById("dv-scrubber");
+  if (scrubber) scrubber.value = String(dv.step);
+  dvUpdateStepReadout(dv.step);
+  dvRenderImages(dv.step);
+  dvDrawCharts();
+}
+
+function dvStepDelta(delta) {
+  dvPause();
+  dvSetStep(dv.step + delta);
+}
+
+function dvSetStepEnd() {
+  if (!dv.data) return;
+  dvPause();
+  dvSetStep(dv.data.num_steps - 1);
+}
+
+function dvOnScrub(val) {
+  dvPause();
+  dvSetStep(Number(val));
+}
+
+function dvRestartPlayClock() {
+  if (!dv.playing) return;
+  dv.playStartWall = performance.now();
+  dv.playStartStep = dv.step;
+}
+
+function _dvUpdatePlayBtn() {
+  const btn = document.getElementById("dv-play-btn");
+  if (btn) btn.textContent = dv.playing ? "⏸ 일시정지" : "▶ 재생";
+}
+
+function dvPlay() {
+  if (!dv.data || dv.data.num_steps <= 1) return;
+  if (dv.step >= dv.data.num_steps - 1) {
+    dvSetStep(0);
+  }
+  dv.playing = true;
+  dv.playStartWall = performance.now();
+  dv.playStartStep = dv.step;
+  _dvUpdatePlayBtn();
+
+  const tick = (now) => {
+    if (!dv.playing || !dv.data) return;
+    const speed = Number(document.getElementById("dv-speed")?.value || 1);
+    const fps = dv.data.fps || 20.0;
+    const elapsedS = (now - dv.playStartWall) / 1000.0;
+    const rawStep = Math.floor(dv.playStartStep + elapsedS * fps * speed);
+    const maxStep = dv.data.num_steps - 1;
+
+    if (rawStep >= maxStep) {
+      const loop = document.getElementById("dv-loop")?.checked;
+      if (loop) {
+        dv.playStartWall = now;
+        dv.playStartStep = 0;
+        if (dv.step !== 0) dvSetStep(0);
+      } else {
+        dvSetStep(maxStep);
+        dvPause();
+        return;
+      }
+    } else if (rawStep !== dv.step) {
+      dvSetStep(rawStep);
+    }
+    dv.rafId = requestAnimationFrame(tick);
+  };
+  dv.rafId = requestAnimationFrame(tick);
+}
+
+function dvPause() {
+  dv.playing = false;
+  if (dv.rafId != null) {
+    cancelAnimationFrame(dv.rafId);
+    dv.rafId = null;
+  }
+  _dvUpdatePlayBtn();
+}
+
+function dvTogglePlay() {
+  if (dv.playing) dvPause();
+  else dvPlay();
+}
+
+function dvDrawTrajectoryChart(canvasId, jointIndices, emptyMsg) {
+  const canvas = document.getElementById(canvasId);
+  if (!canvas) return;
+  const rect = canvas.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return;
+
+  const dpr = window.devicePixelRatio || 1;
+  const W = Math.round(rect.width);
+  const H = Math.round(rect.height);
+  const targetW = Math.round(W * dpr);
+  const targetH = Math.round(H * dpr);
+  if (canvas.width !== targetW || canvas.height !== targetH) {
+    canvas.width = targetW;
+    canvas.height = targetH;
+  }
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+
+  const padL = 48;
+  const padR = 16;
+  const padT = 14;
+  const padB = 22;
+  const plotW = Math.max(1, W - padL - padR);
+  const plotH = Math.max(1, H - padT - padB);
+
+  if (!dv.data || dv.data.num_steps === 0 || jointIndices.length === 0) {
+    canvas._dvPlot = null;
+    ctx.fillStyle = "#64748b";
+    ctx.font = "12px sans-serif";
+    ctx.fillText(emptyMsg || "표시할 데이터가 없습니다.", padL + 12, H / 2);
+    return;
+  }
+
+  const N = dv.data.num_steps;
+  const states = dv.data.states;
+  const actions = dv.data.actions;
+  const showState = document.getElementById("dv-show-state")?.checked ?? true;
+  const showAction = (document.getElementById("dv-show-action")?.checked ?? true) && Boolean(actions);
+
+  let yMin = Infinity;
+  let yMax = -Infinity;
+  for (let t = 0; t < N; t++) {
+    for (const j of jointIndices) {
+      if (showState && j < states[t].length) {
+        const v = states[t][j];
+        if (v < yMin) yMin = v;
+        if (v > yMax) yMax = v;
+      }
+      if (showAction && j < actions[t].length) {
+        const v = actions[t][j];
+        if (v < yMin) yMin = v;
+        if (v > yMax) yMax = v;
+      }
+    }
+  }
+  if (!Number.isFinite(yMin) || !Number.isFinite(yMax)) {
+    yMin = -10;
+    yMax = 10;
+  }
+  const span = Math.max(5.0, yMax - yMin);
+  yMin -= span * 0.08;
+  yMax += span * 0.08;
+
+  const xFor = (t) => (N <= 1 ? padL + plotW / 2 : padL + (t / (N - 1)) * plotW);
+  const yFor = (v) => padT + plotH * (1 - (v - yMin) / (yMax - yMin));
+  canvas._dvPlot = { padL, padR, plotW, numSteps: N };
+
+  // Horizontal grid + Y labels
+  ctx.font = "10px ui-monospace, SFMono-Regular, Menlo, monospace";
+  [0, 0.25, 0.5, 0.75, 1.0].forEach((frac) => {
+    const val = yMin + frac * (yMax - yMin);
+    const y = yFor(val);
+    ctx.strokeStyle = "#1e293b";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(padL, y);
+    ctx.lineTo(W - padR, y);
+    ctx.stroke();
+    ctx.fillStyle = "#94a3b8";
+    ctx.textAlign = "right";
+    ctx.fillText(`${val.toFixed(0)}°`, padL - 6, y + 3);
+  });
+
+  // Zero reference line
+  if (yMin < 0 && yMax > 0) {
+    const y0 = yFor(0);
+    ctx.save();
+    ctx.strokeStyle = "#334155";
+    ctx.setLineDash([2, 3]);
+    ctx.beginPath();
+    ctx.moveTo(padL, y0);
+    ctx.lineTo(W - padR, y0);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // X-axis timestep ticks
+  const tickCount = Math.min(8, Math.max(2, Math.floor(plotW / 80)));
+  ctx.fillStyle = "#94a3b8";
+  ctx.textAlign = "center";
+  for (let k = 0; k < tickCount; k++) {
+    const t = N <= 1 ? 0 : Math.round((k / (tickCount - 1)) * (N - 1));
+    ctx.fillText(String(t), xFor(t), H - 6);
+  }
+  ctx.textAlign = "left";
+
+  // Series curves (State: solid, Action: dashed, matching color per joint)
+  for (const j of jointIndices) {
+    const color = DV_JOINT_COLORS[j % DV_JOINT_COLORS.length];
+    if (showState) {
+      ctx.save();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2;
+      ctx.setLineDash([]);
+      ctx.beginPath();
+      for (let t = 0; t < N; t++) {
+        const x = xFor(t);
+        const y = yFor(states[t][j]);
+        if (t === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+    if (showAction) {
+      ctx.save();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2;
+      ctx.setLineDash([6, 4]);
+      ctx.beginPath();
+      for (let t = 0; t < N; t++) {
+        const x = xFor(t);
+        const y = yFor(actions[t][j]);
+        if (t === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  // Vertical playhead + current step markers
+  const cur = Math.max(0, Math.min(N - 1, dv.step));
+  const xCur = xFor(cur);
+  ctx.save();
+  ctx.strokeStyle = "rgba(226, 232, 240, 0.85)";
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(xCur, padT);
+  ctx.lineTo(xCur, padT + plotH);
+  ctx.stroke();
+  ctx.restore();
+
+  for (const j of jointIndices) {
+    const color = DV_JOINT_COLORS[j % DV_JOINT_COLORS.length];
+    if (showState) {
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.arc(xCur, yFor(states[cur][j]), 3.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    if (showAction) {
+      ctx.fillStyle = "#070b14";
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.arc(xCur, yFor(actions[cur][j]), 4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+  }
+}
+
+function dvDrawCharts() {
+  if (!dvIsActive()) return;
+  if (!dv.data) {
+    dvDrawTrajectoryChart("dv-arm-chart", [], "에피소드를 선택하면 J1–J6 그래프가 표시됩니다.");
+    dvDrawTrajectoryChart("dv-grip-chart", [], "에피소드를 선택하면 Grip 그래프가 표시됩니다.");
+    return;
+  }
+  const dim = dv.data.state_dim;
+  const armEnd = dim > 1 ? dim - 1 : dim;
+  const armIndices = [];
+  for (let j = 0; j < armEnd; j++) {
+    if (dv.visibleArmJoints[j]) armIndices.push(j);
+  }
+  dvDrawTrajectoryChart(
+    "dv-arm-chart",
+    armIndices,
+    armIndices.length === 0 ? "상단 Joint chip에서 1개 이상의 관절을 선택하세요." : ""
+  );
+  const gripIndices = dim > 1 ? [dim - 1] : [];
+  dvDrawTrajectoryChart("dv-grip-chart", gripIndices, "Gripper 채널 없음");
+}
+
+function _dvAttachChartScrubber(canvasId) {
+  const canvas = document.getElementById(canvasId);
+  if (!canvas) return;
+  let dragging = false;
+
+  const scrubFromClientX = (clientX) => {
+    const plot = canvas._dvPlot;
+    if (!plot || plot.numSteps <= 1) return;
+    const rect = canvas.getBoundingClientRect();
+    const px = clientX - rect.left;
+    const frac = Math.max(0, Math.min(1, (px - plot.padL) / plot.plotW));
+    dvSetStep(Math.round(frac * (plot.numSteps - 1)));
+  };
+
+  canvas.addEventListener("pointerdown", (e) => {
+    if (!dv.data) return;
+    dragging = true;
+    canvas.setPointerCapture(e.pointerId);
+    dvPause();
+    scrubFromClientX(e.clientX);
+  });
+  canvas.addEventListener("pointermove", (e) => {
+    if (!dragging) return;
+    scrubFromClientX(e.clientX);
+  });
+  const stopDrag = (e) => {
+    if (!dragging) return;
+    dragging = false;
+    try {
+      canvas.releasePointerCapture(e.pointerId);
+    } catch (_) {
+      // ignore if capture was already released
+    }
+  };
+  canvas.addEventListener("pointerup", stopDrag);
+  canvas.addEventListener("pointercancel", stopDrag);
+}
+
+_dvAttachChartScrubber("dv-arm-chart");
+_dvAttachChartScrubber("dv-grip-chart");
+window.addEventListener("resize", () => {
+  if (dvIsActive()) dvDrawCharts();
+});
+
 document.addEventListener("keydown", (e) => {
   if (["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement.tagName)) return;
+  if (dvIsActive()) {
+    if (e.code === "Space" || e.key === " ") {
+      e.preventDefault();
+      dvTogglePlay();
+      return;
+    }
+    if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      dvStepDelta(e.shiftKey ? -10 : -1);
+      return;
+    }
+    if (e.key === "ArrowRight") {
+      e.preventDefault();
+      dvStepDelta(e.shiftKey ? 10 : 1);
+      return;
+    }
+    return;
+  }
   if (e.key === "s") judgeEpisode("success");
   else if (e.key === "f") judgeEpisode("failed");
   else if (e.key === "x") judgeEpisode("discarded");
