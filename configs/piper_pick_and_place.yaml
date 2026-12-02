@@ -1,0 +1,153 @@
+# AgileX PiPER Single-Arm + Dual InnoMaker USB Cameras + Pico VR Teleop
+# Task-specific configuration for `data/piper_pick_and_place` (36 demos, 20 Hz)
+task_name: piper_pick_and_place
+control_freq: 20.0
+max_episode_steps: 450       # 22.5s @ 20 Hz (dataset max=360 steps, p95=342 steps)
+max_step_delta_deg: 12.0
+fp16_base: false           # Set true on small-VRAM Robot PC GPUs (e.g. RTX 2060/3060)
+
+# Joint limits in degrees: [j1..j6, direct slave gripper (0..105 deg)]
+joint_limits_min_deg: [-150.0, 0.0, -170.0, -100.0, -75.0, -110.0, -5.0]
+joint_limits_max_deg: [150.0, 180.0, 0.0, 100.0, 75.0, 120.0, 105.0]
+
+robot:
+  type: piper
+  can_name: can0
+  use_interpolation: true
+  interpolation_freq: 180.0
+  gripper_mode: scaled       # Matches manipulation_pipeline PiperFollowerConfig ("scaled": -2.4 + (101.4/72.75)*(v+1.75))
+  idle_gripper_deg: 101.4
+
+teleop:
+  type: piper_xr
+  hand: right
+  dt: 0.05
+  position_scale: 0.8        # Scaled for PiPER workspace control (applies to EE + motion tracker)
+  rotation_scale: 0.8
+  clutch_threshold: 0.9    # Hold controller Grip (>0.9) to move arm
+  euro_min_cutoff: 1.0
+  euro_beta: 0.01
+  euro_d_cutoff: 1.0
+  gripper_open_pos: 101.4
+  gripper_close_pos: 0.0
+  gripper_trigger_deadzone: 0.1
+  motion_tracker_serial: "auto" # Auto-bind first connected tracker (or specify Right: "PC2310MLKB041978G" / Left: "PC2310MLKB041941G")
+  motion_tracker_link: "link3"
+  enable_vr_buttons: true   # Right stick ->: start/save, Right stick <-: discard, Y: quit
+
+# Run `python scripts/check_cameras.py` (or Web GUI "스캔") to bind stable `/dev/v4l/by-path/*-video-index0` paths
+cameras:
+  main:
+    type: innomaker
+    index_or_path: "/dev/v4l/by-path/pci-0000:0e:00.0-usb-0:4.3:1.0-video-index0" # Fixed main camera
+    width: 640
+    height: 480
+    fps: 30
+    fourcc: YUYV
+    rotation: 0
+    auto_exposure: false
+    exposure: 83           # 83 x 100us = 1/120 s (multiple of mains half-period -> no banding)
+    power_line_frequency: 60   # Korea 60 Hz mains anti-flicker
+    gain: 0
+    auto_wb: true
+    wb_temperature: 4600
+  wrist:
+    type: innomaker
+    index_or_path: "/dev/v4l/by-path/pci-0000:10:00.4-usb-0:1.1:1.0-video-index0" # Wrist-mounted camera
+    width: 640
+    height: 480
+    fps: 30
+    fourcc: YUYV
+    rotation: 0
+    auto_exposure: false
+    exposure: 83           # 83 x 100us = 1/120 s (multiple of mains half-period -> no banding)
+    power_line_frequency: 60   # Korea 60 Hz mains anti-flicker
+    gain: 0
+    auto_wb: true
+    wb_temperature: 4600
+
+hf:
+  repo_id: ""              # e.g. "username/piper_pick_and_place"
+  private: false
+
+web:
+  host: "0.0.0.0"
+  port: 8080
+
+bc:
+  steps: 50000
+  batch_size: 64
+  save_freq: 10000
+  ddim_steps: 10
+  n_obs_steps: 2
+  horizon: 16
+  n_action_steps: 8
+
+e2c:
+  mode: decoupled          # "decoupled" (main + wrist) or "unified" (768D joint)
+  z_dim: 8
+  epochs: 500
+  batch_size: 128
+  mse_tol: 0.01
+
+ipc:
+  bind_host: "0.0.0.0"
+  host: "127.0.0.1"
+  port: 6120
+  broadcast_port: 6121
+
+agent:
+  actor_lr: 1.0e-6
+  critic_lr: 1.0e-4
+  critic_target_tau: 0.005
+  actor:
+    action_scale: 0.1
+    actor_last_layer_init_scale: 0.0
+    action_l2_reg_weight: 5.0e-5
+  critic:
+    num_q: 10
+    min_q_heads: 2
+
+algo:
+  batch_size: 256
+  buffer_size: 100000
+  learning_starts: 1500            # ~5 episodes (3 pure_base + ~2 noisy_base) @ ~300 steps/ep
+  critic_warmup_steps: 1000
+  actor_lr_warmup_steps: 500
+  gamma: 0.99
+  n_step: 3
+  target_utd: 4.0
+  actor_update_cadence: 4
+  offline_fraction: 0.5
+  warmup_mode: hybrid              # "hybrid" (W1) | "noisy_base" (W2) | "pure_base" (W3)
+  warmup_pure_base_episodes: 3
+  random_action_noise_scale: 0.04
+  stddev_max: 0.05
+  stddev_min: 0.05
+  moving_avg_window: 10
+  reward_type: reward_pbrs_no_mask_nstep_weighted_time
+  p_reward: 0.1
+  reward_beta: 1.0
+  reward_alpha: 0.98
+  reward_w_m: 0.3
+  reward_w_w: 0.7
+  e2c_mode: decoupled
+  z_dim: 8
+  freeze_e2c: true
+  weight_publish_interval: 50
+  checkpoint_interval: 1000
+  pause_update_during_episode: false
+
+safety:
+  workspace_bounds:
+    enabled: true
+    tip_offset_z: 0.180       # link6 flange -> attached fingertip (6.5cm gripper base + 11.5cm fingers)
+    check_wrist_link: true
+    z_min: -0.005             # 5mm safety margin above desk surface (z=-0.010m under 1cm base plate)
+  watchdog:
+    enabled: true
+    max_camera_age_ms: 500.0  # Auto-stop if camera frame is stale > 500 ms
+    max_can_age_ms: 500.0     # Auto-stop if PiPER CAN joint feedback is stale > 500 ms
+    check_driver_faults: true # Auto-stop on collision/stall/overcurrent/overheating/driver error
+  reset_before_rl_episode: true
+  reset_before_demo_episode: true
