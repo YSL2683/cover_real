@@ -146,14 +146,16 @@ function _syncPathSelect(id, items, defaultVal) {
   options.push({ value: _CUSTOM_PATH_SENTINEL, label: "직접 입력..." });
 
   const sig = JSON.stringify(options);
-  if (sel.dataset.optionsSig === sig) return;
+  const defChanged = Boolean(defaultVal && sel.dataset.syncedDefault && sel.dataset.syncedDefault !== defaultVal);
+  if (defaultVal) sel.dataset.syncedDefault = defaultVal;
+  if (sel.dataset.optionsSig === sig && !defChanged) return;
   const prev = sel.value;
   sel.dataset.optionsSig = sig;
   sel.innerHTML = options
     .map((o) => `<option value="${o.value.replace(/"/g, "&quot;")}">${o.label}</option>`)
     .join("");
 
-  if (prev && (seen.has(prev) || prev === _CUSTOM_PATH_SENTINEL)) {
+  if (!defChanged && prev && (seen.has(prev) || prev === _CUSTOM_PATH_SENTINEL)) {
     sel.value = prev;
   } else if (defaultVal && seen.has(defaultVal)) {
     sel.value = defaultVal;
@@ -161,6 +163,26 @@ function _syncPathSelect(id, items, defaultVal) {
     sel.value = options[0].value;
   }
   onPathSelectChange(id);
+}
+
+async function applyDemoDatasetDir() {
+  const val = getSelectedPath("demo-dataset-select");
+  if (!val) {
+    setAlert("저장할 데이터셋 경로나 태스크명을 입력하세요.", true);
+    return;
+  }
+  const res = await apiPost("/api/robot/set_dataset_dir", { dataset_dir: val });
+  if (res && res.ok) {
+    const sel = document.getElementById("demo-dataset-select");
+    const custom = document.getElementById("demo-dataset-select-custom");
+    if (custom) custom.value = "";
+    if (sel) {
+      sel.dataset.optionsSig = "";
+      sel.dataset.syncedDefault = "";
+      sel.innerHTML = "";
+    }
+    await pollState();
+  }
 }
 
 function startLaneTrain() {
@@ -286,6 +308,7 @@ async function pollState() {
     const resp = await fetch("/api/state");
     if (!resp.ok) return;
     const data = await resp.json();
+    const taskName = data.task_name || (data.config && data.config.task_name) || "piper_task";
 
     document.getElementById("role-badge").textContent = `role: ${data.role}`;
     if (data.role === "server") {
@@ -372,6 +395,13 @@ async function pollState() {
       document.getElementById("mini-demos").textContent = r.demo ? r.demo.num_saved_episodes : 0;
       document.getElementById("mini-wseq").textContent = r.actor ? r.actor.weight_seq : 0;
 
+      if (r.demo) {
+        _syncPathSelect(
+          "demo-dataset-select",
+          r.demo.available_datasets || [],
+          r.demo.dataset_dir_rel || r.demo.dataset_dir || `data/${taskName}`
+        );
+      }
       document.getElementById("demo-dir").textContent = r.demo ? r.demo.dataset_dir : "-";
       document.getElementById("demo-saved").textContent = r.demo ? r.demo.num_saved_episodes : 0;
       document.getElementById("demo-total-frames").textContent = r.demo && r.demo.total_frames != null ? r.demo.total_frames : 0;
@@ -434,7 +464,6 @@ async function pollState() {
     document.getElementById("hf-status-box").textContent =
       `HF 상태: ${hfState.state}` + (hfState.message ? ` | ${hfState.message}` : "") + (hfState.error ? ` | ERR: ${hfState.error}` : "");
 
-    const taskName = (data.config && data.config.task_name) || "piper_task";
     const fallbackDefaults = {
       dataset_dir: `data/${taskName}`,
       e2c_dir: `checkpoints/${taskName}/e2c`,

@@ -264,6 +264,8 @@ class WebGuiServer:
                         res = rm.demo_delete_last()
                     elif action == "demo_collect_sim_batch":
                         res = rm.demo_collect_sim_batch(num_episodes=int(data.get("num_episodes", 10)))
+                    elif action == "set_dataset_dir":
+                        res = rm.set_dataset_dir(str(data.get("dataset_dir", "")))
                     elif action == "hf_upload":
                         res = rm.hf_upload(
                             data.get("repo_id", ""),

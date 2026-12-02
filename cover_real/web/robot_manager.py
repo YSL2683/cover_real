@@ -76,6 +76,7 @@ class RobotSessionManager:
         self.device = device
         self.fp16_base = bool(fp16_base or cfg.get("fp16_base", False))
         self.task_name = str(cfg.get("task_name", "piper_task"))
+        self._dataset_dir: Path = self.repo_root / "data" / self.task_name
 
         self.state = "DISCONNECTED"
         self._state_lock = threading.Lock()
@@ -125,7 +126,55 @@ class RobotSessionManager:
 
     @property
     def dataset_dir(self) -> Path:
-        return self.repo_root / "data" / self.task_name
+        return self._dataset_dir
+
+    def _rel_path(self, p: Path) -> str:
+        try:
+            return str(p.relative_to(self.repo_root))
+        except ValueError:
+            return str(p)
+
+    def _resolve_dataset_dir(self, raw: str | None) -> Path:
+        s = (raw or "").strip()
+        if not s:
+            return self.repo_root / "data" / self.task_name
+        p = Path(s).expanduser()
+        if p.is_absolute():
+            return p
+        if "/" not in s and "\\" not in s:
+            return self.repo_root / "data" / s
+        return self.repo_root / p
+
+    def _list_available_datasets(self) -> list[dict[str, Any]]:
+        data_root = self.repo_root / "data"
+        seen: dict[str, dict[str, Any]] = {}
+        if data_root.exists():
+            dirs: list[Path] = [d for d in sorted(data_root.iterdir()) if d.is_dir()]
+            for meta_p in sorted(data_root.rglob("meta.json")):
+                if meta_p.parent not in dirs:
+                    dirs.append(meta_p.parent)
+            for ds_dir in sorted(set(dirs), key=lambda d: self._rel_path(d)):
+                rel = self._rel_path(ds_dir)
+                item: dict[str, Any] = {"path": rel, "num_episodes": 0, "total_frames": 0}
+                meta_p = ds_dir / "meta.json"
+                if meta_p.exists():
+                    try:
+                        meta = json.loads(meta_p.read_text(encoding="utf-8"))
+                        item["num_episodes"] = int(meta.get("num_episodes", 0))
+                        item["total_frames"] = int(meta.get("total_frames", 0))
+                    except Exception:
+                        pass
+                else:
+                    item["num_episodes"] = len(list(ds_dir.glob("episode_*.npz")))
+                seen[rel] = item
+        cur_rel = self._rel_path(self.dataset_dir)
+        if cur_rel not in seen:
+            seen[cur_rel] = {
+                "path": cur_rel,
+                "num_episodes": self._recorder.num_saved_episodes if self._recorder is not None else 0,
+                "total_frames": 0,
+            }
+        return [seen[k] for k in sorted(seen.keys())]
 
     def _init_recorder(self) -> None:
         self._recorder = EpisodeRecorder(
@@ -259,6 +308,9 @@ class RobotSessionManager:
     def demo_collect_sim_batch(self, num_episodes: int = 10) -> dict[str, Any]:
         return self._enqueue("demo_collect_sim_batch", num_episodes=num_episodes)
 
+    def set_dataset_dir(self, dataset_dir: str) -> dict[str, Any]:
+        return self._enqueue("set_dataset_dir", dataset_dir=dataset_dir)
+
     def rl_connect_learner(self, host: str | None = None, port: int | None = None) -> dict[str, Any]:
         return self._enqueue("rl_connect_learner", timeout=35.0, host=host, port=port)
 
@@ -348,6 +400,23 @@ class RobotSessionManager:
                 if k in kw["updates"] and kw["updates"][k] is not None:
                     cam_cfg[k] = kw["updates"][k]
             return {"ok": True, "camera": cam_cfg}
+
+        if name == "set_dataset_dir":
+            if self.state == "DEMO_RECORDING":
+                return {"ok": False, "error": "Cannot change dataset path while recording."}
+            target = self._resolve_dataset_dir(kw.get("dataset_dir"))
+            self._dataset_dir = target
+            self._init_recorder()
+            self._demo_step = 0
+            rel = self._rel_path(self._dataset_dir)
+            self._append_demo_log(f"저장 경로 변경: {rel} (기존 에피소드 {self._recorder.num_saved_episodes}개)")
+            self._set_state(self.state, event=f"Dataset dir -> {rel}")
+            return {
+                "ok": True,
+                "dataset_dir": str(self._dataset_dir),
+                "dataset_dir_rel": rel,
+                "num_saved_episodes": self._recorder.num_saved_episodes,
+            }
 
         if name == "connect":
             if self._env is not None:
@@ -529,6 +598,7 @@ class RobotSessionManager:
                 ep_id = None
                 ev = "Demo too short (<2 steps), discarded"
                 self._append_demo_log(f"저장 취소: 스텝 부족 ({self._demo_step} steps < 2), 폐기됨")
+            self._demo_step = 0
             obs, info = self._env.safe_reset(
                 open_gripper_first=True,
                 move_to_init=True,
@@ -553,6 +623,7 @@ class RobotSessionManager:
             self._sim_batch_attempts_left = 0
             discarded_steps = self._demo_step
             self._recorder.discard_episode()
+            self._demo_step = 0
             self._append_demo_log(f"녹화 폐기됨 ({discarded_steps} steps)")
             self._set_state("RESETTING", event="Discarded demo & resetting arm...")
             obs, info = self._env.safe_reset(
@@ -778,6 +849,13 @@ class RobotSessionManager:
                     healthy, reason = self._env.check_sensor_health()
                     with self._state_lock:
                         self._watchdog_status = {"ok": healthy, "reason": reason}
+                    if self._teleop is not None and hasattr(self._teleop, "poll_event"):
+                        ev = self._teleop.poll_event(recording=False)
+                        if ev == "c":
+                            res = self._exec_cmd(_Command("demo_start"))
+                            if not res.get("ok") and res.get("error"):
+                                self._set_state(self.state, error=res["error"])
+                            continue
                     now_m = time.monotonic()
                     if self._actor is not None and (now_m - last_idle_sync) >= 0.5:
                         self._actor.sync_weights(allow_rpc_fallback=True)
@@ -948,6 +1026,8 @@ class RobotSessionManager:
         episodes, total_frames = self._list_saved_episodes()
         demo_info = {
             "dataset_dir": str(self.dataset_dir),
+            "dataset_dir_rel": self._rel_path(self.dataset_dir),
+            "available_datasets": self._list_available_datasets(),
             "num_saved_episodes": self._recorder.num_saved_episodes if self._recorder is not None else len(episodes),
             "total_frames": total_frames,
             "current_length": self._recorder.current_length if self._recorder is not None else 0,

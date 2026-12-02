@@ -130,6 +130,14 @@
             <button class="btn btn-warn" onclick="apiPost('/api/robot/demo_discard')">현재 녹화 폐기</button>
             <button class="btn btn-danger" onclick="apiPost('/api/robot/demo_delete_last')">마지막 삭제</button>
           </div>
+          <div class="form-grid" style="grid-template-columns: 1fr auto; align-items: end; margin-top: 8px;">
+            <div>
+              <label>수집 데이터셋 저장 경로 (Robot PC data/)</label>
+              <select id="demo-dataset-select" onchange="onPathSelectChange('demo-dataset-select')"></select>
+              <input id="demo-dataset-select-custom" type="text" class="custom-path-input hidden" placeholder="예: data/piper_task_v2 또는 태스크명" />
+            </div>
+            <button class="btn btn-secondary" onclick="applyDemoDatasetDir()">경로 적용</button>
+          </div>
           <div class="stat-row">
             <div>저장 경로: <code id="demo-dir">-</code></div>
             <div>저장된 에피소드: <strong id="demo-saved">0</strong></div>

@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import json
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
 import numpy as np
+import pytest
 import torch
 
 from cover_real.config_loader import load_yaml_config
@@ -166,6 +168,7 @@ def test_web_gui_standalone_state_machine_and_2pc_proxy(tmp_path: Path):
         _, st_after_save = _http_json(f"{base_url}/api/state", "GET")
         demo_state = st_after_save["robot"]["demo"]
         assert demo_state["num_saved_episodes"] == 3
+        assert demo_state["recording_step"] == 0
         assert len(demo_state["episodes"]) == 3
         assert demo_state["episodes"][-1]["filename"] == "episode_0002.npz"
         assert demo_state["total_frames"] >= 10
@@ -174,6 +177,20 @@ def test_web_gui_standalone_state_machine_and_2pc_proxy(tmp_path: Path):
         assert d_del["deleted_episode"] == 2 and d_del["num_saved_episodes"] == 2
         _, st_after_del = _http_json(f"{base_url}/api/state", "GET")
         assert any("마지막 에피소드 삭제: episode_0002.npz" in line for line in st_after_del["robot"]["demo"]["logs"])
+
+        # Switch Robot PC demo dataset path via API and reject while recording
+        _, set_ds = _http_json(f"{base_url}/api/robot/set_dataset_dir", "POST", {"dataset_dir": "custom_task_v2"})
+        assert set_ds["ok"] is True and set_ds["dataset_dir_rel"] == "data/custom_task_v2"
+        _, st_custom = _http_json(f"{base_url}/api/state", "GET")
+        assert st_custom["robot"]["demo"]["dataset_dir_rel"] == "data/custom_task_v2"
+        assert st_custom["robot"]["demo"]["num_saved_episodes"] == 0
+        assert any(d["path"] == "data/custom_task_v2" for d in st_custom["robot"]["demo"]["available_datasets"])
+        _http_json(f"{base_url}/api/robot/demo_start", "POST", {})
+        with pytest.raises(urllib.error.HTTPError):
+            _http_json(f"{base_url}/api/robot/set_dataset_dir", "POST", {"dataset_dir": "web_test_task"})
+        _http_json(f"{base_url}/api/robot/demo_discard", "POST", {})
+        _, set_back = _http_json(f"{base_url}/api/robot/set_dataset_dir", "POST", {"dataset_dir": "web_test_task"})
+        assert set_back["ok"] is True and set_back["num_saved_episodes"] == 2
 
         # 3) RL Actor connect -> start rollout -> stop_to_judge -> judge success -> verify Learner ingested & MA SR
         _, rl_conn = _http_json(f"{base_url}/api/robot/rl_connect_learner", "POST", {"host": l_host, "port": l_port})
@@ -401,6 +418,21 @@ def test_web_gui_safety_estop_pre_reset_and_watchdog(tmp_path: Path):
         assert rm.demo_start()["state"] == "DEMO_RECORDING"
         assert rm._env.robot.reset_count > resets_before
         assert np.max(np.abs(rm._recorder._buffer[0]["state"][:6] if rm._recorder._buffer else rm._env.robot._state[:6])) < 15.0
+        assert rm.demo_discard()["state"] == "IDLE_READY"
+        assert rm.get_state()["demo"]["recording_step"] == 0
+
+        # VR controller right-stick -> ('c') while in IDLE_READY starts a new DEMO_RECORDING episode
+        ev_queue = ["c"]
+        orig_poll = getattr(rm._teleop, "poll_event", None)
+        rm._teleop.poll_event = lambda *, recording=False: ev_queue.pop(0) if (not recording and ev_queue) else None
+        deadline = time.time() + 2.0
+        while rm.state != "DEMO_RECORDING" and time.time() < deadline:
+            time.sleep(0.02)
+        assert rm.state == "DEMO_RECORDING"
+        if orig_poll is None:
+            delattr(rm._teleop, "poll_event")
+        else:
+            rm._teleop.poll_event = orig_poll
         assert rm.demo_discard()["state"] == "IDLE_READY"
 
         # 2) Hardware E-STOP & Resume counters
