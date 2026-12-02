@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import threading
 import time
+from typing import Any
 
 import cv2
 import numpy as np
@@ -9,6 +11,16 @@ import torch
 from cover_real.cameras.base_camera import BaseCamera
 from cover_real.constants import IMAGE_SIZE, MAIN_CAM_KEY, STATE_KEY, WRIST_CAM_KEY
 from cover_real.robots.base_robot import BaseRobot
+from cover_real.robots.kinematics import PiperKinematics, WorkspaceBounds
+
+
+def build_safety_from_config(cfg: dict[str, Any]) -> tuple[WorkspaceBounds | None, dict[str, Any] | None]:
+    """Extract optional 3D workspace bounds and sensor/CAN watchdog settings from YAML config."""
+    safety = cfg.get("safety") or {}
+    ws_bounds = WorkspaceBounds.from_dict(safety.get("workspace_bounds"))
+    wd_raw = safety.get("watchdog")
+    watchdog_cfg = dict(wd_raw) if wd_raw else None
+    return ws_bounds, watchdog_cfg
 
 
 def format_camera_image(
@@ -54,6 +66,9 @@ class RealRobotEnv:
         max_step_delta_deg: float | None = 15.0,
         joint_limits_deg: tuple[np.ndarray, np.ndarray] | None = None,
         center_crop_aspect: bool = True,
+        workspace_bounds: WorkspaceBounds | dict[str, Any] | None = None,
+        kinematics: PiperKinematics | None = None,
+        watchdog_cfg: dict[str, Any] | None = None,
     ):
         if "main" not in cameras or "wrist" not in cameras:
             raise ValueError("RealRobotEnv requires 'main' and 'wrist' cameras.")
@@ -69,6 +84,17 @@ class RealRobotEnv:
             else None
         )
         self.center_crop_aspect = center_crop_aspect
+        self.workspace_bounds = (
+            WorkspaceBounds.from_dict(workspace_bounds)
+            if isinstance(workspace_bounds, dict)
+            else workspace_bounds
+        )
+        self._kinematics = (
+            kinematics
+            if kinematics is not None
+            else (PiperKinematics(tip_offset_z=self.workspace_bounds.tip_offset_z) if self.workspace_bounds is not None else None)
+        )
+        self.watchdog_cfg: dict[str, Any] = dict(watchdog_cfg) if watchdog_cfg is not None else {}
         self.action_dim = self.robot.ACTION_DIM
 
     def connect(self) -> None:
@@ -111,6 +137,8 @@ class RealRobotEnv:
             "raw_display": {"main": raw_main, "wrist": raw_wrist},
             "uint8_images": {MAIN_CAM_KEY: main_u8, WRIST_CAM_KEY: wrist_u8},
         }
+        if self._kinematics is not None:
+            info["ee_pos"] = self._kinematics.forward_kinematics(state)["tip"].tolist()
         return obs, info
 
     def reset(self, move_to_init: bool = True, duration: float = 4.0) -> tuple[dict[str, torch.Tensor], dict]:
@@ -125,12 +153,54 @@ class RealRobotEnv:
         open_gripper_first: bool = True,
         move_to_init: bool = True,
         duration: float = 4.0,
+        cancel_event: threading.Event | None = None,
     ) -> tuple[dict[str, torch.Tensor], dict]:
         self.robot.reset_filter()
         if move_to_init:
-            self.robot.safe_reset_pose(open_gripper_first=open_gripper_first, duration=duration)
+            self.robot.safe_reset_pose(
+                open_gripper_first=open_gripper_first,
+                duration=duration,
+                cancel_event=cancel_event,
+            )
             self.robot.reset_filter()
         return self.get_obs()
+
+    def check_sensor_health(
+        self,
+        *,
+        max_camera_age_ms: float | None = None,
+        max_can_age_ms: float | None = None,
+        check_driver_faults: bool | None = None,
+    ) -> tuple[bool, str | None]:
+        """Verify robot CAN freshness/faults and camera stream freshness."""
+        cfg = self.watchdog_cfg
+        if not bool(cfg.get("enabled", True)):
+            return True, None
+        cam_limit = float(max_camera_age_ms if max_camera_age_ms is not None else cfg.get("max_camera_age_ms", 500.0))
+        can_limit = float(max_can_age_ms if max_can_age_ms is not None else cfg.get("max_can_age_ms", 500.0))
+        fault_chk = bool(check_driver_faults if check_driver_faults is not None else cfg.get("check_driver_faults", True))
+
+        r_health = self.robot.get_health()
+        if not r_health.get("connected", False):
+            return False, "Robot disconnected"
+        if r_health.get("estopped", False):
+            return False, "Robot is in hardware E-STOP"
+        can_age = r_health.get("can_age_ms")
+        if can_age is not None and float(can_age) > can_limit:
+            return False, f"CAN feedback stale ({float(can_age):.0f}ms > {can_limit:.0f}ms)"
+        if fault_chk:
+            faults = r_health.get("driver_faults") or []
+            if faults:
+                return False, f"Robot driver fault(s): {', '.join(faults)}"
+
+        for cam_key, cam in self.cameras.items():
+            c_health = cam.get_health()
+            if not c_health.get("connected", False):
+                return False, f"Camera '{cam_key}' disconnected"
+            age = c_health.get("frame_age_ms")
+            if age is not None and float(age) > cam_limit:
+                return False, f"Camera '{cam_key}' stream stale ({float(age):.0f}ms > {cam_limit:.0f}ms)"
+        return True, None
 
     def step(
         self,
@@ -150,6 +220,19 @@ class RealRobotEnv:
         safe_action = self._clamp_action(action_np, cur_state)
         safe_next = self._clamp_action(next_action_deg, safe_action) if next_action_deg is not None else None
 
+        ws_clamped = False
+        ws_reason: str | None = None
+        ee_pos: list[float] | None = None
+        if self.workspace_bounds is not None and self._kinematics is not None:
+            safe_action, ws_clamped, ws_reason, fk_out = self.workspace_bounds.enforce(
+                safe_action, cur_state, self._kinematics
+            )
+            ee_pos = fk_out["tip"].tolist()
+            if safe_next is not None:
+                safe_next, _, _, _ = self.workspace_bounds.enforce(
+                    safe_next, safe_action, self._kinematics
+                )
+
         self.robot.send_action(safe_action, next_action=safe_next)
         if obs_at is not None:
             rem = obs_at - time.perf_counter()
@@ -160,4 +243,8 @@ class RealRobotEnv:
 
         obs, info = self.get_obs()
         info["executed_action"] = safe_action
+        info["workspace_clamped"] = ws_clamped
+        info["workspace_violation"] = ws_reason
+        if ee_pos is not None and "ee_pos" not in info:
+            info["ee_pos"] = ee_pos
         return obs, info

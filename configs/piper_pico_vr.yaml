@@ -137,3 +137,22 @@ algo:
   weight_publish_interval: 50
   checkpoint_interval: 1000
   pause_update_during_episode: false
+
+safety:
+  workspace_bounds:
+    enabled: true
+    tip_offset_z: 0.1358      # gripper_base -> fingertip offset (m) from piper_kinematics.urdf
+    check_wrist_link: true
+    x_min: -0.45
+    x_max: 0.60
+    y_min: -0.55
+    y_max: 0.55
+    z_min: 0.02               # Table collision floor (m, relative to PiPER base_link z=0)
+    z_max: 0.65
+  watchdog:
+    enabled: true
+    max_camera_age_ms: 500.0  # Auto-stop if camera frame is stale > 500 ms
+    max_can_age_ms: 500.0     # Auto-stop if PiPER CAN joint feedback is stale > 500 ms
+    check_driver_faults: true # Auto-stop on collision/stall/overcurrent/overheating/driver error
+  reset_before_rl_episode: true
+  reset_before_demo_episode: true

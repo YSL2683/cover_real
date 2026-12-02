@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import threading
+import time
+from types import SimpleNamespace
+
 import numpy as np
 import torch
 
@@ -10,6 +14,7 @@ from cover_real.envs.real_env import RealRobotEnv
 from cover_real.envs.residual_wrapper import ResidualEnvWrapper
 from cover_real.policies.diffusion import DiffusionConfig, DiffusionPolicy
 from cover_real.rl.normalization import ActionScaler, StateStandardizer
+from cover_real.robots.kinematics import PiperKinematics, WorkspaceBounds
 from cover_real.robots.mock_robot import MockRobot
 from cover_real.robots.piper_robot import PiperRobot, TrajectoryStitcher
 
@@ -148,3 +153,202 @@ def test_residual_wrapper_records_executed_clamped_action_with_diffusion():
     assert torch.allclose(step_info["scaled_action"], expected_scaled, atol=1e-5)
     assert next_aug_obs[BASE_ACTION_KEY].shape == (PIPER_ACTION_DIM,)
     wrapped.close()
+
+
+def test_piper_kinematics_matches_urdf_reference_poses():
+    kin = PiperKinematics()
+    refs = {
+        "zero": ([0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [0.0561, 0.0, 0.2132], [0.1914, 0.0, 0.2250]),
+        "eval_init": ([-3.98, 13.53, -20.23, 4.90, 38.22, -6.48], [0.0571, 0.0009, 0.2584], [0.1787, -0.0004, 0.1981]),
+        "joints_init": ([-0.51, 0.49, 1.60, 3.96, 4.83, -8.33], [0.0582, 0.0, 0.1956], [0.1939, -0.0004, 0.1910]),
+        "reach_down": ([0.0, 90.0, -70.0, 0.0, 50.0, 0.0], [0.3249, 0.0, 0.2792], [0.3822, 0.0, 0.1562]),
+    }
+    for _name, (deg, exp_link6, exp_tip) in refs.items():
+        fk = kin.forward_kinematics(deg)
+        assert np.allclose(fk["link6"], exp_link6, atol=1e-3)
+        assert np.allclose(fk["tip"], exp_tip, atol=1e-3)
+
+
+def test_workspace_bounds_z_min_clamps_and_allows_recovery():
+    kin = PiperKinematics()
+    # Start near valid reach-forward pose above z_min=0.18
+    safe_start = np.array([0.0, 80.0, -70.0, 0.0, 45.0, 0.0, 101.4], dtype=np.float32)
+    assert kin.forward_kinematics(safe_start)["tip"][2] > 0.18
+
+    robot = MockRobot(action_dim=PIPER_ACTION_DIM, init_state=safe_start)
+    cams = {"main": MockCamera(), "wrist": MockCamera()}
+    ws = WorkspaceBounds(z_min=0.18, x_max=0.50, check_wrist_link=True)
+    env = RealRobotEnv(
+        robot=robot,
+        cameras=cams,
+        control_freq=100.0,
+        max_step_delta_deg=30.0,
+        workspace_bounds=ws,
+    )
+    env.connect()
+
+    # Command dipping below z_min=0.18 (reach_down tip z = 0.1562m < 0.18m): must be clamped while preserving gripper=50
+    dip_cmd = np.array([0.0, 90.0, -70.0, 0.0, 50.0, 0.0, 50.0], dtype=np.float32)
+    _, step_info = env.step(dip_cmd, skip_sleep=True)
+    assert step_info["workspace_clamped"] is True
+    assert "z=" in (step_info["workspace_violation"] or "")
+    executed = step_info["executed_action"]
+    assert np.isclose(executed[6], 50.0)
+    assert kin.forward_kinematics(executed)["tip"][2] >= 0.18 - 1e-3
+
+    # If arm somehow starts outside bounds (z < 0.18), diving deeper is held, while moving back up recovers cleanly
+    robot._state = np.array([0.0, 90.0, -70.0, 0.0, 50.0, 0.0, 50.0], dtype=np.float32)
+    deeper_cmd = np.array([0.0, 98.0, -68.0, 0.0, 55.0, 0.0, 50.0], dtype=np.float32)
+    _, hold_info = env.step(deeper_cmd, skip_sleep=True)
+    assert hold_info["workspace_clamped"] is True
+    assert np.allclose(hold_info["executed_action"][:6], [0.0, 90.0, -70.0, 0.0, 50.0, 0.0])
+
+    _, rec_info = env.step(safe_start, skip_sleep=True)
+    assert rec_info["workspace_clamped"] is False
+    assert np.allclose(rec_info["executed_action"], safe_start)
+    env.disconnect()
+
+
+class _FakeWatchdogPiperSDK:
+    def __init__(self):
+        self.calls: list[tuple[str, tuple]] = []
+        self.can_ts = 100.0
+        self.connected = True
+        self.fault_motor2_collision = False
+        self.joints_raw = [0, 0, 0, 0, 0, 0]
+
+    def ConnectPort(self):
+        pass
+
+    def DisconnectPort(self):
+        pass
+
+    def EnableArm(self, motor):
+        self.calls.append(("EnableArm", (motor,)))
+
+    def DisableArm(self, motor):
+        self.calls.append(("DisableArm", (motor,)))
+
+    def SetSDKJointLimitParam(self, *args):
+        pass
+
+    def EmergencyStop(self, code):
+        self.calls.append(("EmergencyStop", (code,)))
+
+    def MotionCtrl_2(self, *args):
+        self.calls.append(("MotionCtrl_2", args))
+
+    def JointCtrl(self, *args):
+        self.calls.append(("JointCtrl", args))
+
+    def GripperCtrl(self, *args):
+        self.calls.append(("GripperCtrl", args))
+
+    def get_connect_status(self):
+        return self.connected
+
+    def GetArmJointMsgs(self):
+        js = SimpleNamespace(
+            joint_1=self.joints_raw[0],
+            joint_2=self.joints_raw[1],
+            joint_3=self.joints_raw[2],
+            joint_4=self.joints_raw[3],
+            joint_5=self.joints_raw[4],
+            joint_6=self.joints_raw[5],
+        )
+        return SimpleNamespace(time_stamp=self.can_ts, Hz=200.0, joint_state=js)
+
+    def GetArmGripperMsgs(self):
+        return SimpleNamespace(gripper_state=SimpleNamespace(grippers_angle=101400))
+
+    def GetArmLowSpdInfoMsgs(self):
+        motors = {}
+        for i in range(1, 7):
+            motors[f"motor_{i}"] = SimpleNamespace(
+                foc_status=SimpleNamespace(
+                    driver_enable_status=True,
+                    collision_status=(i == 2 and self.fault_motor2_collision),
+                    stall_status=False,
+                    driver_overcurrent=False,
+                    driver_overheating=False,
+                    motor_overheating=False,
+                    driver_error_status=False,
+                    voltage_too_low=False,
+                )
+            )
+        return SimpleNamespace(**motors)
+
+
+def test_piper_hardware_estop_interrupts_reset_and_resumes():
+    sdk = _FakeWatchdogPiperSDK()
+    robot = PiperRobot(use_interpolation=False, joints_init=None, gripper_mode="direct")
+    robot._piper = sdk
+    robot._connected = True
+    robot._last_can_update_mono = time.monotonic()
+
+    t = threading.Thread(target=robot.safe_reset_pose, kwargs={"open_gripper_first": False, "duration": 4.0}, daemon=True)
+    t.start()
+    time.sleep(0.08)
+    t0 = time.monotonic()
+    robot.emergency_stop()
+    t.join(timeout=0.5)
+    elapsed = time.monotonic() - t0
+
+    assert not t.is_alive()
+    assert elapsed < 0.4
+    assert ("EmergencyStop", (0x01,)) in sdk.calls
+    assert robot.get_health()["estopped"] is True
+
+    joint_cnt_before = sum(1 for name, _ in sdk.calls if name == "JointCtrl")
+    robot.send_action(np.ones(7, dtype=np.float32))
+    joint_cnt_after = sum(1 for name, _ in sdk.calls if name == "JointCtrl")
+    assert joint_cnt_after == joint_cnt_before
+
+    robot.resume_from_estop()
+    assert ("EmergencyStop", (0x02,)) in sdk.calls
+    assert ("EnableArm", (7,)) in sdk.calls
+    assert ("MotionCtrl_2", (0x01, 0x01, 100, 0x00)) in sdk.calls
+    assert robot.get_health()["estopped"] is False
+
+    robot.send_action(np.ones(7, dtype=np.float32))
+    assert sum(1 for name, _ in sdk.calls if name == "JointCtrl") == joint_cnt_before + 1
+
+
+def test_sensor_and_can_watchdog_detection():
+    sdk = _FakeWatchdogPiperSDK()
+    robot = PiperRobot(use_interpolation=False, joints_init=None, gripper_mode="direct")
+    robot._piper = sdk
+    robot._connected = True
+
+    cams = {"main": MockCamera(), "wrist": MockCamera()}
+    for cam in cams.values():
+        cam.connect()
+
+    env = RealRobotEnv(
+        robot=robot,
+        cameras=cams,
+        watchdog_cfg={"enabled": True, "max_camera_age_ms": 500.0, "max_can_age_ms": 40.0, "check_driver_faults": True},
+    )
+
+    sdk.can_ts = 101.0
+    env.get_obs()
+    healthy, reason = env.check_sensor_health()
+    assert healthy is True and reason is None
+
+    # Stale CAN timestamp (frozen while wall time advances past 40 ms)
+    time.sleep(0.06)
+    healthy, reason = env.check_sensor_health()
+    assert healthy is False and "CAN feedback stale" in (reason or "")
+
+    # Fresh CAN + driver collision fault
+    sdk.can_ts = 102.0
+    sdk.fault_motor2_collision = True
+    healthy, reason = env.check_sensor_health()
+    assert healthy is False and "motor_2.collision_status" in (reason or "")
+
+    # Recover driver fault, stale main camera
+    sdk.fault_motor2_collision = False
+    sdk.can_ts = 103.0
+    cams["main"].last_frame_ts = time.monotonic() - 1.0
+    healthy, reason = env.check_sensor_health()
+    assert healthy is False and "Camera 'main' stream stale" in (reason or "")

@@ -36,7 +36,7 @@ import torch
 from cover_real.cameras import MockCamera, create_camera
 from cover_real.config_loader import build_rl_configs, load_yaml_config
 from cover_real.constants import PIPER_ACTION_DIM
-from cover_real.envs import RealRobotEnv
+from cover_real.envs import RealRobotEnv, build_safety_from_config
 from cover_real.robots import MockRobot, create_robot
 from cover_real.runtime import ActorRunner, KeyListener
 
@@ -70,6 +70,8 @@ def main():
     limits = None
     if "joint_limits_min_deg" in cfg and "joint_limits_max_deg" in cfg:
         limits = (np.array(cfg["joint_limits_min_deg"]), np.array(cfg["joint_limits_max_deg"]))
+    ws_bounds, watchdog_cfg = build_safety_from_config(cfg)
+    reset_before_rl = bool(cfg.get("safety", {}).get("reset_before_rl_episode", True))
 
     real_env = RealRobotEnv(
         robot=robot,
@@ -77,6 +79,8 @@ def main():
         control_freq=float(cfg["control_freq"]),
         max_step_delta_deg=cfg.get("max_step_delta_deg", 12.0),
         joint_limits_deg=limits,
+        workspace_bounds=ws_bounds,
+        watchdog_cfg=watchdog_cfg,
     )
     real_env.connect()
 
@@ -136,7 +140,8 @@ def main():
                     key_poll=keys.poll,
                     max_steps=max_steps,
                     rollout_kind=rollout_kind,
-                    move_to_init=False,
+                    move_to_init=reset_before_rl,
+                    reset_duration=0.0 if args.mock else 4.0,
                 )
                 print(f"<<< Episode #{ep_num} finished: {result}. Safe reset...")
                 if not args.mock:

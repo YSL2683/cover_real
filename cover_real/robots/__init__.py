@@ -1,4 +1,5 @@
 from cover_real.robots.base_robot import BaseRobot
+from cover_real.robots.kinematics import DEFAULT_PIPER_URDF_PATH, PiperKinematics, WorkspaceBounds
 from cover_real.robots.mock_robot import MockRobot
 from cover_real.robots.piper_robot import PiperRobot, TrajectoryStitcher
 
@@ -22,8 +23,11 @@ def create_robot(config: dict) -> BaseRobot:
 
 __all__ = [
     "BaseRobot",
+    "DEFAULT_PIPER_URDF_PATH",
     "MockRobot",
+    "PiperKinematics",
     "PiperRobot",
     "TrajectoryStitcher",
+    "WorkspaceBounds",
     "create_robot",
 ]

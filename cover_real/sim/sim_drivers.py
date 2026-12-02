@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 import time
 from typing import Any
 import numpy as np
@@ -63,8 +64,15 @@ class SimPiperRobot(BaseRobot):
         if self._world is not None:
             self._world.reset()
 
-    def safe_reset_pose(self, open_gripper_first: bool = True, duration: float = 0.0) -> None:
+    def safe_reset_pose(
+        self,
+        open_gripper_first: bool = True,
+        duration: float = 0.0,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
         del open_gripper_first, duration
+        if cancel_event is not None and cancel_event.is_set():
+            return
         if self._world is not None:
             self._world.reset()
 

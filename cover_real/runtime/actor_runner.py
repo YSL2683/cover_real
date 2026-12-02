@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 import time
 import uuid
 from typing import Any, Callable
@@ -211,6 +212,7 @@ class ActorRunner:
         rollout_kind: str = "train",
         move_to_init: bool = False,
         reset_duration: float = 4.0,
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
         """Sync weights at episode boundary, reset env if requested, and start buffering rollout."""
         if self._active_ep is not None:
@@ -218,7 +220,12 @@ class ActorRunner:
 
         self.sync_weights(allow_rpc_fallback=True)
         episode_mode = self._resolve_episode_mode(rollout_kind)
-        obs, info = self.env.safe_reset(open_gripper_first=True, move_to_init=move_to_init, duration=reset_duration)
+        obs, info = self.env.safe_reset(
+            open_gripper_first=True,
+            move_to_init=move_to_init,
+            duration=reset_duration,
+            cancel_event=cancel_event,
+        )
         curr_u8 = info["uint8_images"]
 
         self.client.send({"type": "actor_status", "running": True}, buffer_on_fail=False)
@@ -359,6 +366,12 @@ class ActorRunner:
                     display_cb(self._active_ep["info"]["raw_display"], step, ep_mode.upper())
 
                 self.step_once(obs_at=t0 + dt)
+                healthy, reason = self.env.env.check_sensor_health()
+                if not healthy:
+                    self.env.env.robot.emergency_stop()
+                    print(f"[Actor] WATCHDOG STOP: {reason}", flush=True)
+                    outcome = "discarded"
+                    break
 
                 key = key_poll()
                 if key == "s":

@@ -195,6 +195,7 @@ class WebGuiServer:
                                 "e2c": gui.cfg.get("e2c", {}),
                                 "algo": gui.cfg.get("algo", {}),
                                 "ipc": gui.cfg.get("ipc", {}),
+                                "safety": gui.cfg.get("safety", {}),
                             },
                             "robot": robot_st,
                             "compute": compute_st,

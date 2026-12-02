@@ -18,7 +18,7 @@ from cover_real.config_loader import build_rl_configs
 from cover_real.constants import MAIN_CAM_KEY, PIPER_ACTION_DIM, STATE_KEY, WRIST_CAM_KEY
 from cover_real.data.episode_dataset import EpisodeRecorder
 from cover_real.data.hf_hub import upload_dataset_to_hub
-from cover_real.envs.real_env import RealRobotEnv
+from cover_real.envs.real_env import RealRobotEnv, build_safety_from_config
 from cover_real.robots import MockRobot, create_robot
 from cover_real.runtime.actor_runner import ActorRunner
 from cover_real.teleop import MockTeleop, create_teleop
@@ -90,6 +90,9 @@ class RobotSessionManager:
 
         self._discovered_cameras: list[dict[str, Any]] = []
         self._latest_state_deg: list[float] = [0.0] * PIPER_ACTION_DIM
+        self._latest_ee_pos: list[float] | None = None
+        self._last_ws_violation: str | None = None
+        self._watchdog_status: dict[str, Any] = {"ok": True, "reason": None}
         self._last_error: str | None = None
         self._last_event: str = "Initialized"
         self._rl_step: int = 0
@@ -271,12 +274,36 @@ class RobotSessionManager:
     def safe_reset(self) -> dict[str, Any]:
         return self._enqueue("safe_reset")
 
+    def _reset_duration(self) -> float:
+        return 0.0 if (self.mock or self.cfg.get("robot", {}).get("type") == "sim_piper") else 4.0
+
+    def _trigger_watchdog_stop(self, reason: str) -> None:
+        self._estop_event.set()
+        self._sim_batch_remaining = 0
+        self._sim_batch_target = 0
+        self._sim_batch_attempts_left = 0
+        if self._env is not None:
+            self._env.robot.emergency_stop()
+        if self._recorder is not None and self.state == "DEMO_RECORDING":
+            self._recorder.discard_episode()
+            self._append_demo_log(f"WATCHDOG 중단 및 녹화 폐기: {reason}")
+        if self._actor is not None and self._actor._active_ep is not None:
+            self._actor.finalize_episode("discarded")
+        with self._state_lock:
+            self._watchdog_status = {"ok": False, "reason": reason}
+        self._set_state("ESTOP", event=f"WATCHDOG STOP: {reason}", error=f"Watchdog triggered: {reason}")
+
     def estop(self) -> dict[str, Any]:
         self._estop_event.set()
-        return self._enqueue("estop")
+        env = self._env
+        if env is not None:
+            env.robot.emergency_stop()
+        res = self._enqueue("estop", timeout=5.0)
+        if not res.get("ok") and self.state != "ESTOP":
+            self._set_state("ESTOP", event="EMERGENCY STOP ACTIVATED")
+        return res
 
     def clear_estop(self) -> dict[str, Any]:
-        self._estop_event.clear()
         return self._enqueue("clear_estop")
 
     def hf_upload(self, repo_id: str, *, private: bool = False, token: str | None = None) -> dict[str, Any]:
@@ -337,21 +364,35 @@ class RobotSessionManager:
             limits = None
             if "joint_limits_min_deg" in self.cfg and "joint_limits_max_deg" in self.cfg:
                 limits = (np.array(self.cfg["joint_limits_min_deg"]), np.array(self.cfg["joint_limits_max_deg"]))
+            ws_bounds, watchdog_cfg = build_safety_from_config(self.cfg)
             env = RealRobotEnv(
                 robot=robot,
                 cameras=cams,
                 control_freq=float(self.cfg["control_freq"]),
                 max_step_delta_deg=self.cfg.get("max_step_delta_deg", 12.0),
                 joint_limits_deg=limits,
+                workspace_bounds=ws_bounds,
+                watchdog_cfg=watchdog_cfg,
             )
             env.connect()
             teleop.connect()
-            obs, info = env.safe_reset(open_gripper_first=True, move_to_init=not self.mock, duration=4.0)
+            self._estop_event.clear()
+            obs, info = env.safe_reset(
+                open_gripper_first=True,
+                move_to_init=not self.mock,
+                duration=self._reset_duration(),
+                cancel_event=self._estop_event,
+            )
             self._env = env
             self._teleop = teleop
             self._latest_state_deg = obs[STATE_KEY].numpy().tolist()
+            self._latest_ee_pos = info.get("ee_pos")
+            self._last_ws_violation = None
+            self._watchdog_status = {"ok": True, "reason": None}
             self._update_frames(info["raw_display"], force=True)
-            self._estop_event.clear()
+            if self._estop_event.is_set():
+                self._set_state("ESTOP", event="EMERGENCY STOP ACTIVATED")
+                return {"ok": False, "error": "Aborted by E-STOP during connect", "state": self.state}
             self._set_state("IDLE_READY", event="Hardware connected & ready", error=None)
             return {"ok": True, "state": self.state}
 
@@ -364,11 +405,12 @@ class RobotSessionManager:
             return {"ok": True, "state": self.state}
 
         if name == "estop":
+            self._estop_event.set()
             self._sim_batch_remaining = 0
             self._sim_batch_target = 0
             self._sim_batch_attempts_left = 0
             if self._env is not None:
-                self._env.robot.reset_filter()
+                self._env.robot.emergency_stop()
             if self._recorder is not None:
                 self._recorder.discard_episode()
             if self._actor is not None and self._actor._active_ep is not None:
@@ -380,8 +422,17 @@ class RobotSessionManager:
             if self.state != "ESTOP":
                 return {"ok": True, "state": self.state}
             if self._env is not None:
+                try:
+                    self._env.robot.resume_from_estop()
+                except Exception as e:
+                    self._estop_event.set()
+                    self._set_state("ESTOP", error=f"Failed to resume from E-STOP: {e}")
+                    return {"ok": False, "error": f"Failed to resume from E-STOP: {e}", "state": self.state}
+                self._estop_event.clear()
+                self._watchdog_status = {"ok": True, "reason": None}
                 self._set_state("IDLE_READY", event="E-STOP cleared", error=None)
             else:
+                self._estop_event.clear()
                 self._set_state("DISCONNECTED", event="E-STOP cleared", error=None)
             return {"ok": True, "state": self.state}
 
@@ -396,9 +447,19 @@ class RobotSessionManager:
                 return {"ok": False, "error": f"Stop active episode before resetting (state={self.state})"}
             prev = self.state
             self._set_state("RESETTING", event="Safe reset in progress...")
-            obs, info = self._env.safe_reset(open_gripper_first=True, move_to_init=not self.mock, duration=4.0)
+            obs, info = self._env.safe_reset(
+                open_gripper_first=True,
+                move_to_init=True,
+                duration=self._reset_duration(),
+                cancel_event=self._estop_event,
+            )
             self._latest_state_deg = obs[STATE_KEY].numpy().tolist()
+            self._latest_ee_pos = info.get("ee_pos")
+            self._last_ws_violation = None
             self._update_frames(info["raw_display"], force=True)
+            if self._estop_event.is_set():
+                self._set_state("ESTOP", event="EMERGENCY STOP ACTIVATED")
+                return {"ok": False, "error": "Safe reset aborted by E-STOP", "state": self.state}
             self._set_state("IDLE_READY", event=f"Safe reset completed (from {prev})")
             return {"ok": True, "state": self.state}
 
@@ -420,7 +481,26 @@ class RobotSessionManager:
         if name == "demo_start":
             if self.state not in ("IDLE_READY", "TELEOP_FREE"):
                 return {"ok": False, "error": f"Cannot start demo recording from {self.state}"}
+            healthy, reason = self._env.check_sensor_health()
+            if not healthy:
+                return {"ok": False, "error": f"Sensor watchdog blocked demo start: {reason}"}
             self._recorder.discard_episode()
+            reset_before_demo = bool(self.cfg.get("safety", {}).get("reset_before_demo_episode", True))
+            if reset_before_demo:
+                self._set_state("RESETTING", event="Moving to eval_init before demo recording...")
+                obs, info = self._env.safe_reset(
+                    open_gripper_first=True,
+                    move_to_init=True,
+                    duration=self._reset_duration(),
+                    cancel_event=self._estop_event,
+                )
+                self._latest_state_deg = obs[STATE_KEY].numpy().tolist()
+                self._latest_ee_pos = info.get("ee_pos")
+                self._last_ws_violation = None
+                self._update_frames(info["raw_display"], force=True)
+                if self._estop_event.is_set():
+                    self._set_state("ESTOP", event="EMERGENCY STOP ACTIVATED")
+                    return {"ok": False, "error": "Aborted by E-STOP during pre-episode reset", "state": self.state}
             if hasattr(self._teleop, "reset_reference"):
                 self._teleop.reset_reference()
             self._demo_step = 0
@@ -449,9 +529,19 @@ class RobotSessionManager:
                 ep_id = None
                 ev = "Demo too short (<2 steps), discarded"
                 self._append_demo_log(f"저장 취소: 스텝 부족 ({self._demo_step} steps < 2), 폐기됨")
-            obs, info = self._env.safe_reset(open_gripper_first=True, move_to_init=not self.mock, duration=4.0)
+            obs, info = self._env.safe_reset(
+                open_gripper_first=True,
+                move_to_init=True,
+                duration=self._reset_duration(),
+                cancel_event=self._estop_event,
+            )
             self._latest_state_deg = obs[STATE_KEY].numpy().tolist()
+            self._latest_ee_pos = info.get("ee_pos")
+            self._last_ws_violation = None
             self._update_frames(info["raw_display"], force=True)
+            if self._estop_event.is_set():
+                self._set_state("ESTOP", event="EMERGENCY STOP ACTIVATED")
+                return {"ok": False, "error": "Aborted by E-STOP during reset", "state": self.state}
             self._set_state("IDLE_READY", event=ev)
             return {"ok": True, "episode_id": ep_id, "num_saved_episodes": self._recorder.num_saved_episodes}
 
@@ -465,9 +555,19 @@ class RobotSessionManager:
             self._recorder.discard_episode()
             self._append_demo_log(f"녹화 폐기됨 ({discarded_steps} steps)")
             self._set_state("RESETTING", event="Discarded demo & resetting arm...")
-            obs, info = self._env.safe_reset(open_gripper_first=True, move_to_init=not self.mock, duration=4.0)
+            obs, info = self._env.safe_reset(
+                open_gripper_first=True,
+                move_to_init=True,
+                duration=self._reset_duration(),
+                cancel_event=self._estop_event,
+            )
             self._latest_state_deg = obs[STATE_KEY].numpy().tolist()
+            self._latest_ee_pos = info.get("ee_pos")
+            self._last_ws_violation = None
             self._update_frames(info["raw_display"], force=True)
+            if self._estop_event.is_set():
+                self._set_state("ESTOP", event="EMERGENCY STOP ACTIVATED")
+                return {"ok": False, "error": "Aborted by E-STOP during reset", "state": self.state}
             self._set_state("IDLE_READY", event="Discarded current demo episode")
             return {"ok": True, "state": self.state}
 
@@ -538,8 +638,28 @@ class RobotSessionManager:
                 return {"ok": False, "error": f"Cannot start RL rollout from {self.state}"}
             if self._actor is None:
                 return {"ok": False, "error": "Connect to RL Learner first."}
+            healthy, reason = self._env.check_sensor_health()
+            if not healthy:
+                return {"ok": False, "error": f"Sensor watchdog blocked start: {reason}"}
             rollout_kind = str(kw.get("rollout_kind", "train"))
-            started = self._actor.begin_episode(rollout_kind=rollout_kind, move_to_init=False)
+            reset_before_rl = bool(self.cfg.get("safety", {}).get("reset_before_rl_episode", True))
+            if reset_before_rl:
+                self._set_state("RESETTING", event="Moving to eval_init before RL episode...")
+            started = self._actor.begin_episode(
+                rollout_kind=rollout_kind,
+                move_to_init=reset_before_rl,
+                reset_duration=self._reset_duration(),
+                cancel_event=self._estop_event,
+            )
+            if self._estop_event.is_set():
+                if self._actor._active_ep is not None:
+                    self._actor.finalize_episode("discarded")
+                self._set_state("ESTOP", event="EMERGENCY STOP ACTIVATED")
+                return {"ok": False, "error": "Aborted by E-STOP during pre-episode reset", "state": self.state}
+            self._latest_state_deg = started["info"]["raw_state"].tolist()
+            self._latest_ee_pos = started["info"].get("ee_pos")
+            self._last_ws_violation = None
+            self._update_frames(started["info"]["raw_display"], force=True)
             self._rl_step = 0
             self._rl_max_steps = int(self.cfg.get("max_episode_steps", 450))
             self._rl_mode = started["episode_mode"]
@@ -571,9 +691,19 @@ class RobotSessionManager:
                         "steps": res["steps"],
                     }
                 )
-            obs, info = self._env.safe_reset(open_gripper_first=True, move_to_init=not self.mock, duration=4.0)
+            obs, info = self._env.safe_reset(
+                open_gripper_first=True,
+                move_to_init=True,
+                duration=self._reset_duration(),
+                cancel_event=self._estop_event,
+            )
             self._latest_state_deg = obs[STATE_KEY].numpy().tolist()
+            self._latest_ee_pos = info.get("ee_pos")
+            self._last_ws_violation = None
             self._update_frames(info["raw_display"], force=True)
+            if self._estop_event.is_set():
+                self._set_state("ESTOP", event="EMERGENCY STOP ACTIVATED")
+                return {"ok": False, "error": "Aborted by E-STOP during reset", "state": self.state}
             self._actor.sync_weights(allow_rpc_fallback=True)
             self._set_state("IDLE_READY", event=f"Episode judged '{outcome}' ({res.get('steps', 0)} steps)")
             return {"ok": True, "result": res, "state": self.state}
@@ -632,7 +762,7 @@ class RobotSessionManager:
                 self._sim_batch_target = 0
                 self._sim_batch_attempts_left = 0
                 if self._env is not None:
-                    self._env.robot.reset_filter()
+                    self._env.robot.emergency_stop()
                 if self._recorder is not None:
                     self._recorder.discard_episode()
                 if self._actor is not None and self._actor._active_ep is not None:
@@ -643,7 +773,11 @@ class RobotSessionManager:
                 if self._env is not None and self.state == "IDLE_READY":
                     obs, info = self._env.get_obs()
                     self._latest_state_deg = obs[STATE_KEY].numpy().tolist()
+                    self._latest_ee_pos = info.get("ee_pos")
                     self._update_frames(info["raw_display"])
+                    healthy, reason = self._env.check_sensor_health()
+                    with self._state_lock:
+                        self._watchdog_status = {"ok": healthy, "reason": reason}
                     now_m = time.monotonic()
                     if self._actor is not None and (now_m - last_idle_sync) >= 0.5:
                         self._actor.sync_weights(allow_rpc_fallback=True)
@@ -656,18 +790,20 @@ class RobotSessionManager:
                     act_deg = self._teleop.get_action(current_state=obs[STATE_KEY].numpy())
                     next_obs, next_info = self._env.step(act_deg, obs_at=t0 + dt)
                     self._latest_state_deg = next_obs[STATE_KEY].numpy().tolist()
+                    self._latest_ee_pos = next_info.get("ee_pos")
+                    self._last_ws_violation = next_info.get("workspace_violation")
                     self._update_frames(next_info["raw_display"])
+                    healthy, reason = self._env.check_sensor_health()
+                    if not healthy:
+                        self._trigger_watchdog_stop(reason or "sensor unhealthy")
+                        continue
 
                     if hasattr(self._teleop, "poll_event"):
                         ev = self._teleop.poll_event(recording=False)
                         if ev == "c":
-                            self._recorder.discard_episode()
-                            if hasattr(self._teleop, "reset_reference"):
-                                self._teleop.reset_reference()
-                            self._demo_step = 0
-                            next_id = self._recorder.num_saved_episodes
-                            self._append_demo_log(f"VR 녹화 시작: episode_{next_id:04d}.npz")
-                            self._set_state("DEMO_RECORDING", event=f"VR started demo #{next_id}")
+                            res = self._exec_cmd(_Command("demo_start"))
+                            if not res.get("ok") and res.get("error"):
+                                self._set_state(self.state, error=res["error"])
                     continue
 
                 if self._env is not None and self.state == "DEMO_RECORDING":
@@ -686,7 +822,15 @@ class RobotSessionManager:
                     )
                     self._demo_step += 1
                     self._latest_state_deg = next_obs[STATE_KEY].numpy().tolist()
+                    self._latest_ee_pos = next_info.get("ee_pos")
+                    self._last_ws_violation = next_info.get("workspace_violation")
                     self._update_frames(next_info["raw_display"])
+
+                    if not in_sim_batch:
+                        healthy, reason = self._env.check_sensor_health()
+                        if not healthy:
+                            self._trigger_watchdog_stop(reason or "sensor unhealthy")
+                            continue
 
                     if in_sim_batch:
                         max_demo_steps = int(self.cfg.get("max_episode_steps", 260))
@@ -733,7 +877,13 @@ class RobotSessionManager:
                     next_obs, next_info, step_cnt = self._actor.step_once(obs_at=t0 + dt)
                     self._rl_step = step_cnt
                     self._latest_state_deg = next_info["raw_state"].tolist()
+                    self._latest_ee_pos = next_info.get("ee_pos")
+                    self._last_ws_violation = next_info.get("workspace_violation")
                     self._update_frames(next_info["raw_display"])
+                    healthy, reason = self._env.check_sensor_health()
+                    if not healthy:
+                        self._trigger_watchdog_stop(reason or "sensor unhealthy")
+                        continue
                     if step_cnt >= self._rl_max_steps:
                         self._env.robot.reset_filter()
                         self._set_state("AWAITING_JUDGMENT", event=f"Reached max steps ({step_cnt}) — awaiting judgment")
@@ -742,6 +892,7 @@ class RobotSessionManager:
                 if self._env is not None and self.state in ("AWAITING_JUDGMENT", "ESTOP"):
                     obs, info = self._env.get_obs()
                     self._latest_state_deg = obs[STATE_KEY].numpy().tolist()
+                    self._latest_ee_pos = info.get("ee_pos")
                     self._update_frames(info["raw_display"])
                     time.sleep(0.05)
                     continue
@@ -758,6 +909,9 @@ class RobotSessionManager:
             last_error = self._last_error
             last_event = self._last_event
             joints = list(self._latest_state_deg)
+            ee_pos = list(self._latest_ee_pos) if self._latest_ee_pos is not None else None
+            ws_violation = self._last_ws_violation
+            watchdog = dict(self._watchdog_status)
             discovered = list(self._discovered_cameras)
             rl_step = self._rl_step
             rl_max = self._rl_max_steps
@@ -813,6 +967,9 @@ class RobotSessionManager:
             "last_error": last_error,
             "last_event": last_event,
             "joints_deg": [round(x, 2) for x in joints],
+            "ee_pos": [round(x, 3) for x in ee_pos] if ee_pos is not None else None,
+            "workspace_violation": ws_violation,
+            "watchdog": watchdog,
             "cameras_config": self.cfg.get("cameras", {}),
             "discovered_cameras": discovered,
             "health": {

@@ -125,7 +125,7 @@ class PiperRobot(BaseRobot):
 
     def __init__(
         self,
-        can_name: str = "can_slave",
+        can_name: str = "can_follower",
         init_move_speed_pct: int = 50,
         joints_init: list[float] | None = DEFAULT_JOINTS_INIT,
         eval_init: list[float] | None = EVAL_INIT_JOINT_DEG,
@@ -161,6 +161,11 @@ class PiperRobot(BaseRobot):
 
         self._piper = None
         self._connected = False
+        self._estopped = threading.Event()
+        self._can_lock = threading.Lock()
+        self._last_can_raw_ts: float | None = None
+        self._last_can_update_mono: float = 0.0
+        self._last_can_hz: float | None = None
         self._interp_thread: threading.Thread | None = None
         self._interp_stop = threading.Event()
         self._target_lock = threading.Lock()
@@ -185,6 +190,10 @@ class PiperRobot(BaseRobot):
         self._piper.SetSDKJointLimitParam("j4", -1.7977, 1.7977)
         self._piper.SetSDKJointLimitParam("j5", -1.4265, 1.4265)
         self._piper.SetSDKJointLimitParam("j6", -2.0071, 2.2166)
+
+        self._estopped.clear()
+        self._last_can_raw_ts = None
+        self._last_can_update_mono = time.monotonic()
 
         if self.joints_init is not None:
             self._move_to_init()
@@ -228,6 +237,9 @@ class PiperRobot(BaseRobot):
         self._piper.MotionCtrl_2(0x01, 0x01, 100, 0x00)
 
         while not self._interp_stop.is_set():
+            if self._estopped.is_set():
+                time.sleep(0.01)
+                continue
             t_start = time.perf_counter()
             with self._target_lock:
                 target = self._target_action
@@ -250,14 +262,31 @@ class PiperRobot(BaseRobot):
                     )
                     seg_seq = seq
                 cmd = stitcher.sample(t_start)
-                if cmd is not None:
-                    self._piper.JointCtrl(*[int(cmd[i] * 1000) for i in range(6)])
-                    grip = self._gripper_command(float(cmd[6]))
-                    self._piper.GripperCtrl(int(grip * 1000), 1000, 0x01, 0)
+                if cmd is not None and not self._estopped.is_set():
+                    with self._can_lock:
+                        if not self._estopped.is_set() and self._piper is not None:
+                            self._piper.JointCtrl(*[int(cmd[i] * 1000) for i in range(6)])
+                            grip = self._gripper_command(float(cmd[6]))
+                            self._piper.GripperCtrl(int(grip * 1000), 1000, 0x01, 0)
 
             sleep_time = dt - (time.perf_counter() - t_start)
             if sleep_time > 0:
                 time.sleep(sleep_time)
+
+    def _update_can_timestamp(self, jm_msg: Any) -> tuple[float | None, float | None]:
+        raw_ts = float(getattr(jm_msg, "time_stamp", 0.0) or 0.0)
+        hz_raw = getattr(jm_msg, "Hz", None)
+        hz = round(float(hz_raw), 1) if hz_raw is not None else self._last_can_hz
+        if hz is not None:
+            self._last_can_hz = hz
+        if raw_ts > 0.0:
+            now = time.monotonic()
+            if self._last_can_raw_ts is None or raw_ts != self._last_can_raw_ts:
+                self._last_can_raw_ts = raw_ts
+                self._last_can_update_mono = now
+            age_ms = round((now - self._last_can_update_mono) * 1000.0, 1)
+            return age_ms, hz
+        return None, hz
 
     def reset_filter(self) -> None:
         with self._target_lock:
@@ -269,37 +298,133 @@ class PiperRobot(BaseRobot):
             self._period_seeded = False
             self._reset_seq += 1
 
+    def emergency_stop(self) -> None:
+        """Immediately latch E-STOP, clear interpolator, and send CAN EmergencyStop(0x01)."""
+        self._estopped.set()
+        self.reset_filter()
+        acquired = self._can_lock.acquire(timeout=0.05)
+        try:
+            if self._piper is not None:
+                if hasattr(self._piper, "EmergencyStop"):
+                    self._piper.EmergencyStop(0x01)
+                elif hasattr(self._piper, "MotionCtrl_1"):
+                    self._piper.MotionCtrl_1(0x01, 0x00, 0x00)
+        finally:
+            if acquired:
+                self._can_lock.release()
+
+    def resume_from_estop(self) -> None:
+        """Clear hardware E-STOP (0x02), re-enable motors, and restore position mode."""
+        if self._piper is not None:
+            with self._can_lock:
+                if hasattr(self._piper, "EmergencyStop"):
+                    self._piper.EmergencyStop(0x02)
+                elif hasattr(self._piper, "MotionCtrl_1"):
+                    self._piper.MotionCtrl_1(0x02, 0x00, 0x00)
+            time.sleep(0.15)
+            if hasattr(self._piper, "EnableArm"):
+                with self._can_lock:
+                    self._piper.EnableArm(7)
+                if hasattr(self._piper, "GetArmLowSpdInfoMsgs"):
+                    self._wait_for_enable()
+            if hasattr(self._piper, "MotionCtrl_2"):
+                with self._can_lock:
+                    self._piper.MotionCtrl_2(0x01, 0x01, 100, 0x00)
+        self.reset_filter()
+        self._last_can_update_mono = time.monotonic()
+        self._estopped.clear()
+
+    def _wait_or_cancel(
+        self,
+        seconds: float,
+        cancel_event: threading.Event | None = None,
+        *,
+        target_joints_6: list[float] | None = None,
+        tol_deg: float = 1.5,
+        min_wait: float = 0.25,
+    ) -> bool:
+        """Sleep in 50 ms increments, aborting immediately on E-STOP or cancel_event.
+
+        Returns True if cancelled/estopped, False when completed or pose reached.
+        """
+        t_start = time.monotonic()
+        deadline = t_start + max(0.0, float(seconds))
+        while True:
+            if self._estopped.is_set() or (cancel_event is not None and cancel_event.is_set()):
+                return True
+            now = time.monotonic()
+            if now >= deadline:
+                return False
+            if (
+                target_joints_6 is not None
+                and (now - t_start) >= min_wait
+                and self._piper is not None
+                and hasattr(self._piper, "GetArmJointMsgs")
+            ):
+                try:
+                    cur6 = self.get_state()[:6]
+                    if float(np.max(np.abs(cur6 - np.asarray(target_joints_6, dtype=np.float32)))) <= tol_deg:
+                        return False
+                except Exception:
+                    pass
+            time.sleep(min(0.05, max(0.0, deadline - now)))
+
     def move_to_eval_pose(self, duration: float = 4.0) -> None:
         joints = self.eval_init if self.eval_init else self.joints_init
-        if joints is None or self._piper is None:
+        if joints is None or self._piper is None or self._estopped.is_set():
             return
         self.reset_filter()
         time.sleep(0.05)
-        self._piper.MotionCtrl_2(0x01, 0x01, 30, 0x00)
-        self._piper.JointCtrl(*[int(j * 1000) for j in joints[:6]])
-        self._piper.GripperCtrl(int(self.idle_gripper_deg * 1000), 1000, 0x01, 0)
-        time.sleep(duration)
-        self._piper.MotionCtrl_2(0x01, 0x01, 100, 0x00)
-
-    def safe_reset_pose(self, open_gripper_first: bool = True, duration: float = 4.0) -> None:
-        """Open gripper before returning arm joints to eval_init so held objects are released cleanly."""
-        if self._piper is None:
-            return
-        self.reset_filter()
-        time.sleep(0.05)
-        self._piper.MotionCtrl_2(0x01, 0x01, 30, 0x00)
-        if open_gripper_first:
-            self._piper.GripperCtrl(int(self.idle_gripper_deg * 1000), 1000, 0x01, 0)
-            time.sleep(0.35)
-        joints = self.eval_init if self.eval_init else self.joints_init
-        if joints is not None:
+        with self._can_lock:
+            if self._estopped.is_set():
+                return
+            self._piper.MotionCtrl_2(0x01, 0x01, 30, 0x00)
             self._piper.JointCtrl(*[int(j * 1000) for j in joints[:6]])
             self._piper.GripperCtrl(int(self.idle_gripper_deg * 1000), 1000, 0x01, 0)
-            time.sleep(duration)
-        self._piper.MotionCtrl_2(0x01, 0x01, 100, 0x00)
+        cancelled = self._wait_or_cancel(duration, target_joints_6=joints[:6])
+        if not cancelled and self._piper is not None and not self._estopped.is_set():
+            with self._can_lock:
+                self._piper.MotionCtrl_2(0x01, 0x01, 100, 0x00)
+
+    def safe_reset_pose(
+        self,
+        open_gripper_first: bool = True,
+        duration: float = 4.0,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
+        """Open gripper before returning arm joints to eval_init so held objects are released cleanly."""
+        if self._piper is None or self._estopped.is_set() or (cancel_event is not None and cancel_event.is_set()):
+            return
+        self.reset_filter()
+        time.sleep(0.05)
+        if self._estopped.is_set() or (cancel_event is not None and cancel_event.is_set()):
+            return
+        with self._can_lock:
+            self._piper.MotionCtrl_2(0x01, 0x01, 30, 0x00)
+        if open_gripper_first:
+            with self._can_lock:
+                if self._estopped.is_set() or (cancel_event is not None and cancel_event.is_set()):
+                    return
+                self._piper.GripperCtrl(int(self.idle_gripper_deg * 1000), 1000, 0x01, 0)
+            if self._wait_or_cancel(0.35, cancel_event):
+                return
+        joints = self.eval_init if self.eval_init else self.joints_init
+        if joints is not None:
+            with self._can_lock:
+                if self._estopped.is_set() or (cancel_event is not None and cancel_event.is_set()):
+                    return
+                self._piper.JointCtrl(*[int(j * 1000) for j in joints[:6]])
+                self._piper.GripperCtrl(int(self.idle_gripper_deg * 1000), 1000, 0x01, 0)
+            if self._wait_or_cancel(duration, cancel_event, target_joints_6=joints[:6]):
+                return
+        if not self._estopped.is_set() and (cancel_event is None or not cancel_event.is_set()):
+            with self._can_lock:
+                self._piper.MotionCtrl_2(0x01, 0x01, 100, 0x00)
 
     def get_state(self) -> np.ndarray:
-        jm = self._piper.GetArmJointMsgs().joint_state
+        jm_msg = self._piper.GetArmJointMsgs()
+        self._update_can_timestamp(jm_msg)
+        jm = jm_msg.joint_state
         gm = self._piper.GetArmGripperMsgs().gripper_state
         return np.array(
             [
@@ -315,6 +440,8 @@ class PiperRobot(BaseRobot):
         )
 
     def send_action(self, action: np.ndarray, next_action: np.ndarray | None = None) -> None:
+        if self._estopped.is_set():
+            return
         action = np.asarray(action, dtype=np.float32)
         if self.use_interpolation and self._interp_thread is not None:
             with self._target_lock:
@@ -335,10 +462,13 @@ class PiperRobot(BaseRobot):
                 self._target_time = now
                 self._target_seq += 1
         else:
-            self._piper.MotionCtrl_2(0x01, 0x01, 100, 0x00)
-            self._piper.JointCtrl(*[int(action[i] * 1000) for i in range(6)])
-            grip = self._gripper_command(float(action[6]))
-            self._piper.GripperCtrl(int(grip * 1000), 1000, 0x01, 0)
+            with self._can_lock:
+                if self._estopped.is_set() or self._piper is None:
+                    return
+                self._piper.MotionCtrl_2(0x01, 0x01, 100, 0x00)
+                self._piper.JointCtrl(*[int(action[i] * 1000) for i in range(6)])
+                grip = self._gripper_command(float(action[6]))
+                self._piper.GripperCtrl(int(grip * 1000), 1000, 0x01, 0)
 
     def disconnect(self) -> None:
         if self._piper is None:
@@ -348,13 +478,15 @@ class PiperRobot(BaseRobot):
             self._interp_thread.join(timeout=1.0)
             self._interp_thread = None
         try:
-            if self.return_to_init_on_disconnect and self.joints_init is not None:
-                self._piper.MotionCtrl_2(0x01, 0x01, self.init_move_speed_pct, 0x00)
-                self._piper.JointCtrl(*[int(j * 1000) for j in self.joints_init[:6]])
-                self._piper.GripperCtrl(0, 1000, 0x01, 0)
-                time.sleep(4.0)
+            if not self._estopped.is_set() and self.return_to_init_on_disconnect and self.joints_init is not None:
+                with self._can_lock:
+                    self._piper.MotionCtrl_2(0x01, 0x01, self.init_move_speed_pct, 0x00)
+                    self._piper.JointCtrl(*[int(j * 1000) for j in self.joints_init[:6]])
+                    self._piper.GripperCtrl(0, 1000, 0x01, 0)
+                self._wait_or_cancel(4.0, target_joints_6=self.joints_init[:6])
             if self.disable_on_disconnect:
-                self._piper.DisableArm(7)
+                with self._can_lock:
+                    self._piper.DisableArm(7)
             self._piper.DisconnectPort()
         except Exception as e:
             print(f"Error disconnecting PiperRobot: {e}")
@@ -365,11 +497,62 @@ class PiperRobot(BaseRobot):
         return self._connected
 
     def get_health(self) -> dict[str, Any]:
+        sdk_connected = True
+        can_age_ms = (
+            round((time.monotonic() - self._last_can_update_mono) * 1000.0, 1)
+            if self._last_can_raw_ts is not None
+            else None
+        )
+        can_hz = self._last_can_hz
+        driver_faults: list[str] = []
+
+        if self._piper is not None:
+            if hasattr(self._piper, "get_connect_status"):
+                try:
+                    sdk_connected = bool(self._piper.get_connect_status())
+                except Exception:
+                    sdk_connected = False
+            if hasattr(self._piper, "GetArmJointMsgs"):
+                try:
+                    age_tmp, hz_tmp = self._update_can_timestamp(self._piper.GetArmJointMsgs())
+                    if age_tmp is not None:
+                        can_age_ms = age_tmp
+                    if hz_tmp is not None:
+                        can_hz = hz_tmp
+                except Exception:
+                    pass
+            if hasattr(self._piper, "GetArmLowSpdInfoMsgs"):
+                try:
+                    low = self._piper.GetArmLowSpdInfoMsgs()
+                    fault_flags = (
+                        "collision_status",
+                        "stall_status",
+                        "driver_overcurrent",
+                        "driver_overheating",
+                        "motor_overheating",
+                        "driver_error_status",
+                        "voltage_too_low",
+                    )
+                    for i in range(1, 7):
+                        motor = getattr(low, f"motor_{i}", None)
+                        foc = getattr(motor, "foc_status", None) if motor is not None else None
+                        if foc is None:
+                            continue
+                        for flag in fault_flags:
+                            if getattr(foc, flag, False):
+                                driver_faults.append(f"motor_{i}.{flag}")
+                except Exception:
+                    pass
+
         return {
-            "connected": self._connected,
+            "connected": bool(self._connected and sdk_connected),
             "type": "piper",
             "can_name": self.can_name,
             "action_dim": self.ACTION_DIM,
             "gripper_mode": self.gripper_mode,
             "use_interpolation": self.use_interpolation,
+            "estopped": self._estopped.is_set(),
+            "can_age_ms": can_age_ms,
+            "can_hz": can_hz,
+            "driver_faults": driver_faults,
         }

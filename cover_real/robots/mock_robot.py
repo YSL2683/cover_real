@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 from typing import Any
 import numpy as np
 
@@ -20,9 +21,13 @@ class MockRobot(BaseRobot):
         self._state = self._init_state.copy()
         self._connected = False
         self.reset_count = 0
+        self.estopped = False
+        self.estop_count = 0
+        self.resume_count = 0
 
     def connect(self) -> None:
         self._connected = True
+        self.estopped = False
 
     def disconnect(self) -> None:
         self._connected = False
@@ -31,18 +36,37 @@ class MockRobot(BaseRobot):
         return self._state.copy()
 
     def send_action(self, action: np.ndarray, next_action: np.ndarray | None = None) -> None:
+        if self.estopped:
+            return
         self._state = np.asarray(action, dtype=np.float32).reshape(self.ACTION_DIM).copy()
 
     def reset_filter(self) -> None:
         self.reset_count += 1
+
+    def emergency_stop(self) -> None:
+        self.estopped = True
+        self.estop_count += 1
+        self.reset_filter()
+
+    def resume_from_estop(self) -> None:
+        self.estopped = False
+        self.resume_count += 1
+        self.reset_filter()
 
     def move_to_eval_pose(self, duration: float = 0.0) -> None:
         del duration
         self.reset_filter()
         self._state = self._init_state.copy()
 
-    def safe_reset_pose(self, open_gripper_first: bool = True, duration: float = 0.0) -> None:
+    def safe_reset_pose(
+        self,
+        open_gripper_first: bool = True,
+        duration: float = 0.0,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
         del duration
+        if self.estopped or (cancel_event is not None and cancel_event.is_set()):
+            return
         if open_gripper_first:
             self._state[-1] = self.IDLE_GRIPPER_DEG
         self.move_to_eval_pose(duration=0.0)
@@ -55,4 +79,5 @@ class MockRobot(BaseRobot):
             "connected": self._connected,
             "type": "mock",
             "action_dim": self.ACTION_DIM,
+            "estopped": self.estopped,
         }

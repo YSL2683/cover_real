@@ -430,15 +430,24 @@ class MuJoCoBoxCubeWorld:
             return np.array([math.degrees(float(self._ik_data.qpos[adr])) for adr in q_idx], dtype=np.float32)
 
     def _try_gl_render(self, camera_name: str, width: int, height: int) -> np.ndarray | None:
-        if self._gl_backend_mode == "software":
+        global _GLOBAL_GL_FAILED
+        if self._gl_backend_mode == "software" or _GLOBAL_GL_FAILED:
+            self._gl_backend_mode = "software"
             return None
         key = (int(height), int(width))
         if key not in self._renderers:
+            if (
+                threading.current_thread() is not threading.main_thread()
+                and os.environ.get("MUJOCO_GL", "").lower() not in ("egl", "osmesa")
+            ):
+                self._gl_backend_mode = "software"
+                return None
             try:
                 renderer = mujoco.Renderer(self.model, height=int(height), width=int(width))
                 self._renderers[key] = renderer
                 self._gl_backend_mode = f"mujoco_gl({os.environ.get('MUJOCO_GL', 'default')})"
             except Exception:
+                _GLOBAL_GL_FAILED = True
                 self._gl_backend_mode = "software"
                 return None
 
@@ -592,6 +601,7 @@ class MuJoCoBoxCubeWorld:
             self._renderers.clear()
 
 
+_GLOBAL_GL_FAILED: bool = False
 _SIM_WORLDS_LOCK = threading.Lock()
 _SIM_WORLDS: dict[str, MuJoCoBoxCubeWorld] = {}
 

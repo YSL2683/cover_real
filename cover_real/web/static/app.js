@@ -332,12 +332,30 @@ async function pollState() {
       );
       document.getElementById("btn-clear-estop").classList.toggle("hidden", r.state !== "ESTOP");
 
-      setWd("wd-robot", r.health.robot && r.health.robot.connected);
+      const wdCfg = (data.config && data.config.safety && data.config.safety.watchdog) || {};
+      const maxCamAge = Number(wdCfg.max_camera_age_ms || 500);
+      const maxCanAge = Number(wdCfg.max_can_age_ms || 500);
+      const rb = r.health.robot || {};
+      const rbHealthy =
+        Boolean(rb.connected) &&
+        !rb.estopped &&
+        !(rb.driver_faults && rb.driver_faults.length > 0) &&
+        (rb.can_age_ms == null || Number(rb.can_age_ms) <= maxCanAge);
+      setWd("wd-robot", rbHealthy);
       const mCam = r.health.cameras && r.health.cameras.main;
       const wCam = r.health.cameras && r.health.cameras.wrist;
-      setWd("wd-main-cam", mCam && mCam.connected);
-      setWd("wd-wrist-cam", wCam && wCam.connected);
+      setWd("wd-main-cam", mCam && mCam.connected && (mCam.frame_age_ms == null || Number(mCam.frame_age_ms) <= maxCamAge));
+      setWd("wd-wrist-cam", wCam && wCam.connected && (wCam.frame_age_ms == null || Number(wCam.frame_age_ms) <= maxCamAge));
       setWd("wd-vr", r.health.teleop && r.health.teleop.connected);
+
+      const eeEl = document.getElementById("ee-safety-line");
+      if (eeEl) {
+        const eeTxt = r.ee_pos ? `[${r.ee_pos.map((v) => v.toFixed(3)).join(", ")}]m` : "-";
+        const wdObj = r.watchdog || { ok: true };
+        const wdTxt = wdObj.ok ? "OK" : `ALERT (${wdObj.reason || "fault"})`;
+        const wsTxt = r.workspace_violation ? ` | Clamp: ${r.workspace_violation}` : "";
+        eeEl.textContent = `EE: ${eeTxt} | Watchdog: ${wdTxt}${wsTxt}`;
+      }
 
       document.getElementById("main-cam-meta").textContent = mCam && mCam.frame_age_ms != null ? `${mCam.frame_age_ms}ms` : "-";
       document.getElementById("wrist-cam-meta").textContent = wCam && wCam.frame_age_ms != null ? `${wCam.frame_age_ms}ms` : "-";

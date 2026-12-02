@@ -31,7 +31,7 @@ from cover_real.cameras import MockCamera, create_camera
 from cover_real.config_loader import load_yaml_config
 from cover_real.constants import MAIN_CAM_KEY, PIPER_ACTION_DIM, STATE_KEY, WRIST_CAM_KEY
 from cover_real.data.episode_dataset import EpisodeRecorder
-from cover_real.envs.real_env import RealRobotEnv
+from cover_real.envs.real_env import RealRobotEnv, build_safety_from_config
 from cover_real.robots import MockRobot, create_robot
 from cover_real.runtime.operator_ui import KeyListener
 from cover_real.teleop import MockTeleop, create_teleop
@@ -62,6 +62,8 @@ def main():
     limits = None
     if "joint_limits_min_deg" in cfg and "joint_limits_max_deg" in cfg:
         limits = (np.array(cfg["joint_limits_min_deg"]), np.array(cfg["joint_limits_max_deg"]))
+    ws_bounds, watchdog_cfg = build_safety_from_config(cfg)
+    reset_before_demo = bool(cfg.get("safety", {}).get("reset_before_demo_episode", True))
 
     env = RealRobotEnv(
         robot=robot,
@@ -69,6 +71,8 @@ def main():
         control_freq=fps,
         max_step_delta_deg=cfg.get("max_step_delta_deg", 12.0),
         joint_limits_deg=limits,
+        workspace_bounds=ws_bounds,
+        watchdog_cfg=watchdog_cfg,
     )
 
     dataset_dir = Path(args.dataset_dir or (REPO_ROOT / "data" / cfg["task_name"]))
@@ -106,10 +110,17 @@ def main():
                 print("\n[Recorder] Quit requested.")
                 break
             if k == "c" and not recording:
+                healthy, reason = env.check_sensor_health()
+                if not healthy:
+                    print(f"! Sensor watchdog blocked recording start: {reason}")
+                    continue
                 recorder.discard_episode()
+                if reset_before_demo:
+                    obs, info = env.safe_reset(open_gripper_first=True, move_to_init=True, duration=0.0 if args.mock else 4.0)
+                else:
+                    obs, info = env.get_obs()
                 if hasattr(teleop, "reset_reference"):
                     teleop.reset_reference()
-                obs, info = env.get_obs()
                 recording = True
                 step = 0
                 print(f">>> Recording episode #{recorder.num_saved_episodes}...")
@@ -135,6 +146,13 @@ def main():
             if recording:
                 act_deg = teleop.get_action(current_state=obs[STATE_KEY].numpy())
                 next_obs, next_info = env.step(act_deg, obs_at=t0 + dt)
+                healthy, reason = env.check_sensor_health()
+                if not healthy:
+                    env.robot.emergency_stop()
+                    recorder.discard_episode()
+                    recording = False
+                    print(f"\n! WATCHDOG STOP during recording: {reason}. Episode discarded.")
+                    break
                 recorder.add_step(
                     state=obs[STATE_KEY].numpy(),
                     main_img=info["uint8_images"][MAIN_CAM_KEY],

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 import torch
 from torch import nn
 
@@ -73,11 +74,13 @@ class ResidualEnvWrapper:
         open_gripper_first: bool = True,
         move_to_init: bool = True,
         duration: float = 4.0,
+        cancel_event: threading.Event | None = None,
     ) -> tuple[dict[str, torch.Tensor], dict]:
         raw_obs, info = self.env.safe_reset(
             open_gripper_first=open_gripper_first,
             move_to_init=move_to_init,
             duration=duration,
+            cancel_event=cancel_event,
         )
         self.base_policy.reset()
         base_naction = self._infer_base_naction(raw_obs)

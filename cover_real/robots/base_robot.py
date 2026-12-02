@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 from abc import ABC, abstractmethod
 from typing import Any
 import numpy as np
@@ -31,12 +32,25 @@ class BaseRobot(ABC):
     def reset_filter(self) -> None:
         pass
 
+    def emergency_stop(self) -> None:
+        """Immediately halt robot motion and block further commands until resumed."""
+        self.reset_filter()
+
+    def resume_from_estop(self) -> None:
+        """Recover robot from hardware E-STOP back into position control."""
+        pass
+
     def move_to_eval_pose(self, duration: float = 4.0) -> None:
         pass
 
-    def safe_reset_pose(self, open_gripper_first: bool = True, duration: float = 4.0) -> None:
+    def safe_reset_pose(
+        self,
+        open_gripper_first: bool = True,
+        duration: float = 4.0,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
         """Return arm safely to eval_init (opening gripper first if supported)."""
-        del open_gripper_first
+        del open_gripper_first, cancel_event
         self.move_to_eval_pose(duration=duration)
 
     @abstractmethod

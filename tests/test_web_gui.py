@@ -315,3 +315,122 @@ def test_compute_manager_custom_paths_and_artifact_discovery(tmp_path: Path, mon
         assert rl_cmd[rl_cmd.index("--work-dir") + 1] == str(tmp_path / "outputs" / "run_2")
     finally:
         cm.shutdown()
+
+
+def test_web_gui_safety_estop_pre_reset_and_watchdog(tmp_path: Path):
+    cfg = load_yaml_config(Path("configs/piper_pico_vr.yaml"))
+    cfg["task_name"] = "web_safety_test"
+    cfg["control_freq"] = 100.0
+    cfg["safety"]["watchdog"] = {
+        "enabled": True,
+        "max_camera_age_ms": 60.0,
+        "max_can_age_ms": 500.0,
+        "check_driver_faults": True,
+    }
+    cfg["agent"] = {
+        "actor_lr": 1e-3,
+        "critic_lr": 1e-3,
+        "vit": {"depth": 1, "embed_dim": 32, "num_heads": 4},
+        "critic": {"hidden_dim": 64, "spatial_emb": 64, "num_q": 4, "num_layers": 1},
+        "actor": {"feature_dim": 32, "hidden_dim": 64, "num_layers": 1, "action_scale": 0.1},
+    }
+    cfg["algo"]["batch_size"] = 4
+    cfg["algo"]["learning_starts"] = 4
+    cfg["algo"]["critic_warmup_steps"] = 2
+
+    data_dir = tmp_path / "data" / "web_safety_test"
+    rec = EpisodeRecorder(data_dir, robot_type="piper", fps=30.0, state_dim=PIPER_ACTION_DIM, action_dim=PIPER_ACTION_DIM)
+    for _ in range(2):
+        for t in range(4):
+            rec.add_step(
+                state=np.full(PIPER_ACTION_DIM, float(t), dtype=np.float32),
+                main_img=np.full((3, *IMAGE_SIZE), 50, dtype=np.uint8),
+                wrist_img=np.full((3, *IMAGE_SIZE), 80, dtype=np.uint8),
+                action=np.full(PIPER_ACTION_DIM, float(t + 0.5), dtype=np.float32),
+            )
+        rec.save_episode()
+
+    ds = EpisodeDataset(data_dir, n_obs_steps=2, action_horizon=8)
+    bc_ckpt = tmp_path / "checkpoints" / "web_safety_test" / "bc_policy.pt"
+    bc_cfg = DiffusionConfig(
+        state_dim=PIPER_ACTION_DIM,
+        action_dim=PIPER_ACTION_DIM,
+        n_obs_steps=2,
+        horizon=8,
+        n_action_steps=4,
+        down_dims=(32, 64),
+        diffusion_step_embed_dim=32,
+        spatial_softmax_num_keypoints=8,
+        num_train_timesteps=10,
+        num_inference_steps=2,
+        noise_scheduler_type="DDIM",
+        pretrained_backbone_weights=None,
+    )
+    save_policy(DiffusionPolicy(bc_cfg, ds.stats), bc_ckpt)
+
+    ep_srv = EpisodeServer(host="127.0.0.1", port=0, broadcast_port=0)
+    agent_cfg = QAgentConfig(
+        device="cpu",
+        vit=VitEncoderConfig(depth=1, embed_dim=32, num_heads=4),
+        critic=CriticConfig(hidden_dim=64, spatial_emb=64, num_q=4, num_layers=1),
+        actor=ActorConfig(feature_dim=32, hidden_dim=64, num_layers=1, action_scale=0.1),
+    )
+    algo_cfg = RLAlgoConfig(batch_size=4, learning_starts=4, critic_warmup_steps=2, moving_avg_window=4)
+    _learner = LearnerEngine(
+        dataset_dir=data_dir,
+        bc_ckpt_path=bc_ckpt,
+        agent_cfg=agent_cfg,
+        algo_cfg=algo_cfg,
+        server=ep_srv,
+        work_dir=tmp_path / "outputs" / "web_safety_test",
+        embed_fn=_mock_dino_embed,
+    )
+    ep_srv.start()
+    l_host, l_port = ep_srv.address
+    cfg["ipc"]["host"] = l_host
+    cfg["ipc"]["port"] = l_port
+    cfg["ipc"]["broadcast_port"] = ep_srv.broadcast_port
+
+    rm = RobotSessionManager(repo_root=tmp_path, cfg=cfg, mock=True, learner_host=l_host, device="cpu")
+    try:
+        assert rm.connect()["ok"] is True
+
+        # 1) Pre-episode reset before demo recording
+        rm._env.robot._state[:] = 35.0
+        resets_before = rm._env.robot.reset_count
+        assert rm.demo_start()["state"] == "DEMO_RECORDING"
+        assert rm._env.robot.reset_count > resets_before
+        assert np.max(np.abs(rm._recorder._buffer[0]["state"][:6] if rm._recorder._buffer else rm._env.robot._state[:6])) < 15.0
+        assert rm.demo_discard()["state"] == "IDLE_READY"
+
+        # 2) Hardware E-STOP & Resume counters
+        rm.estop()
+        assert rm.state == "ESTOP"
+        assert rm._env.robot.estop_count >= 1
+        assert rm.clear_estop()["state"] == "IDLE_READY"
+        assert rm._env.robot.resume_count >= 1
+
+        # 3) Pre-episode reset before RL start + live stale camera watchdog auto-ESTOP
+        assert rm.rl_connect_learner(host=l_host, port=l_port)["ok"] is True
+        rm._env.robot._state[:] = 25.0
+        resets_before_rl = rm._env.robot.reset_count
+        assert rm.rl_start_episode("train")["state"] == "RL_RUNNING"
+        assert rm._env.robot.reset_count > resets_before_rl
+
+        # Simulate frozen USB camera frame (get_image returns stale frame without refreshing last_frame_ts)
+        main_cam = rm._env.cameras["main"]
+        frozen_img = np.zeros((main_cam.height, main_cam.width, 3), dtype=np.uint8)
+        main_cam.last_frame_ts = time.monotonic() - 1.0
+        main_cam.get_image = lambda: frozen_img
+
+        deadline = time.time() + 2.0
+        while rm.state != "ESTOP" and time.time() < deadline:
+            time.sleep(0.02)
+        assert rm.state == "ESTOP"
+        assert rm._actor._active_ep is None
+        st = rm.get_state()
+        assert st["watchdog"]["ok"] is False
+        assert "Camera 'main'" in (st["watchdog"]["reason"] or "")
+    finally:
+        rm.shutdown()
+        ep_srv.stop()
