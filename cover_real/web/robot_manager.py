@@ -15,7 +15,14 @@ import numpy as np
 
 from cover_real.cameras import MockCamera, create_camera, discover_v4l2_cameras
 from cover_real.config_loader import build_rl_configs
-from cover_real.constants import MAIN_CAM_KEY, PIPER_ACTION_DIM, STATE_KEY, WRIST_CAM_KEY
+from cover_real.constants import (
+    DINO_CROP_SIZE,
+    IMAGE_SIZE,
+    MAIN_CAM_KEY,
+    PIPER_ACTION_DIM,
+    STATE_KEY,
+    WRIST_CAM_KEY,
+)
 from cover_real.data.episode_dataset import EpisodeRecorder
 from cover_real.data.hf_hub import upload_dataset_to_hub
 from cover_real.envs.real_env import RealRobotEnv, build_safety_from_config
@@ -35,8 +42,44 @@ VALID_ROBOT_STATES = (
 )
 
 
-def _encode_rgb_jpeg(rgb: np.ndarray, quality: int = 75) -> bytes:
+def _draw_crop_guides(bgr: np.ndarray, cam_label: str | None = None) -> np.ndarray:
+    """Overlay display-only Dataset (128x128) and Policy/LaNE (112x112) crop boxes on BGR frame."""
+    h, w = bgr.shape[:2]
+    side = min(h, w)
+    # Guide 1 (Green): centered square -> Dataset 128x128 & RL ViT 84x84
+    gx0 = (w - side) // 2
+    gy0 = (h - side) // 2
+    gx1 = min(w - 1, gx0 + side)
+    gy1 = min(h - 1, gy0 + side)
+
+    # Guide 2 (Yellow): inner 112/128 center crop -> Diffusion & LaNE DINOv2 112x112
+    inner = max(1, int(round(side * (DINO_CROP_SIZE / IMAGE_SIZE[0]))))
+    yx0 = (w - inner) // 2
+    yy0 = (h - inner) // 2
+    yx1 = min(w - 1, yx0 + inner)
+    yy1 = min(h - 1, yy0 + inner)
+
+    thickness = 2 if side >= 400 else 1
+    font_scale = 0.65 if side >= 400 else 0.4
+    text_y = 26 if side >= 400 else 16
+
+    cv2.rectangle(bgr, (gx0, gy0), (gx1, gy1), (0, 255, 0), thickness)
+    cv2.rectangle(bgr, (yx0, yy0), (yx1, yy1), (0, 255, 255), thickness)
+    tag = f"{cam_label} (G:{IMAGE_SIZE[0]} Y:{DINO_CROP_SIZE})" if cam_label else f"G:{IMAGE_SIZE[0]} Y:{DINO_CROP_SIZE}"
+    cv2.putText(bgr, tag, (10, text_y), cv2.FONT_HERSHEY_SIMPLEX, font_scale, (0, 255, 0), thickness)
+    return bgr
+
+
+def _encode_rgb_jpeg(
+    rgb: np.ndarray,
+    quality: int = 75,
+    *,
+    draw_crop_guides: bool = False,
+    cam_label: str | None = None,
+) -> bytes:
     bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    if draw_crop_guides:
+        _draw_crop_guides(bgr, cam_label=cam_label)
     ok, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
     return buf.tobytes() if ok else b""
 
@@ -242,7 +285,7 @@ class RobotSessionManager:
         encoded = {}
         for k in ("main", "wrist"):
             if k in raw_display:
-                encoded[k] = _encode_rgb_jpeg(raw_display[k])
+                encoded[k] = _encode_rgb_jpeg(raw_display[k], draw_crop_guides=True, cam_label=k)
         if encoded:
             with self._frame_cond:
                 self._latest_jpegs.update(encoded)

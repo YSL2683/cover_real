@@ -89,6 +89,16 @@ body {
   border-radius: 6px;
   display: block;
 }
+.cam-guide-legend {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.guide-green { color: #4ade80; }
+.guide-yellow { color: #facc15; }
 .joints-grid {
   display: grid;
   grid-template-columns: repeat(4, 1fr);

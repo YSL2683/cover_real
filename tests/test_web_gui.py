@@ -6,6 +6,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+import cv2
 import numpy as np
 import pytest
 import torch
@@ -18,6 +19,7 @@ from cover_real.rl.config import ActorConfig, CriticConfig, QAgentConfig, RLAlgo
 from cover_real.runtime.ipc import EpisodeServer
 from cover_real.runtime.learner_engine import LearnerEngine
 from cover_real.web import ComputeJobManager, RobotSessionManager, WebGuiServer
+from cover_real.web.robot_manager import _encode_rgb_jpeg
 
 
 def _http_json(url: str, method: str = "GET", payload: dict | None = None) -> tuple[int, dict]:
@@ -466,3 +468,36 @@ def test_web_gui_safety_estop_pre_reset_and_watchdog(tmp_path: Path):
     finally:
         rm.shutdown()
         ep_srv.stop()
+
+
+def test_web_gui_crop_guide_overlay_geometry_and_immutability():
+    cases = [
+        # (H, W, green_xs, yellow_xs)
+        (480, 640, (80, 560), (110, 530)),
+        (240, 320, (40, 280), (55, 265)),
+    ]
+    for h, w, green_xs, yellow_xs in cases:
+        rgb = np.full((h, w, 3), 20, dtype=np.uint8)
+        orig = rgb.copy()
+
+        jpg = _encode_rgb_jpeg(rgb, quality=95, draw_crop_guides=True, cam_label="main")
+        assert len(jpg) > 0
+        # Caller RGB image must never be mutated in-place.
+        assert np.array_equal(rgb, orig)
+
+        bgr = cv2.imdecode(np.frombuffer(jpg, dtype=np.uint8), cv2.IMREAD_COLOR)
+        assert bgr is not None and bgr.shape == (h, w, 3)
+
+        ym = h // 2
+        for x in green_xs:
+            b, g, r = (int(v) for v in bgr[ym, x])
+            assert g > r + 80 and g > b + 80, f"Expected green border at {(ym, x)}, got BGR={(b, g, r)}"
+        for x in yellow_xs:
+            b, g, r = (int(v) for v in bgr[ym, x])
+            assert r > b + 80 and g > b + 80, f"Expected yellow border at {(ym, x)}, got BGR={(b, g, r)}"
+        assert int(np.max(bgr[ym, 10])) < 50
+
+        jpg_plain = _encode_rgb_jpeg(rgb, quality=95, draw_crop_guides=False)
+        bgr_plain = cv2.imdecode(np.frombuffer(jpg_plain, dtype=np.uint8), cv2.IMREAD_COLOR)
+        assert bgr_plain is not None
+        assert int(np.max(bgr_plain[ym, green_xs[0]])) < 50
