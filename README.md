@@ -298,7 +298,7 @@ docker compose --profile server-web down
 
 ## 7. 보조 실행 방법 & `scripts/` CLI 레퍼런스
 
-Web GUI 대신 특정 단계만 Docker CLI, 개별 Python/Shell 스크립트(`scripts/`), 또는 로컬 Conda 환경에서 직접 실행할 수 있습니다. (Web GUI의 학습/Learner 버튼도 내부적으로 `scripts/`의 해당 스크립트를 실행합니다.)
+`scripts/can_setup.sh`(호스트 CAN 활성화)를 제외한 모든 Python 스크립트는 양쪽 PC의 CUDA·PyTorch·SDK 버전을 동일하게 유지하기 위해 **Docker 컨테이너(`web-robot` / `web-server`) 내부 실행을 권장**합니다. (Web GUI의 학습·Learner 버튼도 컨테이너 내부에서 `scripts/`의 해당 스크립트를 실행합니다.)
 
 ```bash
 # [Server PC Docker CLI] 단계별 단독 실행
@@ -309,37 +309,46 @@ docker compose --profile learner up --build
 # [Robot PC Docker CLI] 터미널 단축키 기반 단독 Actor 실행
 docker compose --profile actor run --rm --build actor
 
-# [Headless CPU 자동화 테스트] (로컬 Python / Learner 컨테이너)
+# [단일 PC Docker CLI] Learner + Actor 동시 실행
+docker compose --profile single-pc up --build
+
+# [Headless CPU 자동화 테스트] (Docker Server 컨테이너 / 로컬 Python)
+docker compose --profile server-web run --rm web-server env CUDA_VISIBLE_DEVICES="" pytest -v
 CUDA_VISIBLE_DEVICES="" pytest -v
 ```
 
+> *참고:* Docker 없이 로컬 Conda 환경에서 직접 실행할 때는 아래 예시 명령어에서 앞부분(`docker compose --profile ... run --rm <service>`)만 생략하고 `python3 scripts/...`만 실행하면 됩니다.
+
 ### `scripts/` 스크립트 일람
 
-| 스크립트 | 실행 PC | 역할 |
+| 스크립트 | 권장 실행 환경 | 역할 |
 | :--- | :--- | :--- |
-| `scripts/can_setup.sh` | Robot PC | PiPER SocketCAN 인터페이스 활성화 (`1 Mbps`) |
-| `scripts/check_cameras.py` | Robot PC | V4L2 카메라 포트 탐색, 프리뷰 저장, 실시간 뷰어(`--view` / `--serve`) |
-| `scripts/1_record_demos.py` | Robot PC | Pico VR / 키보드 기반 데모 수집 (`data/<task>/`) |
-| `scripts/collect_sim_demos.py` | Robot PC / Sim | MuJoCo Box-Lid + Cube 전문가 데모 자동 수집 |
-| `scripts/upload_hf.py` | Robot PC / Server PC | 오프라인 데모 및 Online RL Buffer ↔ HuggingFace Hub 동기화 |
-| `scripts/3_train_e2c.py` | Server PC | LaNE `MLPE2C` 잠재 공간 사전학습 (`decoupled` / `unified`) |
-| `scripts/2_train_bc.py` | Server PC | Base Diffusion Policy 사전학습 (`bc_policy.pt`) |
-| `scripts/4_run_learner.py` | Server PC | 비동기 Residual TD3 + LaNE Learner 서버 실행 |
-| `scripts/5_run_actor.py` | Robot PC | 터미널 단축키 기반 Stateless Residual RL Actor 실행 |
-| `scripts/run_rl_single_pc.sh` | 단일 PC | `4_run_learner.py`(백그라운드) + `5_run_actor.py`(포그라운드) 동시 기동 |
-| `scripts/run_web_gui.py` | Robot / Server / 단일 | 통합 Web GUI 컨트롤 센터 실행 (`--role standalone \| robot \| server`) |
+| `scripts/can_setup.sh` | Robot PC (호스트) | PiPER SocketCAN 인터페이스 활성화 (`1 Mbps`) |
+| `scripts/check_cameras.py` | Robot PC (Docker: `web-robot`) | V4L2 카메라 포트 탐색, 프리뷰 저장, 실시간 뷰어(`--view` / `--serve`) |
+| `scripts/1_record_demos.py` | Robot PC (Docker: `web-robot`) | Pico VR / 키보드 기반 데모 수집 (`data/<task>/`) |
+| `scripts/collect_sim_demos.py` | Robot PC / Sim (Docker: `web-robot`) | MuJoCo Box-Lid + Cube 전문가 데모 자동 수집 |
+| `scripts/upload_hf.py` | Robot / Server (Docker: `web-robot` / `web-server`) | 오프라인 데모 및 Online RL Buffer ↔ HuggingFace Hub 동기화 |
+| `scripts/3_train_e2c.py` | Server PC (Docker: `web-server`) | LaNE `MLPE2C` 잠재 공간 사전학습 (`decoupled` / `unified`) |
+| `scripts/2_train_bc.py` | Server PC (Docker: `web-server`) | Base Diffusion Policy 사전학습 (`bc_policy.pt`) |
+| `scripts/4_run_learner.py` | Server PC (Docker: `web-server`) | 비동기 Residual TD3 + LaNE Learner 서버 실행 |
+| `scripts/5_run_actor.py` | Robot PC (Docker: `web-robot`) | 터미널 단축키 기반 Stateless Residual RL Actor 실행 |
+| `scripts/run_rl_single_pc.sh` | 단일 PC (로컬 / `single-pc`) | `4_run_learner.py`(백그라운드) + `5_run_actor.py`(포그라운드) 동시 기동 |
+| `scripts/run_web_gui.py` | Robot / Server / 단일 (Docker / 로컬) | 통합 Web GUI 컨트롤 센터 실행 (`--role standalone \| robot \| server`) |
 
 <details>
-<summary>스크립트별 실행 명령어 및 전체 옵션 상세 보기</summary>
+<summary>스크립트별 실행 명령어 (Docker 기준) 및 전체 옵션 상세 보기</summary>
 
-#### 1) `scripts/can_setup.sh` — SocketCAN 활성화
-- `bash scripts/can_setup.sh [IFACE...]`
-- 기본 인터페이스 `can_slave` (예: `can0` 사용 시 `bash scripts/can_setup.sh can0`)
-- `gs_usb` 로드, `1000000` bps 및 `txqueuelen 1000` 설정 후 인터페이스 상태 출력
+#### 1) `scripts/can_setup.sh` — SocketCAN 활성화 *(Robot PC 호스트 실행)*
+```bash
+bash scripts/can_setup.sh can_slave
+```
+- 인자 `[IFACE...]`: 기본 인터페이스 `can_slave` (예: `can0` 사용 시 `bash scripts/can_setup.sh can0`)
+- 커널 모듈(`gs_usb`) 로드, `1000000` bps 및 `txqueuelen 1000` 설정 후 인터페이스 상태 출력 (컨테이너는 `network_mode: host`로 호스트 인터페이스를 공유하므로 반드시 호스트에서 1회 실행)
 
 #### 2) `scripts/check_cameras.py` — 카메라 포트 스캔 및 실시간 확인
 ```bash
-python3 scripts/check_cameras.py --config configs/piper_pico_vr.yaml --serve 8090
+docker compose --profile robot-web run --rm web-robot \
+  python3 scripts/check_cameras.py --config configs/piper_pico_vr.yaml --serve 8090
 ```
 - `--config PATH`: YAML 설정의 `main` / `wrist` 카메라 스트림 연결 점검
 - `--save-preview DIR`: 원본 및 `128×128` 리사이즈 PNG 저장 (`{name}_raw.png`, `{name}_128.png`)
@@ -349,7 +358,8 @@ python3 scripts/check_cameras.py --config configs/piper_pico_vr.yaml --serve 809
 
 #### 3) `scripts/1_record_demos.py` — Pico VR 텔레옵 데모 수집
 ```bash
-python3 scripts/1_record_demos.py --config configs/piper_pico_vr.yaml --num-episodes 50
+docker compose --profile robot-web run --rm web-robot \
+  python3 scripts/1_record_demos.py --config configs/piper_pico_vr.yaml --num-episodes 50
 ```
 - `--config PATH` (기본: `configs/piper_pico_vr.yaml`)
 - `--dataset-dir DIR` (기본: `data/<task_name>`)
@@ -359,7 +369,8 @@ python3 scripts/1_record_demos.py --config configs/piper_pico_vr.yaml --num-epis
 
 #### 4) `scripts/collect_sim_demos.py` — MuJoCo 시뮬레이션 데모 자동 수집
 ```bash
-python3 scripts/collect_sim_demos.py --config configs/piper_box_cube_sim.yaml --num-episodes 20
+docker compose --profile robot-web run --rm web-robot \
+  python3 scripts/collect_sim_demos.py --config configs/piper_box_cube_sim.yaml --num-episodes 20
 ```
 - `--config PATH` (기본: `configs/piper_box_cube_sim.yaml`)
 - `--dataset-dir DIR` (기본: `data/<task_name>`)
@@ -370,9 +381,17 @@ python3 scripts/collect_sim_demos.py --config configs/piper_box_cube_sim.yaml --
 
 #### 5) `scripts/upload_hf.py` — HuggingFace Hub 업로드 / 다운로드
 ```bash
-python3 scripts/upload_hf.py --action upload --config configs/piper_pico_vr.yaml --repo-id user/piper_task
-python3 scripts/upload_hf.py --action download --config configs/piper_pico_vr.yaml --repo-id user/piper_task
-python3 scripts/upload_hf.py --action upload-online --config configs/piper_pico_vr.yaml --repo-id user/piper_task_online
+# [Robot PC] 오프라인 데모 업로드
+docker compose --profile robot-web run --rm web-robot \
+  python3 scripts/upload_hf.py --action upload --config configs/piper_pico_vr.yaml --repo-id user/piper_task
+
+# [Server PC] 오프라인 데모 다운로드
+docker compose --profile server-web run --rm web-server \
+  python3 scripts/upload_hf.py --action download --config configs/piper_pico_vr.yaml --repo-id user/piper_task
+
+# [Server PC] Online RL Buffer 백업 업로드
+docker compose --profile server-web run --rm web-server \
+  python3 scripts/upload_hf.py --action upload-online --config configs/piper_pico_vr.yaml --repo-id user/piper_task_online
 ```
 - `--action {upload,download,upload-online}` *(필수)*: 오프라인 데모 업로드 / 다운로드 / Learner Online Buffer(`online_episodes/*.npz`) 업로드
 - `--config PATH` (기본: `configs/piper_pico_vr.yaml`)
@@ -382,7 +401,8 @@ python3 scripts/upload_hf.py --action upload-online --config configs/piper_pico_
 
 #### 6) `scripts/3_train_e2c.py` — LaNE Visual Encoder (`MLPE2C`) 학습
 ```bash
-python3 scripts/3_train_e2c.py --config configs/piper_pico_vr.yaml --mode decoupled --z-dim 8 --epochs 500
+docker compose --profile server-web run --rm web-server \
+  python3 scripts/3_train_e2c.py --config configs/piper_pico_vr.yaml --mode decoupled --z-dim 8 --epochs 500
 ```
 - `--config PATH` (기본: `configs/piper_pico_vr.yaml`)
 - `--dataset-dir DIR` (기본: `data/<task_name>`)
@@ -392,7 +412,8 @@ python3 scripts/3_train_e2c.py --config configs/piper_pico_vr.yaml --mode decoup
 
 #### 7) `scripts/2_train_bc.py` — Base Diffusion Policy 학습
 ```bash
-python3 scripts/2_train_bc.py --config configs/piper_pico_vr.yaml --steps 50000 --batch-size 64
+docker compose --profile server-web run --rm web-server \
+  python3 scripts/2_train_bc.py --config configs/piper_pico_vr.yaml --steps 50000 --batch-size 64
 ```
 - `--config PATH` (기본: `configs/piper_pico_vr.yaml`)
 - `--dataset-dir DIR` (기본: `data/<task_name>`)
@@ -402,7 +423,8 @@ python3 scripts/2_train_bc.py --config configs/piper_pico_vr.yaml --steps 50000 
 
 #### 8) `scripts/4_run_learner.py` — Server PC RL Learner 실행
 ```bash
-python3 scripts/4_run_learner.py --config configs/piper_pico_vr.yaml --warmup-mode hybrid --resume
+docker compose --profile server-web run --rm web-server \
+  python3 scripts/4_run_learner.py --config configs/piper_pico_vr.yaml --warmup-mode hybrid --resume
 ```
 - `--config PATH` (기본: `configs/piper_pico_vr.yaml`)
 - `--dataset-dir DIR` (기본: `data/<task_name>`), `--bc-ckpt FILE` (기본: `checkpoints/<task_name>/bc_policy.pt`), `--e2c-dir DIR` (기본: `checkpoints/<task_name>/e2c`), `--work-dir DIR` (기본: `outputs/<task_name>`)
@@ -413,7 +435,8 @@ python3 scripts/4_run_learner.py --config configs/piper_pico_vr.yaml --warmup-mo
 
 #### 9) `scripts/5_run_actor.py` — Robot PC 터미널 RL Actor 실행
 ```bash
-python3 scripts/5_run_actor.py --config configs/piper_pico_vr.yaml --server-host 192.168.0.10
+docker compose --profile robot-web run --rm web-robot \
+  python3 scripts/5_run_actor.py --config configs/piper_pico_vr.yaml --server-host 192.168.0.10
 ```
 - `--config PATH` (기본: `configs/piper_pico_vr.yaml`)
 - `--server-host IP` (기본: `ipc.host`), `--server-port PORT` (기본: `6120`), `--broadcast-port PORT` (자동 탐색 가능)
@@ -422,18 +445,49 @@ python3 scripts/5_run_actor.py --config configs/piper_pico_vr.yaml --server-host
 - 단축키: 대기 `[c]` train / `[e]` eval / `[b]` base-only eval / `[r]` safe reset / `[q]` 종료, 실행 중 `[s]` 성공(+1) / `[f]` 실패(0) / `[x]` 폐기
 
 #### 10) `scripts/run_rl_single_pc.sh` — 단일 PC Learner+Actor 동시 실행
+```bash
+# Docker Compose 방식 (권장: learner + actor 동시 실행)
+docker compose --profile single-pc up --build
+
+# 로컬 Conda 방식
+bash scripts/run_rl_single_pc.sh configs/piper_pico_vr.yaml --warmup-mode hybrid
+```
 - `bash scripts/run_rl_single_pc.sh [CONFIG] [LEARNER_ARGS...]` (기본: `configs/piper_pico_vr.yaml`)
 - Learner를 백그라운드(`outputs/logs/learner_*.log`)로 띄우고 Actor를 `--server-host 127.0.0.1` 포그라운드로 실행
 
 #### 11) `scripts/run_web_gui.py` — 통합 Web GUI 서버
 ```bash
-python3 scripts/run_web_gui.py --role robot --config configs/piper_pico_vr.yaml --server-url http://192.168.0.10:8080 --learner-host 192.168.0.10
+# [Server PC] 기본 기동 (백그라운드)
+docker compose --profile server-web up -d --build
+
+# [Robot PC] 기본 기동 / 커스텀 옵션 예 (--mock 등)
+docker compose --profile robot-web up --build
+docker compose --profile robot-web run --rm web-robot \
+  python3 scripts/run_web_gui.py --role robot --config configs/piper_pico_vr.yaml \
+  --server-url http://192.168.0.10:8080 --learner-host 192.168.0.10 --mock
 ```
 - `--config PATH` (기본: `configs/piper_pico_vr.yaml`)
 - `--role {standalone,robot,server}` (기본: `standalone`)
 - `--host IP` (기본: `0.0.0.0`), `--port PORT` (기본: `8080`)
 - `--server-url URL` (`robot` 역할일 때 Server PC Web GUI 프록시 주소), `--learner-host IP` (기본: `ipc.host` 또는 `127.0.0.1`)
 - `--device DEV` (`cuda`/`cpu`), `--fp16-base`, `--mock`
+
+</details>
+
+<details>
+<summary>Docker Compose 주요 명령어 및 <code>docker-compose.yml</code> 옵션 정리</summary>
+
+| 명령어 / 옵션 | 설명 |
+| :--- | :--- |
+| `--profile <이름>` | `docker-compose.yml`에서 특정 역할(`server-web`, `robot-web`, `bc`, `e2c`, `learner`, `actor`, `single-pc`)에 해당하는 서비스만 선택 |
+| `up [-d] [--build]` | 서비스를 기동 (`-d`: 백그라운드 실행, `--build`: 코드/의존성 변경 시 이미지 재빌드, `--no-build`: 기존 이미지 그대로 실행) |
+| `down` | 실행 중인 서비스 컨테이너 및 Compose 네트워크 중지·제거 (`./data`, `./checkpoints`, `./outputs` 호스트 볼륨 데이터는 유지) |
+| `logs -f <service>` | 백그라운드로 실행 중인 서비스(예: `web-server`)의 실시간 출력 로그 추적 |
+| `run --rm <service> <cmd>` | 해당 서비스 설정(볼륨, GPU, 네트워크, 권한)을 그대로 물려받아 일회성 명령 `<cmd>` 실행 후 컨테이너 자동 삭제(`--rm`) |
+| `network_mode: host` | 컨테이너가 호스트 네트워크·SocketCAN(`can0`/`can_slave`)·Pico VR `RoboticsServiceProcess` 포트를 변환 없이 직접 공유 |
+| `ipc: host` | PyTorch DataLoader / 멀티스레드 공유 메모리 크기 제한(`64MB`) 회피 |
+| `privileged: true` + `/dev:/dev` | Robot PC 컨테이너가 USB UVC 카메라 및 USB-CAN 장치에 직접 접근 |
+| `deploy` GPU 예약 (`gpu-deploy`) | `nvidia-container-toolkit`을 통해 호스트 GPU를 컨테이너로 패스스루 |
 
 </details>
 
