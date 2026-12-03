@@ -364,7 +364,7 @@
               <input id="rl-ma-window" type="number" value="10" />
             </div>
             <div>
-              <label>Policy Decorator (ε 선형 스케줄)</label>
+              <label>Policy Decorator (에피소드 단위 ε)</label>
               <select id="rl-prog-enable">
                 <option value="true">ON (π_base ↔ π_base+res)</option>
                 <option value="false">OFF (항상 잔차 적용)</option>
@@ -377,13 +377,6 @@
             <div>
               <label>ε 종료 Step (→ 1)</label>
               <input id="rl-prog-end" type="number" value="10000" />
-            </div>
-            <div>
-              <label>ε 샘플링 단위</label>
-              <select id="rl-prog-granularity">
-                <option value="step">step (매 스텝 확률 ε)</option>
-                <option value="episode">episode (에피소드 단위)</option>
-              </select>
             </div>
             <div>
               <label>W&amp;B Project (--wandb-project)</label>

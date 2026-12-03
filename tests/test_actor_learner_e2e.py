@@ -328,6 +328,11 @@ def test_warmup_modes_w2_w3_and_force_finish_rpc(tmp_path):
 
 
 def test_policy_decorator_progressive_exploration_schedule_and_eval_determinism(tmp_path):
+    default_algo = RLAlgoConfig()
+    assert default_algo.progressive_exploration_granularity == "episode"
+    assert default_algo.stddev_max == 0.01
+    assert default_algo.stddev_min == 0.01
+
     assert compute_progressive_epsilon(0, 1500, 10000) == 0.0
     assert compute_progressive_epsilon(1500, 1500, 10000) == 0.0
     assert abs(compute_progressive_epsilon(5750, 1500, 10000) - 0.5) < 1e-9
@@ -420,8 +425,10 @@ def test_policy_decorator_progressive_exploration_schedule_and_eval_determinism(
         actor.finalize_episode("discarded")
 
         learner.online_steps = 10
+        learner.stddev_schedule = "linear(0.01,0.01,100000)"
         learner._publish_weights()
         actor.sync_weights()
+        assert actor.stddev_schedule == "linear(0.01,0.01,100000)"
         actor.begin_episode(rollout_kind="train", move_to_init=False)
         assert actor._active_ep_use_residual is True
         assert torch.allclose(actor._select_residual_action(dummy_obs, episode_mode="rl"), fixed_res)

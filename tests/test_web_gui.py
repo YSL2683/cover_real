@@ -856,6 +856,7 @@ def test_compute_manager_shared_config_and_dataset_derived_checkpoint_dirs(tmp_p
             "rl-wandb-project",
         ):
             assert marker in html
+        assert "rl-prog-granularity" not in html
         pos_data = html.index('data-tab="tab-data"')
         pos_viewer = html.index('data-tab="tab-viewer"')
         pos_pretrain = html.index('data-tab="tab-pretrain"')

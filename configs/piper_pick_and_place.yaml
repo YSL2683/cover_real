@@ -136,9 +136,9 @@ algo:
   progressive_exploration_enable: true
   progressive_exploration_start_steps: 1500
   progressive_exploration_end_steps: 10000
-  progressive_exploration_granularity: step
-  stddev_max: 0.05
-  stddev_min: 0.05
+  progressive_exploration_granularity: episode
+  stddev_max: 0.01
+  stddev_min: 0.01
   moving_avg_window: 10
   reward_type: reward_pbrs_no_mask_nstep_weighted_time
   p_reward: 0.1

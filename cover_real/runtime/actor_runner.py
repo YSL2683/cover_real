@@ -182,6 +182,9 @@ class ActorRunner:
         gran = payload.get("progressive_exploration_granularity", self.progressive_exploration_granularity)
         if gran in VALID_PROGRESSIVE_GRANULARITIES:
             self.progressive_exploration_granularity = str(gran)
+        std_sched = payload.get("stddev_schedule")
+        if std_sched:
+            self.stddev_schedule = str(std_sched)
         self.moving_avg_sr = float(payload.get("moving_avg_sr", self.moving_avg_sr))
         self.best_ma_sr = float(payload.get("best_ma_sr", self.best_ma_sr))
 

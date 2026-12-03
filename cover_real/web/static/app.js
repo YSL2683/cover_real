@@ -265,10 +265,6 @@ function applyConfigFieldsToForm(cfgObj) {
   if (progEndEl && algo.progressive_exploration_end_steps !== undefined) {
     progEndEl.value = algo.progressive_exploration_end_steps;
   }
-  const progGranEl = document.getElementById("rl-prog-granularity");
-  if (progGranEl && algo.progressive_exploration_granularity) {
-    progGranEl.value = algo.progressive_exploration_granularity;
-  }
   const e2c = cfgObj.e2c || {};
   if (e2c.mode) document.getElementById("lane-mode").value = e2c.mode;
   if (e2c.z_dim !== undefined) document.getElementById("lane-zdim").value = e2c.z_dim;
@@ -372,7 +368,7 @@ function startLearner() {
     progressive_exploration_enable: document.getElementById("rl-prog-enable").value === "true",
     progressive_exploration_start_steps: Number(document.getElementById("rl-prog-start").value),
     progressive_exploration_end_steps: Number(document.getElementById("rl-prog-end").value),
-    progressive_exploration_granularity: document.getElementById("rl-prog-granularity").value,
+    progressive_exploration_granularity: "episode",
     dataset_dir: getSelectedPath("rl-dataset-dir"),
     bc_ckpt: getSelectedPath("rl-bc-ckpt"),
     e2c_dir: getSelectedPath("rl-e2c-dir"),
@@ -390,7 +386,7 @@ function applyLiveWarmup(forceFinish) {
     progressive_exploration_enable: document.getElementById("rl-prog-enable").value === "true",
     progressive_exploration_start_steps: Number(document.getElementById("rl-prog-start").value),
     progressive_exploration_end_steps: Number(document.getElementById("rl-prog-end").value),
-    progressive_exploration_granularity: document.getElementById("rl-prog-granularity").value,
+    progressive_exploration_granularity: "episode",
     force_finish_warmup: Boolean(forceFinish),
   });
 }

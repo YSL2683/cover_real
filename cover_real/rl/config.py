@@ -103,14 +103,14 @@ class RLAlgoConfig:
     warmup_mode: str = "hybrid"  # "hybrid" (W1) | "noisy_base" (W2) | "pure_base" (W3)
     warmup_pure_base_episodes: int = 3
     random_action_noise_scale: float = 0.04
-    stddev_max: float = 0.05
-    stddev_min: float = 0.05
+    stddev_max: float = 0.01
+    stddev_min: float = 0.01
     stddev_step: int = 100_000
     progressive_clipping_steps: int = 0
     progressive_exploration_enable: bool = False
     progressive_exploration_start_steps: int = 1_500
     progressive_exploration_end_steps: int = 10_000
-    progressive_exploration_granularity: str = "step"  # "step" | "episode"
+    progressive_exploration_granularity: str = "episode"  # "step" | "episode"
     moving_avg_window: int = 10
 
     reward_type: str = "reward_pbrs_no_mask_nstep_weighted_time"

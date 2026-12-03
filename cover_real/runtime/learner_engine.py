@@ -547,6 +547,7 @@ class LearnerEngine:
             "progressive_exploration_end_steps": int(self.algo_cfg.progressive_exploration_end_steps),
             "progressive_exploration_granularity": self.algo_cfg.progressive_exploration_granularity,
             "progressive_epsilon": float(self.progressive_epsilon),
+            "stddev_schedule": self.stddev_schedule,
             "learning_starts": self.algo_cfg.learning_starts,
             "critic_warmup_steps": self.algo_cfg.critic_warmup_steps,
             "target_utd": self.algo_cfg.target_utd,
@@ -588,6 +589,7 @@ class LearnerEngine:
                 "progressive_exploration_end_steps": int(self.algo_cfg.progressive_exploration_end_steps),
                 "progressive_exploration_granularity": self.algo_cfg.progressive_exploration_granularity,
                 "progressive_epsilon": float(self.progressive_epsilon),
+                "stddev_schedule": self.stddev_schedule,
                 "moving_avg_sr": self.moving_avg_sr,
                 "best_ma_sr": self.best_ma_sr,
             }
@@ -667,6 +669,7 @@ class LearnerEngine:
                 "progressive_exploration_end_steps": int(self.algo_cfg.progressive_exploration_end_steps),
                 "progressive_exploration_granularity": self.algo_cfg.progressive_exploration_granularity,
                 "progressive_epsilon": float(self.progressive_epsilon),
+                "stddev_schedule": self.stddev_schedule,
                 "moving_avg_sr": self.moving_avg_sr,
                 "best_ma_sr": self.best_ma_sr,
             }
