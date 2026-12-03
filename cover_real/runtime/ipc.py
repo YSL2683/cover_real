@@ -308,6 +308,8 @@ class EpisodeClient:
                 raise RuntimeError("EpisodeClient is closed")
             if self._rpc_sock is None:
                 self._rpc_sock = self._make_req_socket(timeout_ms)
+            self._rpc_sock.setsockopt(zmq.RCVTIMEO, int(timeout_ms))
+            self._rpc_sock.setsockopt(zmq.SNDTIMEO, int(timeout_ms))
             try:
                 self._rpc_sock.send(wire)
                 resp_wire = self._rpc_sock.recv()
@@ -367,7 +369,7 @@ class EpisodeClient:
                 try:
                     wire = pack_payload(msg, self.authkey)
                     if sock is None:
-                        sock = self._make_req_socket(timeout_ms=3000)
+                        sock = self._make_req_socket(timeout_ms=15000)
                     sock.send(wire)
                     ack_wire = sock.recv()
                     ack = unpack_payload(ack_wire, self.authkey)
@@ -458,6 +460,14 @@ class EpisodeClient:
                 sub.close(0)
             except Exception:
                 pass
+
+    def peek_latest_weight_seq(self) -> int | None:
+        """Non-destructive O(1) peek at the sequence number buffered in the 1-slot weight buffer."""
+        with self._weights_lock:
+            if self._latest_weights is None:
+                return None
+            seq = self._latest_weights.get("seq")
+            return int(seq) if seq is not None else None
 
     def pop_latest_weights(self) -> dict[str, Any] | None:
         """O(1) non-blocking read of newest PUB/SUB weight broadcast."""

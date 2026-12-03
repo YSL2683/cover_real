@@ -48,6 +48,7 @@ def main():
             cfg=cfg,
             mock=args.mock,
             learner_host=learner_host,
+            server_url=args.server_url,
             device=args.device,
             fp16_base=args.fp16_base,
         )

@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -14,7 +15,7 @@ import torch
 from cover_real.config_loader import load_yaml_config
 from cover_real.constants import IMAGE_SIZE, PIPER_ACTION_DIM, STATE_KEY
 from cover_real.data.episode_dataset import EpisodeDataset, EpisodeRecorder
-from cover_real.lane import LaNERewardShaper
+from cover_real.lane import LaNERewardShaper, resolve_e2c_weights_dir
 from cover_real.policies import DiffusionConfig, DiffusionPolicy, save_policy
 from cover_real.rl.config import ActorConfig, CriticConfig, QAgentConfig, RLAlgoConfig, VitEncoderConfig
 from cover_real.runtime.ipc import EpisodeServer
@@ -40,6 +41,7 @@ def _load_script_module(rel_path: str, mod_name: str) -> ModuleType:
 def _make_fake_wandb(*, fail_online_once: bool = False):
     calls: dict = {
         "init": [],
+        "runs": [],
         "log": [],
         "define_metric": [],
         "histograms": [],
@@ -70,7 +72,9 @@ def _make_fake_wandb(*, fail_online_once: bool = False):
         if fail_online_once and kwargs.get("mode") == "online" and online_attempts == 0:
             online_attempts += 1
             raise RuntimeError("simulated auth/network failure")
-        return _FakeRun(kwargs.get("mode", "online"), kwargs.get("project", ""))
+        run = _FakeRun(kwargs.get("mode", "online"), kwargs.get("project", ""))
+        calls["runs"].append(run)
+        return run
 
     def _log(data, step=None):
         calls["log"].append((dict(data), step))
@@ -371,6 +375,8 @@ def test_e2c_and_bc_scripts_log_to_default_wandb_projects(tmp_path: Path, monkey
             "8",
             "--epochs",
             "2",
+            "--save-freq",
+            "1",
             "--device",
             "cpu",
         ],
@@ -385,8 +391,19 @@ def test_e2c_and_bc_scripts_log_to_default_wandb_projects(tmp_path: Path, monkey
     for k in ("e2c/loss_m", "e2c/loss_w", "e2c/mse_avg", "e2c/epoch", "e2c/global_step", "time/epoch_s"):
         assert k in first_e2c_log
     assert e2c_calls["finished"] >= 1
-    assert (e2c_save_dir / "e2c_main.pt").exists()
-    assert (e2c_save_dir / "e2c_wrist.pt").exists()
+    ts_dirs = [p for p in e2c_save_dir.iterdir() if p.is_dir() and re.fullmatch(r"\d{14}", p.name)]
+    assert len(ts_dirs) == 1
+    run_dir = ts_dirs[0]
+    assert resolve_e2c_weights_dir(e2c_save_dir, mode="decoupled") == run_dir
+    for fname in (
+        "e2c_main.pt",
+        "e2c_wrist.pt",
+        "e2c_main_epoch_0001.pt",
+        "e2c_wrist_epoch_0001.pt",
+        "e2c_main_epoch_0002.pt",
+        "e2c_wrist_epoch_0002.pt",
+    ):
+        assert (run_dir / fname).exists()
 
     # 2) 2_train_bc.py -> project real_rl_base
     fake_wb_bc, bc_calls = _make_fake_wandb()
@@ -449,3 +466,232 @@ def test_e2c_and_bc_scripts_log_to_default_wandb_projects(tmp_path: Path, monkey
         assert k in first_bc_log
     assert bc_calls["finished"] >= 1
     assert bc_out.exists()
+
+
+def test_e2c_interrupt_saves_checkpoint_and_loader_resolves_latest_timestamp_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ds_dir = tmp_path / "data" / "interrupt_task"
+    _create_tiny_dataset(ds_dir, num_episodes=2, ep_len=4)
+
+    monkeypatch.delenv("WANDB_API_KEY", raising=False)
+    monkeypatch.delenv("WANDB_MODE", raising=False)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+    fake_wb, wb_calls = _make_fake_wandb()
+    monkeypatch.setitem(sys.modules, "wandb", fake_wb)
+    mod_e2c = _load_script_module("scripts/3_train_e2c.py", "cover_real_test_3_train_e2c_interrupt")
+
+    class _InterruptingDino(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls = 0
+
+        def forward(self, x):
+            self.calls += 1
+            if self.calls >= 5:
+                raise KeyboardInterrupt("simulated stop")
+            return torch.ones((x.shape[0], 384), dtype=torch.float32, device=x.device)
+
+    monkeypatch.setattr(mod_e2c, "load_dinov2", lambda device: _InterruptingDino().to(device))
+    base_e2c_dir = tmp_path / "checkpoints" / "interrupt_task" / "e2c"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "3_train_e2c.py",
+            "--config",
+            str(REPO_ROOT / "configs" / "piper_pick_and_place.yaml"),
+            "--dataset-dir",
+            str(ds_dir),
+            "--save-dir",
+            str(base_e2c_dir),
+            "--mode",
+            "decoupled",
+            "--z-dim",
+            "8",
+            "--epochs",
+            "5",
+            "--save-freq",
+            "100",
+            "--device",
+            "cpu",
+        ],
+    )
+    mod_e2c.main()
+
+    assert wb_calls["finished"] >= 1
+    assert wb_calls["runs"][0].summary["e2c/interrupted"] is True
+    ts_dirs = [p for p in base_e2c_dir.iterdir() if p.is_dir() and re.fullmatch(r"\d{14}", p.name)]
+    assert len(ts_dirs) == 1
+    interrupted_dir = ts_dirs[0]
+    assert (interrupted_dir / "e2c_main.pt").exists()
+    assert (interrupted_dir / "e2c_wrist.pt").exists()
+    assert (interrupted_dir / "e2c_main_interrupted_epoch_0002.pt").exists()
+    assert (interrupted_dir / "e2c_wrist_interrupted_epoch_0002.pt").exists()
+
+    # Empty newer timestamp folder (e.g. aborted before first step) must be skipped in favor of valid run dir
+    (base_e2c_dir / "20990101000000" / "wandb").mkdir(parents=True, exist_ok=True)
+    assert resolve_e2c_weights_dir(base_e2c_dir, mode="decoupled") == interrupted_dir
+
+    # Newer completed timestamp dir wins over older valid timestamp dir
+    newer_valid_dir = base_e2c_dir / "20980101000000"
+    newer_valid_dir.mkdir(parents=True, exist_ok=True)
+    torch.save(torch.load(interrupted_dir / "e2c_main.pt", map_location="cpu", weights_only=True), newer_valid_dir / "e2c_main.pt")
+    torch.save(torch.load(interrupted_dir / "e2c_wrist.pt", map_location="cpu", weights_only=True), newer_valid_dir / "e2c_wrist.pt")
+    assert resolve_e2c_weights_dir(base_e2c_dir, mode="decoupled") == newer_valid_dir
+
+    assert resolve_e2c_weights_dir(tmp_path / "missing") is None
+
+    shaper = LaNERewardShaper(
+        device="cpu",
+        action_dim=PIPER_ACTION_DIM,
+        offline_rb={("next", "done"): torch.tensor([True, True])},
+        e2c_mode="decoupled",
+        z_dim=8,
+        embed_fn=_mock_dino_embed,
+    )
+    loaded_dir = shaper.load_pretrained_e2c(base_e2c_dir)
+    assert loaded_dir == newer_valid_dir
+
+
+def test_bc_resume_with_optimizer_state_warm_start_and_interrupt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ds_dir = tmp_path / "data" / "bc_resume_task"
+    _create_tiny_dataset(ds_dir, num_episodes=2, ep_len=5)
+
+    monkeypatch.delenv("WANDB_API_KEY", raising=False)
+    monkeypatch.delenv("WANDB_MODE", raising=False)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+    fake_wb, _ = _make_fake_wandb()
+    monkeypatch.setitem(sys.modules, "wandb", fake_wb)
+    mod_bc = _load_script_module("scripts/2_train_bc.py", "cover_real_test_2_train_bc_resume")
+
+    pnp_bc_cfg = load_yaml_config(REPO_ROOT / "configs" / "piper_pick_and_place.yaml")
+    pnp_bc_cfg["bc"] = dict(pnp_bc_cfg["bc"], horizon=8, n_action_steps=4, num_workers=0)
+    monkeypatch.setattr(mod_bc, "load_yaml_config", lambda _path: pnp_bc_cfg)
+
+    def _tiny_diffusion_config(**kwargs):
+        kwargs["down_dims"] = (32, 64)
+        kwargs["diffusion_step_embed_dim"] = 32
+        kwargs["spatial_softmax_num_keypoints"] = 8
+        kwargs["num_train_timesteps"] = 10
+        kwargs["pretrained_backbone_weights"] = None
+        return DiffusionConfig(**kwargs)
+
+    monkeypatch.setattr(mod_bc, "DiffusionConfig", _tiny_diffusion_config)
+
+    bc_out = tmp_path / "checkpoints" / "bc_resume_task" / "base" / "bc_policy.pt"
+    train_state_file = bc_out.with_name("bc_policy_train_state.pt")
+
+    # 1) Initial 2-step run -> writes bc_policy.pt + bc_policy_train_state.pt (step=2)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "2_train_bc.py",
+            "--config",
+            str(REPO_ROOT / "configs" / "piper_pick_and_place.yaml"),
+            "--dataset-dir",
+            str(ds_dir),
+            "--output",
+            str(bc_out),
+            "--steps",
+            "2",
+            "--batch-size",
+            "2",
+            "--save-freq",
+            "2",
+            "--log-freq",
+            "1",
+            "--no-image-transforms",
+            "--no-wandb",
+            "--device",
+            "cpu",
+        ],
+    )
+    mod_bc.main()
+    assert bc_out.is_file()
+    assert bc_out.with_name("bc_policy_step_2.pt").is_file()
+    assert train_state_file.is_file()
+    ts1 = torch.load(train_state_file, map_location="cpu", weights_only=False)
+    assert ts1["step"] == 2
+    assert len(ts1["optimizer_state_dict"]["state"]) > 0
+
+    # 2) Auto-resume (--resume) to step 4 -> restores optimizer & continues from step 3..4
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "2_train_bc.py",
+            "--config",
+            str(REPO_ROOT / "configs" / "piper_pick_and_place.yaml"),
+            "--dataset-dir",
+            str(ds_dir),
+            "--output",
+            str(bc_out),
+            "--resume",
+            "--steps",
+            "4",
+            "--batch-size",
+            "2",
+            "--save-freq",
+            "2",
+            "--log-freq",
+            "1",
+            "--no-image-transforms",
+            "--no-wandb",
+            "--device",
+            "cpu",
+        ],
+    )
+    mod_bc.main()
+    ts2 = torch.load(train_state_file, map_location="cpu", weights_only=False)
+    assert ts2["step"] == 4
+    assert bc_out.with_name("bc_policy_step_4.pt").is_file()
+
+    # 3) Legacy warm-start (without train_state.pt) from bc_policy_step_4.pt + interrupt at step 5
+    train_state_file.unlink()
+    orig_compute_loss = DiffusionPolicy.compute_loss
+    call_counter = {"n": 0}
+
+    def _interrupt_on_second_call(self, batch):
+        call_counter["n"] += 1
+        if call_counter["n"] >= 2:
+            raise KeyboardInterrupt("simulated ctrl-c")
+        return orig_compute_loss(self, batch)
+
+    monkeypatch.setattr(DiffusionPolicy, "compute_loss", _interrupt_on_second_call)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "2_train_bc.py",
+            "--config",
+            str(REPO_ROOT / "configs" / "piper_pick_and_place.yaml"),
+            "--dataset-dir",
+            str(ds_dir),
+            "--output",
+            str(bc_out),
+            "--resume",
+            str(bc_out.with_name("bc_policy_step_4.pt")),
+            "--steps",
+            "8",
+            "--batch-size",
+            "2",
+            "--save-freq",
+            "10",
+            "--log-freq",
+            "1",
+            "--no-image-transforms",
+            "--no-wandb",
+            "--device",
+            "cpu",
+        ],
+    )
+    mod_bc.main()
+    assert bc_out.with_name("bc_policy_interrupted_step_5.pt").is_file()
+    ts3 = torch.load(train_state_file, map_location="cpu", weights_only=False)
+    assert ts3["step"] == 5

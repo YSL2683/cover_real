@@ -12,7 +12,8 @@ from typing import Any
 
 from cover_real.config_loader import load_yaml_config
 from cover_real.data.hf_hub import download_dataset_from_hub, upload_dataset_to_hub, upload_online_buffer_to_hub
-from cover_real.rl.config import VALID_WARMUP_MODES
+from cover_real.lane import resolve_e2c_weights_dir
+from cover_real.rl.config import VALID_PROGRESSIVE_GRANULARITIES, VALID_WARMUP_MODES
 from cover_real.runtime.ipc import EpisodeClient
 from cover_real.runtime.wandb_utils import resolve_wandb_settings
 
@@ -178,6 +179,8 @@ class ComputeJobManager:
         ckpt_root = self.repo_root / "checkpoints"
         if ckpt_root.exists():
             for pt in sorted(ckpt_root.rglob("*.pt")):
+                if pt.stem.endswith("_train_state"):
+                    continue
                 if pt.name.startswith("e2c_"):
                     e2c_dirs.add(self._rel_path(pt.parent))
                 else:
@@ -246,14 +249,16 @@ class ComputeJobManager:
                 ds_info["error"] = str(e)
 
         e2c_dir = self.checkpoints_dir / "e2c"
+        e2c_decoupled_dir = resolve_e2c_weights_dir(e2c_dir, mode="decoupled")
+        e2c_unified_dir = resolve_e2c_weights_dir(e2c_dir, mode="unified")
         bc_ckpt = self.checkpoints_dir / "base" / "bc_policy.pt"
         legacy_bc_ckpt = self.checkpoints_dir / "bc_policy.pt"
         best_actor = self.work_dir / "checkpoints" / "best_actor.pt"
         latest_agent = self.work_dir / "checkpoints" / "agent_latest.pt"
         info: dict[str, Any] = {
             "dataset": ds_info,
-            "e2c_decoupled_ready": (e2c_dir / "e2c_main.pt").exists() and (e2c_dir / "e2c_wrist.pt").exists(),
-            "e2c_unified_ready": (e2c_dir / "e2c_unified.pt").exists(),
+            "e2c_decoupled_ready": e2c_decoupled_dir is not None,
+            "e2c_unified_ready": e2c_unified_dir is not None,
             "bc_ready": bc_ckpt.exists() or legacy_bc_ckpt.exists(),
             "best_actor_ready": best_actor.exists(),
             "resume_ready": latest_agent.exists() or any((self.work_dir / "online_episodes").glob("online_ep_*.npz")),
@@ -497,6 +502,7 @@ class ComputeJobManager:
         dataset_dir: str | None = None,
         output_path: str | None = None,
         config_path: str | None = None,
+        resume: bool | str | None = None,
         wandb_project: str | None = None,
         wandb_name: str | None = None,
         wandb_enable: bool | None = None,
@@ -532,6 +538,10 @@ class ComputeJobManager:
                 wandb_enable=wandb_enable,
             ),
         ]
+        if resume is True:
+            cmd.append("--resume")
+        elif isinstance(resume, str) and resume.strip():
+            cmd.extend(["--resume", str(self._resolve_path(resume, out_ckpt))])
         return self._start_training_subprocess("diffusion", cmd)
 
     def stop_job(self) -> dict[str, Any]:
@@ -543,7 +553,7 @@ class ComputeJobManager:
         if proc.poll() is None:
             proc.terminate()
             try:
-                proc.wait(timeout=3.0)
+                proc.wait(timeout=8.0)
             except subprocess.TimeoutExpired:
                 proc.kill()
         return {"ok": True, "stopped": True}
@@ -559,6 +569,10 @@ class ComputeJobManager:
         target_utd: float = 4.0,
         e2c_mode: str = "decoupled",
         moving_avg_window: int = 10,
+        progressive_exploration_enable: bool | None = None,
+        progressive_exploration_start_steps: int | None = None,
+        progressive_exploration_end_steps: int | None = None,
+        progressive_exploration_granularity: str | None = None,
         device: str | None = None,
         dataset_dir: str | None = None,
         bc_ckpt: str | None = None,
@@ -571,6 +585,14 @@ class ComputeJobManager:
     ) -> dict[str, Any]:
         if warmup_mode not in VALID_WARMUP_MODES:
             return {"ok": False, "error": f"Invalid warmup_mode {warmup_mode!r}"}
+        if (
+            progressive_exploration_granularity is not None
+            and progressive_exploration_granularity not in VALID_PROGRESSIVE_GRANULARITIES
+        ):
+            return {
+                "ok": False,
+                "error": f"Invalid progressive_exploration_granularity {progressive_exploration_granularity!r}",
+            }
         cfg_path = self._resolve_config_path(config_path)
         if not cfg_path.is_file():
             return {"ok": False, "error": f"Config file not found at {cfg_path}"}
@@ -633,6 +655,16 @@ class ComputeJobManager:
             ]
             if resume:
                 cmd.append("--resume")
+            if progressive_exploration_enable is not None:
+                cmd.append(
+                    "--progressive-exploration" if progressive_exploration_enable else "--no-progressive-exploration"
+                )
+            if progressive_exploration_start_steps is not None:
+                cmd.extend(["--progressive-start-steps", str(max(0, int(progressive_exploration_start_steps)))])
+            if progressive_exploration_end_steps is not None:
+                cmd.extend(["--progressive-end-steps", str(max(0, int(progressive_exploration_end_steps)))])
+            if progressive_exploration_granularity is not None:
+                cmd.extend(["--progressive-granularity", str(progressive_exploration_granularity)])
             proc = subprocess.Popen(
                 cmd,
                 cwd=str(self.repo_root),
@@ -661,7 +693,7 @@ class ComputeJobManager:
             return {"ok": True, "stopped": False}
         proc.terminate()
         try:
-            proc.wait(timeout=5.0)
+            proc.wait(timeout=8.0)
         except subprocess.TimeoutExpired:
             proc.kill()
         return {"ok": True, "stopped": True}
@@ -672,6 +704,10 @@ class ComputeJobManager:
         warmup_mode: str | None = None,
         warmup_pure_base_episodes: int | None = None,
         random_action_noise_scale: float | None = None,
+        progressive_exploration_enable: bool | None = None,
+        progressive_exploration_start_steps: int | None = None,
+        progressive_exploration_end_steps: int | None = None,
+        progressive_exploration_granularity: str | None = None,
         force_finish_warmup: bool = False,
         learner_host: str = "127.0.0.1",
     ) -> dict[str, Any]:
@@ -683,9 +719,13 @@ class ComputeJobManager:
                     "warmup_mode": warmup_mode,
                     "warmup_pure_base_episodes": warmup_pure_base_episodes,
                     "random_action_noise_scale": random_action_noise_scale,
+                    "progressive_exploration_enable": progressive_exploration_enable,
+                    "progressive_exploration_start_steps": progressive_exploration_start_steps,
+                    "progressive_exploration_end_steps": progressive_exploration_end_steps,
+                    "progressive_exploration_granularity": progressive_exploration_granularity,
                     "force_finish_warmup": bool(force_finish_warmup),
                 },
-                timeout_ms=5000,
+                timeout_ms=60000 if force_finish_warmup else 5000,
             )
             return resp
         except Exception as e:

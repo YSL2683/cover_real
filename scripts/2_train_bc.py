@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import os
+import re
+import signal
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -21,10 +25,69 @@ from cover_real.policies import DiffusionConfig, DiffusionPolicy, save_policy
 from cover_real.runtime.wandb_utils import default_run_name, finish_wandb_run, init_wandb_run
 
 
+_STEP_CKPT_RE = re.compile(r"(?:interrupted_)?step_(\d+)$")
+
+
 def _infinite_loader(loader: DataLoader):
     while True:
         for batch in loader:
             yield batch
+
+
+def _train_state_path(ckpt_path: Path) -> Path:
+    return ckpt_path.with_name(f"{ckpt_path.stem}_train_state.pt")
+
+
+def _save_train_state(path: Path, *, step: int, optimizer: torch.optim.Optimizer, ckpt_name: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    torch.save(
+        {
+            "step": int(step),
+            "ckpt_name": ckpt_name,
+            "optimizer_state_dict": optimizer.state_dict(),
+        },
+        tmp,
+    )
+    os.replace(tmp, path)
+
+
+def _infer_step_from_path(ckpt_path: Path) -> int:
+    m = _STEP_CKPT_RE.search(ckpt_path.stem)
+    return int(m.group(1)) if m else 0
+
+
+def _resolve_resume_checkpoint(resume_arg: str, out_path: Path) -> Path:
+    if resume_arg == "auto":
+        if out_path.is_file():
+            return out_path
+        candidates: list[tuple[int, Path]] = []
+        if out_path.parent.is_dir():
+            for p in out_path.parent.glob("*.pt"):
+                if p.stem.endswith("_train_state"):
+                    continue
+                st = _infer_step_from_path(p)
+                if st > 0:
+                    candidates.append((st, p))
+        if candidates:
+            candidates.sort(key=lambda item: item[0], reverse=True)
+            return candidates[0][1]
+        raise FileNotFoundError(f"No BC checkpoint found to resume under {out_path.parent} (expected {out_path.name})")
+
+    p = Path(resume_arg)
+    if p.is_dir():
+        return _resolve_resume_checkpoint("auto", p / out_path.name)
+    if not p.is_file():
+        raise FileNotFoundError(f"Resume checkpoint not found: {p}")
+    return p
+
+
+def _move_optimizer_state_to_device(optimizer: torch.optim.Optimizer, device: str | torch.device) -> None:
+    target = torch.device(device)
+    for state in optimizer.state.values():
+        for k, v in state.items():
+            if isinstance(v, torch.Tensor):
+                state[k] = v.to(target)
 
 
 def main():
@@ -42,6 +105,14 @@ def main():
         default=None,
         help="Output checkpoint file or directory (default: checkpoints/<dataset_name>/base/bc_policy.pt)",
     )
+    parser.add_argument(
+        "--resume",
+        nargs="?",
+        const="auto",
+        default=None,
+        help="Resume training from an existing checkpoint (omit path to auto-resume from --output)",
+    )
+    parser.add_argument("--save-freq", type=int, default=None, help="Checkpoint save interval in steps (0 disables)")
     parser.add_argument("--no-image-transforms", action="store_true", help="Disable config image transforms")
     parser.add_argument("--log-freq", type=int, default=None)
     parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
@@ -56,7 +127,7 @@ def main():
     bc_cfg_raw = cfg.get("bc", {})
     total_steps = int(args.steps or bc_cfg_raw.get("steps", 50_000))
     batch_size = int(args.batch_size or bc_cfg_raw.get("batch_size", 64))
-    save_freq = int(bc_cfg_raw.get("save_freq", 10_000))
+    save_freq = int(bc_cfg_raw.get("save_freq", 10_000) if args.save_freq is None else args.save_freq)
     log_freq = max(1, int(args.log_freq or bc_cfg_raw.get("log_freq", 100)))
     n_obs = int(args.n_obs_steps or bc_cfg_raw.get("n_obs_steps", 2))
     horizon = int(args.horizon or bc_cfg_raw.get("horizon", 16))
@@ -95,6 +166,41 @@ def main():
         weight_decay=p_cfg.optimizer_weight_decay,
     )
 
+    start_step = 0
+    resumed_from: Path | None = None
+    resumed_optimizer = False
+    train_state_file = _train_state_path(out_path)
+    if args.resume is not None:
+        resumed_from = _resolve_resume_checkpoint(args.resume, out_path)
+        payload = torch.load(resumed_from, map_location="cpu", weights_only=False)
+        if payload.get("policy_type") != "diffusion":
+            raise ValueError(f"Unsupported policy_type in resume checkpoint: {payload.get('policy_type')!r}")
+        policy.load_state_dict(payload["state_dict"])
+        inferred_step = _infer_step_from_path(resumed_from)
+
+        candidate_ts = _train_state_path(resumed_from)
+        if not candidate_ts.is_file() and train_state_file.is_file():
+            candidate_ts = train_state_file
+
+        if candidate_ts.is_file():
+            ts_payload = torch.load(candidate_ts, map_location="cpu", weights_only=False)
+            ts_step = int(ts_payload.get("step", 0))
+            if inferred_step == 0 or ts_step == inferred_step:
+                opt.load_state_dict(ts_payload["optimizer_state_dict"])
+                _move_optimizer_state_to_device(opt, args.device)
+                start_step = ts_step
+                resumed_optimizer = True
+            else:
+                start_step = inferred_step
+        else:
+            start_step = inferred_step
+
+        print(
+            f"[BC] Resumed from {resumed_from} at step={start_step} "
+            f"(optimizer_state={'restored' if resumed_optimizer else 'warm-start'})",
+            flush=True,
+        )
+
     actual_bs = min(batch_size, len(ds))
     loader = DataLoader(
         ds,
@@ -115,7 +221,11 @@ def main():
         extra_config={
             "dataset_dir": str(dataset_dir),
             "output_path": str(out_path),
+            "resumed_from": str(resumed_from) if resumed_from is not None else None,
+            "start_step": start_step,
+            "resumed_optimizer": resumed_optimizer,
             "steps": total_steps,
+            "save_freq": save_freq,
             "batch_size": batch_size,
             "actual_batch_size": actual_bs,
             "n_obs_steps": n_obs,
@@ -139,7 +249,8 @@ def main():
 
     print(
         f"[BC] Training diffusion on {dataset_dir} ({ds.num_episodes} eps, {len(ds)} frames, "
-        f"bs={batch_size}, steps={total_steps}, image_transforms={img_tf is not None}, workers={num_workers}) -> {out_path}",
+        f"bs={batch_size}, steps={start_step}->{total_steps}, save_freq={save_freq}, "
+        f"image_transforms={img_tf is not None}, workers={num_workers}) -> {out_path}",
         flush=True,
     )
     loss_sum = 0.0
@@ -148,10 +259,25 @@ def main():
     update_ms_sum = 0.0
     iter_ms_sum = 0.0
     win_n = 0
+    last_step = start_step
+
+    def _sigterm_handler(signum, _frame):
+        raise KeyboardInterrupt(f"Received signal {signum}")
+
+    prev_sigterm = None
+    if threading.current_thread() is threading.main_thread():
+        prev_sigterm = signal.signal(signal.SIGTERM, _sigterm_handler)
 
     try:
+        if start_step >= total_steps:
+            print(
+                f"[BC] Checkpoint already at step {start_step} >= target steps {total_steps}; nothing to train.",
+                flush=True,
+            )
+            return
+
         policy.train()
-        for step in range(1, total_steps + 1):
+        for step in range(start_step + 1, total_steps + 1):
             iter_t0 = time.perf_counter()
             data_t0 = time.perf_counter()
             raw_batch = next(data_iter)
@@ -167,6 +293,7 @@ def main():
             loss.backward()
             grad_norm = float(torch.nn.utils.clip_grad_norm_(policy.parameters(), 10.0).item())
             opt.step()
+            last_step = step
             update_ms = (time.perf_counter() - update_t0) * 1000.0
             iter_ms = (time.perf_counter() - iter_t0) * 1000.0
 
@@ -178,7 +305,7 @@ def main():
             iter_ms_sum += iter_ms
             win_n += 1
 
-            if step % log_freq == 0 or step == 1 or step == total_steps:
+            if step % log_freq == 0 or step == start_step + 1 or step == total_steps:
                 avg_loss = loss_sum / win_n
                 avg_gn = grad_norm_sum / win_n
                 avg_data_ms = data_ms_sum / win_n
@@ -221,17 +348,36 @@ def main():
             if save_freq > 0 and step % save_freq == 0:
                 save_policy(policy, out_path.with_name(f"bc_policy_step_{step}.pt"))
                 save_policy(policy, out_path)
+                _save_train_state(train_state_file, step=step, optimizer=opt, ckpt_name=out_path.name)
                 if wb is not None:
                     wb.log({"train/checkpoint_step": step}, step=step)
 
         save_policy(policy, out_path)
+        _save_train_state(train_state_file, step=last_step, optimizer=opt, ckpt_name=out_path.name)
         if wb_run is not None:
             wb_run.summary["bc/output_path"] = str(out_path)
             wb_run.summary["bc/total_steps"] = total_steps
+            wb_run.summary["bc/last_step"] = last_step
             wb_run.summary["bc/num_episodes"] = ds.num_episodes
             wb_run.summary["bc/num_frames"] = len(ds)
         print(f"[BC] Saved final Diffusion Policy checkpoint to {out_path}", flush=True)
+    except KeyboardInterrupt as exc:
+        print(f"[BC] Training interrupted at step {last_step}/{total_steps} ({exc}).", flush=True)
+        if last_step > start_step:
+            interrupted_path = out_path.with_name(f"{out_path.stem}_interrupted_step_{last_step}.pt")
+            save_policy(policy, interrupted_path)
+            save_policy(policy, out_path)
+            _save_train_state(train_state_file, step=last_step, optimizer=opt, ckpt_name=out_path.name)
+            if wb_run is not None:
+                wb_run.summary["bc/interrupted"] = True
+                wb_run.summary["bc/last_step"] = last_step
+                wb_run.summary["bc/output_path"] = str(out_path)
+            print(f"[BC] Saved interrupted checkpoint to {interrupted_path} (and {out_path})", flush=True)
+        else:
+            print("[BC] Interrupted before any new optimization step; skipping checkpoint save.", flush=True)
     finally:
+        if prev_sigterm is not None and threading.current_thread() is threading.main_thread():
+            signal.signal(signal.SIGTERM, prev_sigterm)
         finish_wandb_run(wb, wb_run)
 
 

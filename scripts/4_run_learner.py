@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import argparse
 import os
+import signal
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -22,7 +24,8 @@ import numpy as np
 import torch
 
 from cover_real.config_loader import build_rl_configs, load_yaml_config
-from cover_real.rl.config import VALID_WARMUP_MODES
+from cover_real.lane import resolve_e2c_weights_dir
+from cover_real.rl.config import VALID_PROGRESSIVE_GRANULARITIES, VALID_WARMUP_MODES
 from cover_real.runtime import (
     EpisodeServer,
     LearnerEngine,
@@ -63,6 +66,8 @@ def _format_episode_wandb_log(ep_rec: dict[str, Any]) -> dict[str, Any]:
         payload["eval/episodes"] = int(
             ep_rec.get("base_eval_episodes", 0) if mode == "base_eval" else ep_rec.get("eval_episodes", 0)
         )
+    if "progressive_epsilon" in ep_rec:
+        payload["episode/progressive_epsilon"] = float(ep_rec["progressive_epsilon"])
     return payload
 
 
@@ -117,6 +122,20 @@ def main():
     parser.add_argument("--warmup-pure-base-episodes", type=int, default=None)
     parser.add_argument("--noise-scale", type=float, default=None)
     parser.add_argument("--learning-starts", type=int, default=None)
+    parser.add_argument(
+        "--progressive-exploration",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable/disable Policy Decorator progressive epsilon schedule",
+    )
+    parser.add_argument("--progressive-start-steps", type=int, default=None)
+    parser.add_argument("--progressive-end-steps", type=int, default=None)
+    parser.add_argument(
+        "--progressive-granularity",
+        type=str,
+        default=None,
+        choices=list(VALID_PROGRESSIVE_GRANULARITIES),
+    )
     parser.add_argument("--target-utd", type=float, default=None)
     parser.add_argument("--e2c-mode", type=str, default=None, choices=["decoupled", "unified"])
     parser.add_argument("--moving-avg-window", type=int, default=None)
@@ -160,6 +179,14 @@ def main():
         algo_cfg.random_action_noise_scale = args.noise_scale
     if args.learning_starts is not None:
         algo_cfg.learning_starts = args.learning_starts
+    if args.progressive_exploration is not None:
+        algo_cfg.progressive_exploration_enable = bool(args.progressive_exploration)
+    if args.progressive_start_steps is not None:
+        algo_cfg.progressive_exploration_start_steps = max(0, int(args.progressive_start_steps))
+    if args.progressive_end_steps is not None:
+        algo_cfg.progressive_exploration_end_steps = max(0, int(args.progressive_end_steps))
+    if args.progressive_granularity is not None:
+        algo_cfg.progressive_exploration_granularity = str(args.progressive_granularity)
     if args.target_utd is not None:
         algo_cfg.target_utd = args.target_utd
     if args.e2c_mode is not None:
@@ -174,6 +201,22 @@ def main():
     server = EpisodeServer(host=bind_host, port=port, broadcast_port=bport)
     server.start()
 
+    resolved_e2c_dir: Path | None = None
+    if algo_cfg.reward_type.lower() != "none":
+        resolved_e2c_dir = resolve_e2c_weights_dir(e2c_dir, mode=algo_cfg.e2c_mode)
+        if resolved_e2c_dir is None:
+            if args.e2c_dir is not None:
+                raise FileNotFoundError(
+                    f"Pretrained E2C weights for mode={algo_cfg.e2c_mode!r} not found under --e2c-dir={e2c_dir}"
+                )
+            print(
+                f"[Learner] WARNING: No pretrained E2C weights found under {e2c_dir} (mode={algo_cfg.e2c_mode}); "
+                "using randomly initialized E2C!",
+                flush=True,
+            )
+        else:
+            print(f"[Learner] Using pretrained E2C weights from {resolved_e2c_dir} (mode={algo_cfg.e2c_mode})", flush=True)
+
     learner = LearnerEngine(
         dataset_dir=dataset_dir,
         bc_ckpt_path=bc_ckpt,
@@ -181,7 +224,7 @@ def main():
         algo_cfg=algo_cfg,
         server=server,
         work_dir=work_dir,
-        e2c_dir=e2c_dir if e2c_dir.exists() else None,
+        e2c_dir=resolved_e2c_dir,
         ddim_steps=cfg.get("bc", {}).get("ddim_steps"),
         resume=args.resume,
     )
@@ -196,6 +239,10 @@ def main():
             "e2c_dir": str(e2c_dir),
             "work_dir": str(work_dir),
             "warmup_mode": algo_cfg.warmup_mode,
+            "progressive_exploration_enable": algo_cfg.progressive_exploration_enable,
+            "progressive_exploration_start_steps": algo_cfg.progressive_exploration_start_steps,
+            "progressive_exploration_end_steps": algo_cfg.progressive_exploration_end_steps,
+            "progressive_exploration_granularity": algo_cfg.progressive_exploration_granularity,
             "target_utd": algo_cfg.target_utd,
             "learning_starts": algo_cfg.learning_starts,
             "e2c_mode": algo_cfg.e2c_mode,
@@ -250,6 +297,13 @@ def main():
     start_grad_steps = learner.grad_steps
     train_start_t = time.perf_counter()
 
+    def _sigterm_handler(signum, _frame):
+        raise KeyboardInterrupt(f"Received signal {signum}")
+
+    prev_sigterm = None
+    if threading.current_thread() is threading.main_thread():
+        prev_sigterm = signal.signal(signal.SIGTERM, _sigterm_handler)
+
     try:
         while learner.grad_steps < args.max_grad_steps:
             metrics = learner.step_training()
@@ -280,9 +334,11 @@ def main():
                         reward_type=algo_cfg.reward_type,
                     )
                     wb.log(train_log)
-    except KeyboardInterrupt:
-        print("\n[Learner] Interrupted — saving checkpoints...")
+    except KeyboardInterrupt as exc:
+        print(f"\n[Learner] Interrupted ({exc}) — saving checkpoints...", flush=True)
     finally:
+        if prev_sigterm is not None and threading.current_thread() is threading.main_thread():
+            signal.signal(signal.SIGTERM, prev_sigterm)
         learner.save_checkpoint(learner.ckpt_dir / "agent_latest.pt")
         learner.save_checkpoint(learner.ckpt_dir / "agent_final.pt")
         server.stop()

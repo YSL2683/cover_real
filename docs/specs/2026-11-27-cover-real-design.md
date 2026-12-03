@@ -47,7 +47,7 @@
 - **Robot PC (`target: actor` -> `cover-real:actor`, service `web-robot`, profile `robot-web`):**
   - Installs PyTorch `cu128`, system tools (`build-essential`, `cmake`, `can-utils`, `iproute2`, `v4l-utils`, `usbutils`), `pybind11`, `python-can`, and `cover_real[piper]` (`piper_sdk`, `placo`).
   - Runs `scripts/run_web_gui.py --role robot --config ${CONFIG} --port ${WEB_PORT} --server-url http://${SERVER_HOST}:${SERVER_WEB_PORT} --learner-host ${SERVER_HOST}`.
-  - Requires `network_mode: host` and `privileged: true` for SocketCAN (`can_slave`), V4L2 cameras (`/dev/v4l/by-path/*`), and localhost communication with the host's `XRoboToolkit-PC-Service` (`RoboticsServiceProcess`) for Pico VR teleoperation.
+  - Requires `network_mode: host` and `privileged: true` for SocketCAN (`can_follower`), V4L2 cameras (`/dev/v4l/by-path/*`), and localhost communication with the host's `XRoboToolkit-PC-Service` (`RoboticsServiceProcess`) for Pico VR teleoperation.
 
 ### 4.2 Network & Port Matrix (`network_mode: host`)
 | Port | Protocol | Direction | Purpose |

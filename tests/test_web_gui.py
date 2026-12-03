@@ -841,7 +841,7 @@ def test_compute_manager_shared_config_and_dataset_derived_checkpoint_dirs(tmp_p
         assert l_cmd[l_cmd.index("--e2c-dir") + 1] == str(tmp_path / "checkpoints" / "piper_pick_and_place" / "e2c")
         assert l_cmd[l_cmd.index("--wandb-project") + 1] == "real_rl_residual"
 
-        # UI contains shared config selectors and W&B project inputs
+        # UI contains shared config selectors, W&B project inputs, and ordered Data Viewer tab
         code, html_bytes = _http_bytes(f"{base}/")
         html = html_bytes.decode("utf-8")
         assert code == 200
@@ -849,11 +849,377 @@ def test_compute_manager_shared_config_and_dataset_derived_checkpoint_dirs(tmp_p
             "train-config-path",
             "train-config-badge",
             "rl-config-badge",
+            "rl-prog-enable",
+            "base-eval-ckpt",
             "lane-wandb-project",
             "bc-wandb-project",
             "rl-wandb-project",
         ):
             assert marker in html
+        pos_data = html.index('data-tab="tab-data"')
+        pos_viewer = html.index('data-tab="tab-viewer"')
+        pos_pretrain = html.index('data-tab="tab-pretrain"')
+        pos_base_eval = html.index('data-tab="tab-base-eval"')
+        pos_rl = html.index('data-tab="tab-rl"')
+        assert pos_data < pos_viewer < pos_pretrain < pos_base_eval < pos_rl
+
+        # State badge pill is enlarged (2x width & height)
+        code_css, css_bytes = _http_bytes(f"{base}/static/styles.css")
+        css = css_bytes.decode("utf-8")
+        assert code_css == 200
+        assert "min-width: 230px;" in css
+        assert "min-height: 48px;" in css
+        assert "font-size: 22px;" in css
+
+        # Artifacts check resolves timestamped E2C subdirectories automatically
+        ts_e2c = tmp_path / "checkpoints" / "piper_pick_and_place" / "e2c" / "20261203131800"
+        ts_e2c.mkdir(parents=True, exist_ok=True)
+        (ts_e2c / "e2c_main.pt").write_bytes(b"m")
+        (ts_e2c / "e2c_wrist.pt").write_bytes(b"w")
+        assert cm.get_artifacts_info()["e2c_decoupled_ready"] is True
     finally:
         gui.shutdown()
+        cm.shutdown()
+
+
+def test_web_gui_standalone_base_policy_eval_and_2pc_ckpt_download(tmp_path: Path):
+    srv_root = tmp_path / "server"
+    rob_root = tmp_path / "robot"
+    srv_root.mkdir()
+    rob_root.mkdir()
+    (srv_root / "configs").mkdir()
+    (rob_root / "configs").mkdir()
+
+    cfg = load_yaml_config(Path("configs/piper_pico_vr.yaml"))
+    cfg["task_name"] = "base_eval_task"
+    cfg["control_freq"] = 100.0
+    cfg["max_episode_steps"] = 12
+    cfg.setdefault("safety", {})["reset_before_rl_episode"] = False
+    cfg_path = srv_root / "configs" / "base_eval.yaml"
+    import yaml
+
+    cfg_path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+
+    # Create tiny dataset & small Diffusion Base Policy ONLY on Server PC
+    ds_dir = srv_root / "data" / "base_eval_task"
+    rec = EpisodeRecorder(ds_dir, robot_type="piper", fps=20.0, state_dim=PIPER_ACTION_DIM, action_dim=PIPER_ACTION_DIM)
+    for _ in range(2):
+        for t in range(4):
+            rec.add_step(
+                state=np.full(PIPER_ACTION_DIM, float(t), dtype=np.float32),
+                main_img=np.full((3, *IMAGE_SIZE), 50, dtype=np.uint8),
+                wrist_img=np.full((3, *IMAGE_SIZE), 90, dtype=np.uint8),
+                action=np.full(PIPER_ACTION_DIM, float(t + 0.5), dtype=np.float32),
+            )
+        rec.save_episode()
+    ds = EpisodeDataset(ds_dir, n_obs_steps=2, action_horizon=8, squeeze_single_obs=False)
+    bc_cfg = DiffusionConfig(
+        state_dim=PIPER_ACTION_DIM,
+        action_dim=PIPER_ACTION_DIM,
+        n_obs_steps=2,
+        horizon=8,
+        n_action_steps=4,
+        down_dims=(32, 64),
+        diffusion_step_embed_dim=32,
+        spatial_softmax_num_keypoints=8,
+        num_train_timesteps=10,
+        num_inference_steps=2,
+        noise_scheduler_type="DDIM",
+        pretrained_backbone_weights=None,
+    )
+    rel_ckpt = "checkpoints/base_eval_task/base/bc_policy_step_20000.pt"
+    srv_ckpt = srv_root / rel_ckpt
+    save_policy(DiffusionPolicy(bc_cfg, ds.stats), srv_ckpt)
+    rel_ckpt2 = "checkpoints/base_eval_task/base/bc_policy_step_40000.pt"
+    save_policy(DiffusionPolicy(bc_cfg, ds.stats), srv_root / rel_ckpt2)
+    (srv_root / "checkpoints" / "base_eval_task" / "base" / "bc_policy_train_state.pt").write_bytes(b"opt")
+
+    cm = ComputeJobManager(repo_root=srv_root, config_path=cfg_path, cfg=cfg, device="cpu")
+    srv_gui = WebGuiServer(host="127.0.0.1", port=0, role="server", cfg=cfg, compute_manager=cm)
+    srv_gui.start()
+    srv_url = f"http://127.0.0.1:{srv_gui.address[1]}"
+
+    rm = RobotSessionManager(repo_root=rob_root, cfg=cfg, mock=True, server_url=srv_url, device="cpu")
+    rob_gui = WebGuiServer(host="127.0.0.1", port=0, role="robot", cfg=cfg, robot_manager=rm, server_url=srv_url)
+    rob_gui.start()
+    rob_url = f"http://127.0.0.1:{rob_gui.address[1]}"
+
+    try:
+        # Path traversal & train_state rejection on Server HTTP endpoints
+        with pytest.raises(urllib.error.HTTPError) as exc_trav:
+            _http_json(f"{srv_url}/api/compute/bc_ckpt_meta?path=../secret.pt")
+        assert exc_trav.value.code == 403
+
+        with pytest.raises(urllib.error.HTTPError) as exc_ts:
+            _http_json(
+                f"{srv_url}/api/compute/bc_ckpt_meta?path=checkpoints/base_eval_task/base/bc_policy_train_state.pt"
+            )
+        assert exc_ts.value.code == 400
+
+        code_meta, meta_res = _http_json(f"{srv_url}/api/compute/bc_ckpt_meta?path={rel_ckpt}")
+        assert code_meta == 200 and meta_res["size"] == srv_ckpt.stat().st_size
+
+        # Connect Robot PC
+        code, c_res = _http_json(f"{rob_url}/api/robot/connect", method="POST", payload={})
+        assert code == 200 and c_res["state"] == "IDLE_READY"
+
+        # 1st load auto-downloads from Server PC over HTTP; 2nd load hits local cache
+        code, l1 = _http_json(
+            f"{rob_url}/api/robot/base_eval_load",
+            method="POST",
+            payload={"ckpt_path": rel_ckpt, "ddim_steps": 2, "max_steps": 4},
+        )
+        assert code == 200 and l1["ok"] is True
+        assert l1["meta"]["downloaded"] is True
+        assert l1["meta"]["ddim_steps"] == 2
+        assert (rob_root / rel_ckpt).is_file()
+
+        code, l2 = _http_json(
+            f"{rob_url}/api/robot/base_eval_load",
+            method="POST",
+            payload={"ckpt_path": rel_ckpt, "ddim_steps": 2, "max_steps": 4},
+        )
+        assert code == 200 and l2["ok"] is True and l2["meta"]["downloaded"] is False
+
+        # Start standalone Base Policy Eval with video recording -> auto-pauses into AWAITING_JUDGMENT after max_steps=4
+        code, s_res = _http_json(
+            f"{rob_url}/api/robot/base_eval_start",
+            method="POST",
+            payload={"max_steps": 4, "record_video": True},
+        )
+        assert code == 200 and s_res["state"] == "BASE_EVAL_RUNNING"
+
+        deadline = time.time() + 5.0
+        st_data = {}
+        while time.time() < deadline:
+            _, st_data = _http_json(f"{rob_url}/api/state")
+            if st_data["robot"]["state"] == "AWAITING_JUDGMENT":
+                break
+            time.sleep(0.03)
+        assert st_data["robot"]["state"] == "AWAITING_JUDGMENT"
+        be_mid = st_data["robot"]["base_eval"]
+        assert be_mid["step"] == 4
+        assert be_mid["avg_infer_ms"] is not None and be_mid["avg_infer_ms"] > 0
+        assert be_mid["avg_chunk_ms"] is not None and be_mid["avg_chunk_ms"] > 0
+
+        # Mismatched RL judgment must fail cleanly while base_standalone is active
+        with pytest.raises(urllib.error.HTTPError) as exc_mismatch:
+            _http_json(f"{rob_url}/api/robot/rl_judge", method="POST", payload={"outcome": "success"})
+        assert exc_mismatch.value.code == 400
+
+        # Judge standalone Base Eval as success -> saves side-by-side MP4 video in background
+        code, j_res = _http_json(
+            f"{rob_url}/api/robot/base_eval_judge",
+            method="POST",
+            payload={"outcome": "success"},
+        )
+        assert code == 200 and j_res["ok"] is True and j_res["state"] == "IDLE_READY"
+
+        _, st_after = _http_json(f"{rob_url}/api/state")
+        be_done = st_after["robot"]["base_eval"]
+        assert be_done["num_episodes"] == 1
+        assert be_done["num_successes"] == 1
+        assert be_done["success_rate"] == 1.0
+        assert len(be_done["history"]) == 1
+        assert be_done["history"][0]["steps"] == 4
+        assert rel_ckpt in be_done["available_local_ckpts"]
+        vid_rel = be_done["history"][0]["video_path"]
+        assert vid_rel == "outputs/base_eval_task/eval_videos/base/bc_policy_step_20000/trial_001_success_4steps.mp4"
+        assert be_done["history"][0]["ckpt_trial"] == 1
+        vid_abs = rob_root / vid_rel
+        v_deadline = time.time() + 5.0
+        while not vid_abs.is_file() and time.time() < v_deadline:
+            time.sleep(0.05)
+        assert vid_abs.is_file() and vid_abs.stat().st_size > 0
+        cap = cv2.VideoCapture(str(vid_abs))
+        try:
+            assert cap.isOpened()
+            vid_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+            vid_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            vid_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+            assert vid_w > vid_h  # side-by-side horizontal concatenation (main + wrist)
+            assert vid_frames == 4
+        finally:
+            cap.release()
+
+        # Switch to second checkpoint -> numbered independently from 001 under its own folder
+        code, l_other = _http_json(
+            f"{rob_url}/api/robot/base_eval_load",
+            method="POST",
+            payload={"ckpt_path": rel_ckpt2, "ddim_steps": 2, "max_steps": 4},
+        )
+        assert code == 200 and l_other["ok"] is True
+        code, _ = _http_json(
+            f"{rob_url}/api/robot/base_eval_start",
+            method="POST",
+            payload={"max_steps": 4, "record_video": True},
+        )
+        assert code == 200
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            _, st_tmp = _http_json(f"{rob_url}/api/state")
+            if st_tmp["robot"]["state"] == "AWAITING_JUDGMENT":
+                break
+            time.sleep(0.03)
+        code, j_other = _http_json(
+            f"{rob_url}/api/robot/base_eval_judge",
+            method="POST",
+            payload={"outcome": "failed"},
+        )
+        assert code == 200 and j_other["ok"] is True
+        assert (
+            j_other["result"]["video_path"]
+            == "outputs/base_eval_task/eval_videos/base/bc_policy_step_40000/trial_001_failed_4steps.mp4"
+        )
+        assert j_other["result"]["ckpt_trial"] == 1
+        _, st_other = _http_json(f"{rob_url}/api/state")
+        be_other = st_other["robot"]["base_eval"]
+        assert be_other["num_episodes"] == 1
+        assert be_other["num_successes"] == 0
+        assert be_other["success_rate"] == 0.0
+
+        # Switch back to first checkpoint -> continues sequentially at trial_002 in bc_policy_step_20000/
+        code, l_back = _http_json(
+            f"{rob_url}/api/robot/base_eval_load",
+            method="POST",
+            payload={"ckpt_path": rel_ckpt, "ddim_steps": 2, "max_steps": 4},
+        )
+        assert code == 200 and l_back["ok"] is True
+        code, _ = _http_json(
+            f"{rob_url}/api/robot/base_eval_start",
+            method="POST",
+            payload={"max_steps": 4, "record_video": True},
+        )
+        assert code == 200
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            _, st_tmp = _http_json(f"{rob_url}/api/state")
+            if st_tmp["robot"]["state"] == "AWAITING_JUDGMENT":
+                break
+            time.sleep(0.03)
+        code, j_back = _http_json(
+            f"{rob_url}/api/robot/base_eval_judge",
+            method="POST",
+            payload={"outcome": "success"},
+        )
+        assert code == 200 and j_back["ok"] is True
+        assert (
+            j_back["result"]["video_path"]
+            == "outputs/base_eval_task/eval_videos/base/bc_policy_step_20000/trial_002_success_4steps.mp4"
+        )
+        assert j_back["result"]["ckpt_trial"] == 2
+        _, st_back = _http_json(f"{rob_url}/api/state")
+        be_back = st_back["robot"]["base_eval"]
+        assert be_back["num_episodes"] == 2
+        assert be_back["num_successes"] == 2
+        assert be_back["success_rate"] == 1.0
+        assert [x["trial"] for x in be_back["history"]] == [1, 2]
+        for rel_p in (j_other["result"]["video_path"], j_back["result"]["video_path"]):
+            abs_p = rob_root / rel_p
+            v_dl = time.time() + 5.0
+            while not abs_p.is_file() and time.time() < v_dl:
+                time.sleep(0.05)
+            assert abs_p.is_file() and abs_p.stat().st_size > 0
+
+        # HTML contains tab-base-eval UI markers (restored load dropdown + separate history dropdown), no clear button
+        _, html_bytes = _http_bytes(f"{rob_url}/")
+        html = html_bytes.decode("utf-8")
+        assert "tab-base-eval" in html and "base-eval-history-body" in html
+        assert 'id="base-eval-ckpt" onchange="onPathSelectChange(\'base-eval-ckpt\')"' in html
+        assert 'id="base-eval-history-ckpt"' in html and "onBaseEvalHistoryCkptChange" in html
+        assert "base-eval-history-dir" in html
+        assert "clearBaseEvalHistory" not in html and "이력 초기화" not in html
+        assert "rl-sync-box" in html and "rl-utd-bar" in html and "rl-weight-sync-text" in html
+        assert "rl-learner-logs" in html and "rl-learner-proc-badge" in html
+        assert "startRollout('eval')" not in html
+        assert "startRollout('base_eval')" not in html
+        assert 'class="btn btn-judge btn-secondary" onclick="apiPost(\'/api/robot/rl_stop_to_judge\')"' in html
+        assert 'class="btn btn-judge btn-secondary" onclick="apiPost(\'/api/robot/base_eval_stop_to_judge\')"' in html
+        be_section = html.split('<section id="tab-base-eval"', 1)[1].split("</section>", 1)[0]
+        assert be_section.index("judgeBaseEval('failed')") < be_section.index("base_eval_stop_to_judge")
+
+        _, css_bytes = _http_bytes(f"{rob_url}/static/styles.css")
+        css = css_bytes.decode("utf-8")
+        assert ".global-actions .btn" in css
+        assert "font-size: 19px;" in css
+        assert ".topbar .pill-info" in css
+        assert "font-size: 17px;" in css
+
+        # Clear history endpoint is removed; unload still serves disk history when base_eval_ckpt is queried
+        with pytest.raises(urllib.error.HTTPError) as exc_clear:
+            _http_json(f"{rob_url}/api/robot/base_eval_clear_history", method="POST", payload={})
+        assert exc_clear.value.code == 404
+
+        _http_json(f"{rob_url}/api/robot/base_eval_unload", method="POST", payload={})
+        _, st_unloaded = _http_json(f"{rob_url}/api/state")
+        assert st_unloaded["robot"]["base_eval"]["loaded"] is False
+        assert st_unloaded["robot"]["base_eval"]["num_episodes"] == 0
+
+        q1 = urllib.parse.urlencode({"base_eval_ckpt": rel_ckpt})
+        _, st_q1 = _http_json(f"{rob_url}/api/state?{q1}")
+        be_q1 = st_q1["robot"]["base_eval"]
+        assert be_q1["num_episodes"] == 2
+        assert be_q1["num_successes"] == 2
+        assert be_q1["success_rate"] == 1.0
+        assert be_q1["history_dir"] == "outputs/base_eval_task/eval_videos/base/bc_policy_step_20000"
+        assert be_q1["last_video_path"] == "outputs/base_eval_task/eval_videos/base/bc_policy_step_20000/trial_002_success_4steps.mp4"
+
+        q2 = urllib.parse.urlencode({"base_eval_ckpt": rel_ckpt2})
+        _, st_q2 = _http_json(f"{rob_url}/api/state?{q2}")
+        be_q2 = st_q2["robot"]["base_eval"]
+        assert be_q2["num_episodes"] == 1
+        assert be_q2["num_successes"] == 0
+        assert be_q2["success_rate"] == 0.0
+        assert "bc_policy_step_20000" in be_q2["available_eval_video_ckpts"]
+        assert "bc_policy_step_40000" in be_q2["available_eval_video_ckpts"]
+
+        # Fast local-only endpoint for dropdown switching without loading checkpoint or proxying Server PC
+        _, hist_fast1 = _http_json(
+            f"{rob_url}/api/robot/base_eval_history?{urllib.parse.urlencode({'ckpt_path': rel_ckpt})}"
+        )
+        assert hist_fast1["ok"] is True
+        assert hist_fast1["num_episodes"] == 2
+        assert hist_fast1["num_successes"] == 2
+        assert hist_fast1["success_rate"] == 1.0
+        assert hist_fast1["history_dir"] == "outputs/base_eval_task/eval_videos/base/bc_policy_step_20000"
+        assert (
+            hist_fast1["last_video_path"]
+            == "outputs/base_eval_task/eval_videos/base/bc_policy_step_20000/trial_002_success_4steps.mp4"
+        )
+
+        _, hist_fast2 = _http_json(
+            f"{rob_url}/api/robot/base_eval_history?{urllib.parse.urlencode({'ckpt_path': rel_ckpt2})}"
+        )
+        assert hist_fast2["ok"] is True
+        assert hist_fast2["num_episodes"] == 1
+        assert hist_fast2["num_successes"] == 0
+        assert hist_fast2["success_rate"] == 0.0
+
+        _, js_bytes = _http_bytes(f"{rob_url}/static/app.js")
+        js_src = js_bytes.decode("utf-8")
+        assert "/api/robot/base_eval_history" in js_src
+        assert "refreshBaseEvalHistory" in js_src
+        assert "scheduleNextPoll" in js_src
+        assert "_lastAppliedPollSeq" in js_src
+        assert "setInterval(pollState" not in js_src
+
+        # Simulated Web GUI restart: fresh RobotSessionManager recovers full disk history & success rate
+        rm2 = RobotSessionManager(repo_root=rob_root, cfg=cfg, mock=True, device="cpu")
+        try:
+            st_restarted = rm2.get_state(base_eval_ckpt=rel_ckpt)["base_eval"]
+            assert st_restarted["num_episodes"] == 2
+            assert st_restarted["num_successes"] == 2
+            assert st_restarted["success_rate"] == 1.0
+            assert [x["trial"] for x in st_restarted["history"]] == [1, 2]
+            assert [x["steps"] for x in st_restarted["history"]] == [4, 4]
+            assert (
+                st_restarted["last_video_path"]
+                == "outputs/base_eval_task/eval_videos/base/bc_policy_step_20000/trial_002_success_4steps.mp4"
+            )
+        finally:
+            rm2.shutdown()
+    finally:
+        rob_gui.shutdown()
+        rm.shutdown()
+        srv_gui.shutdown()
         cm.shutdown()

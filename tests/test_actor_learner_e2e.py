@@ -9,7 +9,14 @@ from cover_real.constants import IMAGE_SIZE, PIPER_ACTION_DIM, STATE_KEY
 from cover_real.data.episode_dataset import EpisodeDataset, EpisodeRecorder
 from cover_real.envs.real_env import RealRobotEnv
 from cover_real.policies import DiffusionConfig, DiffusionPolicy, save_policy
-from cover_real.rl.config import ActorConfig, CriticConfig, QAgentConfig, RLAlgoConfig, VitEncoderConfig
+from cover_real.rl.config import (
+    ActorConfig,
+    CriticConfig,
+    QAgentConfig,
+    RLAlgoConfig,
+    VitEncoderConfig,
+    compute_progressive_epsilon,
+)
 from cover_real.robots.mock_robot import MockRobot
 from cover_real.runtime.actor_runner import ActorRunner
 from cover_real.runtime.ipc import EpisodeClient, EpisodeServer
@@ -318,3 +325,185 @@ def test_warmup_modes_w2_w3_and_force_finish_rpc(tmp_path):
         actor.close()
         real_env.close()
         server.stop()
+
+
+def test_policy_decorator_progressive_exploration_schedule_and_eval_determinism(tmp_path):
+    assert compute_progressive_epsilon(0, 1500, 10000) == 0.0
+    assert compute_progressive_epsilon(1500, 1500, 10000) == 0.0
+    assert abs(compute_progressive_epsilon(5750, 1500, 10000) - 0.5) < 1e-9
+    assert compute_progressive_epsilon(10000, 1500, 10000) == 1.0
+    assert compute_progressive_epsilon(12000, 1500, 10000) == 1.0
+
+    demo_dir, bc_ckpt = _build_demo_and_diffusion(tmp_path)
+    agent_cfg, algo_cfg = _small_cfgs(
+        warmup_mode="pure_base",
+        learning_starts=4,
+        critic_warmup_steps=1,
+        progressive_exploration_enable=True,
+        progressive_exploration_start_steps=4,
+        progressive_exploration_end_steps=8,
+        progressive_exploration_granularity="step",
+    )
+    server = EpisodeServer(host="127.0.0.1", port=0, broadcast_port=0)
+    learner = LearnerEngine(
+        dataset_dir=demo_dir,
+        bc_ckpt_path=bc_ckpt,
+        agent_cfg=agent_cfg,
+        algo_cfg=algo_cfg,
+        server=server,
+        work_dir=tmp_path / "prog_work",
+        ddim_steps=3,
+        embed_fn=_mock_dino_embed,
+    )
+    server.start()
+    host, port = server.address
+    real_env = RealRobotEnv(
+        robot=MockRobot(action_dim=PIPER_ACTION_DIM),
+        cameras={"main": MockCamera(320, 240, 60), "wrist": MockCamera(320, 240, 90)},
+        control_freq=200.0,
+    )
+    real_env.connect()
+    # Local ddim_steps=7 differs from Learner ddim_steps=3 -> Actor must align to Learner's 3
+    actor = ActorRunner.from_remote_learner(
+        real_env=real_env, host=host, port=port, agent_cfg=agent_cfg, algo_cfg=algo_cfg, device="cpu", ddim_steps=7
+    )
+    assert actor.env.base_policy.diffusion.num_inference_steps == 3
+    try:
+        dummy_obs, _ = real_env.reset(move_to_init=False)
+        actor.warmup_done = True
+        fixed_res = torch.full((PIPER_ACTION_DIM,), 0.07, dtype=torch.float32)
+        actor.infer_agent.act = lambda obs, **kw: fixed_res
+
+        # Below start_steps (2 <= 4): epsilon == 0 -> rl outputs 0, eval still deterministic fixed_res
+        actor.learner_online_steps = 2
+        assert actor.current_progressive_epsilon == 0.0
+        assert torch.allclose(actor._select_residual_action(dummy_obs, episode_mode="rl"), torch.zeros(PIPER_ACTION_DIM))
+        assert torch.allclose(actor._select_residual_action(dummy_obs, episode_mode="eval"), fixed_res)
+
+        # Midpoint (6 in [4, 8]): epsilon == 0.5 -> step granularity mixes zeros and fixed_res
+        actor.learner_online_steps = 6
+        assert abs(actor.current_progressive_epsilon - 0.5) < 1e-6
+        seen_zero = False
+        seen_nonzero = False
+        for _ in range(80):
+            a = actor._select_residual_action(dummy_obs, episode_mode="rl")
+            if float(a.abs().max()) == 0.0:
+                seen_zero = True
+            else:
+                seen_nonzero = True
+        assert seen_zero and seen_nonzero
+
+        # At/above end_steps (10 >= 8): epsilon == 1.0 -> always residual
+        actor.learner_online_steps = 10
+        assert actor.current_progressive_epsilon == 1.0
+        assert torch.allclose(actor._select_residual_action(dummy_obs, episode_mode="rl"), fixed_res)
+
+        # Episode granularity via live set_warmup RPC + genuine Learner state sync
+        learner._forced_warmup_done = True
+        learner.critic_warmed_up = True
+        learner.online_steps = 2
+        rpc_client = EpisodeClient(host=host, port=port)
+        try:
+            resp = rpc_client.request(
+                {"type": "set_warmup", "progressive_exploration_granularity": "episode"}
+            )
+            assert resp["progressive_exploration_granularity"] == "episode"
+        finally:
+            rpc_client.close()
+        actor.sync_weights()
+        assert actor.progressive_exploration_granularity == "episode"
+        assert actor.warmup_done is True
+
+        actor.begin_episode(rollout_kind="train", move_to_init=False)
+        assert actor._active_ep_use_residual is False
+        assert torch.allclose(actor._select_residual_action(dummy_obs, episode_mode="rl"), torch.zeros(PIPER_ACTION_DIM))
+        actor.finalize_episode("discarded")
+
+        learner.online_steps = 10
+        learner._publish_weights()
+        actor.sync_weights()
+        actor.begin_episode(rollout_kind="train", move_to_init=False)
+        assert actor._active_ep_use_residual is True
+        assert torch.allclose(actor._select_residual_action(dummy_obs, episode_mode="rl"), fixed_res)
+        actor.finalize_episode("discarded")
+    finally:
+        actor.close()
+        real_env.close()
+        server.stop()
+
+
+def test_learner_offline_buffer_disk_cache_hit_and_invalidation(tmp_path, monkeypatch):
+    import cover_real.runtime.learner_engine as le_mod
+    from cover_real.lane.reward_shaper import LaNERewardShaper
+
+    demo_dir, bc_ckpt = _build_demo_and_diffusion(tmp_path)
+    agent_cfg, algo_cfg = _small_cfgs()
+    work_dir = tmp_path / "cached_work"
+
+    # 1) Cold start -> builds offline_rb and writes offline_rb_cache + meta
+    s1 = EpisodeServer(host="127.0.0.1", port=0, broadcast_port=0)
+    l1 = LearnerEngine(
+        dataset_dir=demo_dir,
+        bc_ckpt_path=bc_ckpt,
+        agent_cfg=agent_cfg,
+        algo_cfg=algo_cfg,
+        server=s1,
+        work_dir=work_dir,
+        embed_fn=_mock_dino_embed,
+        use_offline_cache=True,
+    )
+    try:
+        assert l1.offline_cache_hit is False
+        assert (work_dir / "offline_rb_cache").is_dir()
+        assert (work_dir / "offline_rb_cache_meta.json").is_file()
+        expected_len = len(l1.offline_rb)
+        expected_dino = l1.offline_rb[:expected_len]["dino"].clone()
+    finally:
+        s1.stop()
+
+    # 2) Warm start -> cache hit must skip populate_offline_buffer & precompute_buffer_dino
+    def _fail_rebuild(*args, **kwargs):
+        raise AssertionError("Cache hit must not rebuild offline buffer or recompute DINO embeddings")
+
+    monkeypatch.setattr(le_mod, "populate_offline_buffer", _fail_rebuild)
+    monkeypatch.setattr(LaNERewardShaper, "precompute_buffer_dino", _fail_rebuild)
+
+    s2 = EpisodeServer(host="127.0.0.1", port=0, broadcast_port=0)
+    l2 = LearnerEngine(
+        dataset_dir=demo_dir,
+        bc_ckpt_path=bc_ckpt,
+        agent_cfg=agent_cfg,
+        algo_cfg=algo_cfg,
+        server=s2,
+        work_dir=work_dir,
+        embed_fn=_mock_dino_embed,
+        use_offline_cache=True,
+    )
+    try:
+        assert l2.offline_cache_hit is True
+        assert len(l2.offline_rb) == expected_len
+        assert torch.allclose(l2.offline_rb[:expected_len]["dino"], expected_dino)
+        sample_b = l2.offline_rb.sample(2)
+        assert "dino" in sample_b.keys()
+    finally:
+        s2.stop()
+
+    # 3) Cache invalidation when ddim_steps changes -> rebuilds cleanly
+    monkeypatch.undo()
+    s3 = EpisodeServer(host="127.0.0.1", port=0, broadcast_port=0)
+    l3 = LearnerEngine(
+        dataset_dir=demo_dir,
+        bc_ckpt_path=bc_ckpt,
+        agent_cfg=agent_cfg,
+        algo_cfg=algo_cfg,
+        server=s3,
+        work_dir=work_dir,
+        ddim_steps=4,
+        embed_fn=_mock_dino_embed,
+        use_offline_cache=True,
+    )
+    try:
+        assert l3.offline_cache_hit is False
+        assert len(l3.offline_rb) == expected_len
+    finally:
+        s3.stop()

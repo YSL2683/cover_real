@@ -12,7 +12,12 @@ from cover_real.constants import BASE_ACTION_KEY, CAMERA_KEYS, IMAGE_SIZE, MAIN_
 from cover_real.envs.real_env import RealRobotEnv
 from cover_real.envs.residual_wrapper import ResidualEnvWrapper
 from cover_real.policies import load_policy_from_payload
-from cover_real.rl.config import QAgentConfig, RLAlgoConfig
+from cover_real.rl.config import (
+    VALID_PROGRESSIVE_GRANULARITIES,
+    QAgentConfig,
+    RLAlgoConfig,
+    compute_progressive_epsilon,
+)
 from cover_real.rl.normalization import ActionScaler, StateStandardizer
 from cover_real.rl.q_agent import ActorInferenceAgent
 from cover_real.rl.utils import schedule
@@ -62,6 +67,11 @@ class ActorRunner:
         self.warmup_mode: str = self.algo_cfg.warmup_mode
         self.warmup_pure_base_episodes: int = int(self.algo_cfg.warmup_pure_base_episodes)
         self.random_action_noise_scale: float = float(self.algo_cfg.random_action_noise_scale)
+        self.progressive_exploration_enable: bool = bool(self.algo_cfg.progressive_exploration_enable)
+        self.progressive_exploration_start_steps: int = int(self.algo_cfg.progressive_exploration_start_steps)
+        self.progressive_exploration_end_steps: int = int(self.algo_cfg.progressive_exploration_end_steps)
+        self.progressive_exploration_granularity: str = str(self.algo_cfg.progressive_exploration_granularity)
+        self._active_ep_use_residual: bool = True
         self.moving_avg_sr: float = 0.0
         self.best_ma_sr: float = 0.0
         self.stddev_schedule = f"linear({self.algo_cfg.stddev_max},{self.algo_cfg.stddev_min},{self.algo_cfg.stddev_step})"
@@ -81,7 +91,8 @@ class ActorRunner:
         fp16_base: bool = False,
         broadcast_port: int | None = None,
         authkey: bytes = DEFAULT_AUTHKEY,
-        connect_timeout_s: float = 30.0,
+        connect_timeout_s: float = 60.0,
+        bootstrap_timeout_ms: int = 60_000,
     ) -> ActorRunner:
         """Bootstrap BasePolicy, Normalization stats, and ZMQ SUB weight channel from a Learner."""
         client = EpisodeClient(host=host, port=port, broadcast_port=broadcast_port, authkey=authkey)
@@ -89,8 +100,12 @@ class ActorRunner:
         last_err = None
         boot = None
         while time.time() < deadline:
+            rem_ms = int((deadline - time.time()) * 1000)
+            if rem_ms <= 0:
+                break
+            per_call_ms = max(1000, min(int(bootstrap_timeout_ms), rem_ms))
             try:
-                boot = client.request({"type": "get_bootstrap"}, timeout_ms=5000)
+                boot = client.request({"type": "get_bootstrap"}, timeout_ms=per_call_ms)
                 break
             except Exception as e:
                 last_err = e
@@ -102,7 +117,17 @@ class ActorRunner:
             )
 
         stats = boot["dataset_stats"]
-        eff_ddim = ddim_steps if ddim_steps is not None else boot.get("ddim_steps")
+        boot_ddim = boot.get("ddim_steps")
+        if boot_ddim is not None:
+            if ddim_steps is not None and int(ddim_steps) != int(boot_ddim):
+                print(
+                    f"[Actor] WARNING: Local ddim_steps={ddim_steps} differs from Learner ddim_steps={boot_ddim}; "
+                    f"using Learner ddim_steps={boot_ddim} to match offline buffer.",
+                    flush=True,
+                )
+            eff_ddim = int(boot_ddim)
+        else:
+            eff_ddim = ddim_steps
         base_policy = load_policy_from_payload(boot["bc_payload"], device=device, ddim_steps=eff_ddim)
         scaler = ActionScaler.from_dataset_stats(stats["action"], action_scale=agent_cfg.actor.action_scale)
         stdizer = StateStandardizer.from_dataset_stats(stats[STATE_KEY])
@@ -145,6 +170,18 @@ class ActorRunner:
         self.random_action_noise_scale = float(
             payload.get("random_action_noise_scale", self.random_action_noise_scale)
         )
+        self.progressive_exploration_enable = bool(
+            payload.get("progressive_exploration_enable", self.progressive_exploration_enable)
+        )
+        self.progressive_exploration_start_steps = int(
+            payload.get("progressive_exploration_start_steps", self.progressive_exploration_start_steps)
+        )
+        self.progressive_exploration_end_steps = int(
+            payload.get("progressive_exploration_end_steps", self.progressive_exploration_end_steps)
+        )
+        gran = payload.get("progressive_exploration_granularity", self.progressive_exploration_granularity)
+        if gran in VALID_PROGRESSIVE_GRANULARITIES:
+            self.progressive_exploration_granularity = str(gran)
         self.moving_avg_sr = float(payload.get("moving_avg_sr", self.moving_avg_sr))
         self.best_ma_sr = float(payload.get("best_ma_sr", self.best_ma_sr))
 
@@ -191,6 +228,17 @@ class ActorRunner:
             return "warmup_noisy"
         return "rl"
 
+    @property
+    def current_progressive_epsilon(self) -> float:
+        if not self.progressive_exploration_enable:
+            return 1.0
+        live_steps = self.learner_online_steps + (len(self._active_ep["actions"]) if self._active_ep is not None else 0)
+        return compute_progressive_epsilon(
+            live_steps,
+            self.progressive_exploration_start_steps,
+            self.progressive_exploration_end_steps,
+        )
+
     def _select_residual_action(self, obs: dict[str, torch.Tensor], *, episode_mode: str) -> torch.Tensor:
         if episode_mode in ("base_eval", "warmup_pure"):
             return torch.zeros(self.action_dim, dtype=torch.float32)
@@ -198,6 +246,15 @@ class ActorRunner:
             return self.infer_agent.act(obs, eval_mode=True, stddev=0.0, cpu=True)
         if episode_mode == "warmup_noisy":
             return (torch.rand(self.action_dim) * 2.0 - 1.0) * self.random_action_noise_scale
+
+        if self.progressive_exploration_enable:
+            if self.progressive_exploration_granularity == "episode":
+                if not self._active_ep_use_residual:
+                    return torch.zeros(self.action_dim, dtype=torch.float32)
+            else:
+                eps = self.current_progressive_epsilon
+                if eps <= 0.0 or (eps < 1.0 and float(torch.rand(1).item()) >= eps):
+                    return torch.zeros(self.action_dim, dtype=torch.float32)
 
         stddev = schedule(self.stddev_schedule, self.learner_online_steps)
         act = self.infer_agent.act(obs, eval_mode=False, stddev=stddev, cpu=True)
@@ -220,6 +277,15 @@ class ActorRunner:
 
         self.sync_weights(allow_rpc_fallback=True)
         episode_mode = self._resolve_episode_mode(rollout_kind)
+        if (
+            episode_mode == "rl"
+            and self.progressive_exploration_enable
+            and self.progressive_exploration_granularity == "episode"
+        ):
+            eps = self.current_progressive_epsilon
+            self._active_ep_use_residual = bool(float(torch.rand(1).item()) < eps)
+        else:
+            self._active_ep_use_residual = True
         obs, info = self.env.safe_reset(
             open_gripper_first=True,
             move_to_init=move_to_init,

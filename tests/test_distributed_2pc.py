@@ -7,6 +7,7 @@ from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
+import zmq
 
 from cover_real.cameras.mock_camera import MockCamera
 from cover_real.constants import IMAGE_SIZE, PIPER_ACTION_DIM
@@ -296,4 +297,24 @@ def test_2pc_stateless_actor_bootstrap_and_rpc_weights(tmp_path):
     finally:
         actor.close()
         robot_env.close()
+        server.stop()
+
+
+def test_episode_client_request_updates_socket_timeouts():
+    server = EpisodeServer(host="127.0.0.1", port=0, broadcast_port=0)
+    server.start()
+    host, port = server.address
+    client = EpisodeClient(host=host, port=port)
+    try:
+        r1 = client.request({"type": "ping"}, timeout_ms=250)
+        assert r1["ok"] is True
+        assert client._rpc_sock.getsockopt(zmq.RCVTIMEO) == 250
+        assert client._rpc_sock.getsockopt(zmq.SNDTIMEO) == 250
+
+        r2 = client.request({"type": "ping"}, timeout_ms=42000)
+        assert r2["ok"] is True
+        assert client._rpc_sock.getsockopt(zmq.RCVTIMEO) == 42000
+        assert client._rpc_sock.getsockopt(zmq.SNDTIMEO) == 42000
+    finally:
+        client.close()
         server.stop()

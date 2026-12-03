@@ -16,11 +16,65 @@ from cover_real.data.episode_dataset import EpisodeDataset
 from cover_real.lane.reward_shaper import LaNERewardShaper
 from cover_real.policies import load_policy_from_payload
 from cover_real.rl.buffers import compute_episode_multistep, make_replay_buffer, populate_offline_buffer
-from cover_real.rl.config import VALID_WARMUP_MODES, QAgentConfig, RLAlgoConfig
+from cover_real.rl.config import (
+    VALID_PROGRESSIVE_GRANULARITIES,
+    VALID_WARMUP_MODES,
+    QAgentConfig,
+    RLAlgoConfig,
+    compute_progressive_epsilon,
+)
 from cover_real.rl.normalization import ActionScaler, StateStandardizer
 from cover_real.rl.q_agent import QAgent
 from cover_real.rl.utils import schedule
 from cover_real.runtime.ipc import EpisodeServer
+
+
+def _build_offline_cache_fingerprint(
+    *,
+    dataset_dir: str | Path,
+    dataset: EpisodeDataset,
+    num_offline_episodes: int | None,
+    bc_ckpt_path: str | Path,
+    ddim_steps: int | None,
+    algo_cfg: RLAlgoConfig,
+    action_scale: float,
+    embed_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None,
+) -> dict[str, Any]:
+    ds_dir_resolved = Path(dataset_dir).resolve()
+    meta_path = ds_dir_resolved / "meta.json"
+    bc_path = Path(bc_ckpt_path).resolve()
+    try:
+        meta_st = meta_path.stat()
+        meta_size, meta_mtime_ns = int(meta_st.st_size), int(meta_st.st_mtime_ns)
+    except OSError:
+        meta_size, meta_mtime_ns = 0, 0
+    try:
+        bc_st = bc_path.stat()
+        bc_size, bc_mtime_ns = int(bc_st.st_size), int(bc_st.st_mtime_ns)
+    except OSError:
+        bc_size, bc_mtime_ns = 0, 0
+
+    ep_lengths = [int(ep["state"].shape[0]) for ep in dataset.episodes]
+    return {
+        "version": 1,
+        "dataset_dir": str(ds_dir_resolved),
+        "num_episodes": int(dataset.num_episodes),
+        "num_offline_episodes": int(num_offline_episodes) if num_offline_episodes is not None else None,
+        "episode_lengths": ep_lengths,
+        "meta_size": meta_size,
+        "meta_mtime_ns": meta_mtime_ns,
+        "bc_ckpt": str(bc_path),
+        "bc_size": bc_size,
+        "bc_mtime_ns": bc_mtime_ns,
+        "ddim_steps": int(ddim_steps) if ddim_steps is not None else None,
+        "n_step": int(algo_cfg.n_step),
+        "gamma": float(algo_cfg.gamma),
+        "action_scale": float(action_scale),
+        "has_dino": algo_cfg.reward_type.lower() != "none",
+        "embed_fn_name": (
+            getattr(embed_fn, "__name__", type(embed_fn).__name__) if embed_fn is not None else None
+        ),
+    }
 
 
 class LearnerEngine:
@@ -46,6 +100,7 @@ class LearnerEngine:
         num_offline_episodes: int | None = None,
         resume: bool = False,
         embed_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
+        use_offline_cache: bool = True,
     ):
         self.agent_cfg = agent_cfg
         self.algo_cfg = algo_cfg
@@ -78,7 +133,6 @@ class LearnerEngine:
             "action_dim": self.action_dim,
             "ddim_steps": ddim_steps,
         }
-        base_policy = load_policy_from_payload(bc_payload_cpu, device=self.device, ddim_steps=ddim_steps)
 
         self.online_batch_size = int(algo_cfg.batch_size * (1.0 - algo_cfg.offline_fraction))
         self.offline_batch_size = algo_cfg.batch_size - self.online_batch_size
@@ -89,26 +143,79 @@ class LearnerEngine:
         shutil.rmtree(online_scratch, ignore_errors=True)
 
         est_offline = max(1, len(dataset) - dataset.num_episodes)
+        expected_offline_len = sum(ep["state"].shape[0] - 1 for ep in dataset.episodes if ep["state"].shape[0] >= 2)
         self.offline_rb = make_replay_buffer(
             max_size=est_offline,
             batch_size=max(1, self.offline_batch_size),
             scratch_dir=offline_scratch,
         )
-        print(
-            f"[Learner] Populating offline buffer ({dataset.num_episodes} eps, {est_offline} steps) on {self.device}...",
-            flush=True,
-        )
-        populate_offline_buffer(
+
+        offline_cache_dir = self.work_dir / "offline_rb_cache"
+        offline_cache_meta = self.work_dir / "offline_rb_cache_meta.json"
+        fingerprint = _build_offline_cache_fingerprint(
+            dataset_dir=dataset_dir,
             dataset=dataset,
-            rb=self.offline_rb,
-            action_scaler=self.action_scaler,
-            state_standardizer=self.state_standardizer,
-            n_steps=algo_cfg.n_step,
-            gamma=algo_cfg.gamma,
-            base_policy=base_policy,
-            device=self.device,
+            num_offline_episodes=num_offline_episodes,
+            bc_ckpt_path=bc_ckpt_path,
+            ddim_steps=ddim_steps,
+            algo_cfg=algo_cfg,
+            action_scale=agent_cfg.actor.action_scale,
+            embed_fn=embed_fn,
         )
-        del base_policy
+        has_dino = bool(fingerprint["has_dino"])
+        self.offline_cache_hit = False
+
+        if use_offline_cache and expected_offline_len > 0 and offline_cache_meta.is_file() and offline_cache_dir.is_dir():
+            try:
+                stored_meta = json.loads(offline_cache_meta.read_text(encoding="utf-8"))
+                if stored_meta == fingerprint:
+                    cached_td = TensorDict.load_memmap(str(offline_cache_dir))
+                    if len(cached_td) == expected_offline_len and (
+                        not has_dino
+                        or ("dino" in cached_td.keys() and ("next", "dino") in cached_td.keys(include_nested=True))
+                    ):
+                        for start in range(0, len(cached_td), 2048):
+                            self.offline_rb.extend(cached_td[start : start + 2048])
+                        has_stored_dino = (
+                            not has_dino or "dino" in self.offline_rb._storage._storage.keys()
+                        )
+                        if len(self.offline_rb) == expected_offline_len and has_stored_dino:
+                            self.offline_cache_hit = True
+                            print(
+                                f"[Learner] Loaded cached offline buffer ({len(self.offline_rb)} steps) "
+                                f"from {offline_cache_dir}",
+                                flush=True,
+                            )
+            except Exception as exc:
+                print(
+                    f"[Learner] Warning: failed to load offline buffer cache ({exc}); rebuilding...",
+                    flush=True,
+                )
+                self.offline_cache_hit = False
+                shutil.rmtree(offline_scratch, ignore_errors=True)
+                self.offline_rb = make_replay_buffer(
+                    max_size=est_offline,
+                    batch_size=max(1, self.offline_batch_size),
+                    scratch_dir=offline_scratch,
+                )
+
+        if not self.offline_cache_hit:
+            base_policy = load_policy_from_payload(bc_payload_cpu, device=self.device, ddim_steps=ddim_steps)
+            print(
+                f"[Learner] Populating offline buffer ({dataset.num_episodes} eps, {est_offline} steps) on {self.device}...",
+                flush=True,
+            )
+            populate_offline_buffer(
+                dataset=dataset,
+                rb=self.offline_rb,
+                action_scaler=self.action_scaler,
+                state_standardizer=self.state_standardizer,
+                n_steps=algo_cfg.n_step,
+                gamma=algo_cfg.gamma,
+                base_policy=base_policy,
+                device=self.device,
+            )
+            del base_policy
 
         self.online_rb = make_replay_buffer(
             max_size=algo_cfg.buffer_size,
@@ -143,7 +250,26 @@ class LearnerEngine:
             z_dim=algo_cfg.z_dim,
             embed_fn=embed_fn,
         )
-        self.lane_shaper.precompute_buffer_dino(self.offline_rb)
+        if not self.offline_cache_hit:
+            self.lane_shaper.precompute_buffer_dino(self.offline_rb)
+            if use_offline_cache and len(self.offline_rb) > 0:
+                tmp_cache = self.work_dir / ".offline_rb_cache.tmp"
+                tmp_meta = self.work_dir / ".offline_rb_cache_meta.json.tmp"
+                try:
+                    shutil.rmtree(tmp_cache, ignore_errors=True)
+                    self.offline_rb[: len(self.offline_rb)].memmap(str(tmp_cache), copy_existing=True)
+                    shutil.rmtree(offline_cache_dir, ignore_errors=True)
+                    tmp_cache.replace(offline_cache_dir)
+                    tmp_meta.write_text(json.dumps(fingerprint, sort_keys=True), encoding="utf-8")
+                    tmp_meta.replace(offline_cache_meta)
+                    print(
+                        f"[Learner] Saved offline buffer cache ({len(self.offline_rb)} steps) -> {offline_cache_dir}",
+                        flush=True,
+                    )
+                except Exception as exc:
+                    print(f"[Learner] Warning: failed to persist offline buffer cache: {exc}", flush=True)
+                    shutil.rmtree(tmp_cache, ignore_errors=True)
+                    tmp_meta.unlink(missing_ok=True)
         if e2c_dir is not None and Path(e2c_dir).exists():
             self.lane_shaper.load_pretrained_e2c(e2c_dir)
         self.lane_shaper.initialize_demos()
@@ -190,6 +316,16 @@ class LearnerEngine:
     @property
     def is_warmup_done(self) -> bool:
         return (self._forced_warmup_done or self.online_steps >= self.algo_cfg.learning_starts) and self.critic_warmed_up
+
+    @property
+    def progressive_epsilon(self) -> float:
+        if not self.algo_cfg.progressive_exploration_enable:
+            return 1.0
+        return compute_progressive_epsilon(
+            self.online_steps,
+            self.algo_cfg.progressive_exploration_start_steps,
+            self.algo_cfg.progressive_exploration_end_steps,
+        )
 
     @property
     def moving_avg_sr(self) -> float:
@@ -347,6 +483,7 @@ class LearnerEngine:
             log_rec["eval_episodes"] = int(self.eval_episodes)
             log_rec["base_eval_episodes"] = int(self.base_eval_episodes)
             log_rec["best_ma_sr"] = float(self.best_ma_sr)
+            log_rec["progressive_epsilon"] = float(self.progressive_epsilon)
             self._pending_episode_logs.append(log_rec)
 
         with open(self.metrics_history_path, "a", encoding="utf-8") as fp:
@@ -373,6 +510,18 @@ class LearnerEngine:
         with self._weights_lock:
             weight_seq = self._weight_seq
 
+        max_allowed_grads = int(self.online_steps * self.algo_cfg.target_utd)
+        if not self._forced_warmup_done and self.online_steps < self.algo_cfg.learning_starts:
+            learner_state = "warmup_collect"
+        elif not self.critic_warmed_up:
+            learner_state = "critic_warmup"
+        elif self.algo_cfg.pause_update_during_episode and self.actor_is_running:
+            learner_state = "paused_during_ep"
+        elif self.grad_steps >= max_allowed_grads:
+            learner_state = "idle_utd_cap"
+        else:
+            learner_state = "training"
+
         return {
             "ok": True,
             "online_steps": self.online_steps,
@@ -383,6 +532,9 @@ class LearnerEngine:
             "base_eval_episodes": self.base_eval_episodes,
             "base_eval_successes": self.base_eval_successes,
             "grad_steps": self.grad_steps,
+            "max_allowed_grads": max_allowed_grads,
+            "learner_state": learner_state,
+            "weight_publish_interval": int(self.algo_cfg.weight_publish_interval),
             "actor_updates": self.actor_updates,
             "critic_warmed_up": self.critic_warmed_up,
             "forced_warmup_done": self._forced_warmup_done,
@@ -390,6 +542,11 @@ class LearnerEngine:
             "warmup_mode": self.algo_cfg.warmup_mode,
             "warmup_pure_base_episodes": self.algo_cfg.warmup_pure_base_episodes,
             "random_action_noise_scale": self.algo_cfg.random_action_noise_scale,
+            "progressive_exploration_enable": bool(self.algo_cfg.progressive_exploration_enable),
+            "progressive_exploration_start_steps": int(self.algo_cfg.progressive_exploration_start_steps),
+            "progressive_exploration_end_steps": int(self.algo_cfg.progressive_exploration_end_steps),
+            "progressive_exploration_granularity": self.algo_cfg.progressive_exploration_granularity,
+            "progressive_epsilon": float(self.progressive_epsilon),
             "learning_starts": self.algo_cfg.learning_starts,
             "critic_warmup_steps": self.algo_cfg.critic_warmup_steps,
             "target_utd": self.algo_cfg.target_utd,
@@ -426,6 +583,11 @@ class LearnerEngine:
                 "warmup_mode": self.algo_cfg.warmup_mode,
                 "warmup_pure_base_episodes": self.algo_cfg.warmup_pure_base_episodes,
                 "random_action_noise_scale": self.algo_cfg.random_action_noise_scale,
+                "progressive_exploration_enable": bool(self.algo_cfg.progressive_exploration_enable),
+                "progressive_exploration_start_steps": int(self.algo_cfg.progressive_exploration_start_steps),
+                "progressive_exploration_end_steps": int(self.algo_cfg.progressive_exploration_end_steps),
+                "progressive_exploration_granularity": self.algo_cfg.progressive_exploration_granularity,
+                "progressive_epsilon": float(self.progressive_epsilon),
                 "moving_avg_sr": self.moving_avg_sr,
                 "best_ma_sr": self.best_ma_sr,
             }
@@ -461,6 +623,20 @@ class LearnerEngine:
             self.algo_cfg.warmup_pure_base_episodes = max(0, int(req["warmup_pure_base_episodes"]))
         if "random_action_noise_scale" in req and req["random_action_noise_scale"] is not None:
             self.algo_cfg.random_action_noise_scale = max(0.0, float(req["random_action_noise_scale"]))
+        if "progressive_exploration_enable" in req and req["progressive_exploration_enable"] is not None:
+            self.algo_cfg.progressive_exploration_enable = bool(req["progressive_exploration_enable"])
+        if "progressive_exploration_start_steps" in req and req["progressive_exploration_start_steps"] is not None:
+            self.algo_cfg.progressive_exploration_start_steps = max(0, int(req["progressive_exploration_start_steps"]))
+        if "progressive_exploration_end_steps" in req and req["progressive_exploration_end_steps"] is not None:
+            self.algo_cfg.progressive_exploration_end_steps = max(0, int(req["progressive_exploration_end_steps"]))
+        if "progressive_exploration_granularity" in req and req["progressive_exploration_granularity"] is not None:
+            gran = str(req["progressive_exploration_granularity"])
+            if gran not in VALID_PROGRESSIVE_GRANULARITIES:
+                return {
+                    "ok": False,
+                    "error": f"Invalid progressive_exploration_granularity {gran!r}; expected {VALID_PROGRESSIVE_GRANULARITIES}",
+                }
+            self.algo_cfg.progressive_exploration_granularity = gran
 
         if req.get("force_finish_warmup", False):
             res = self.force_finish_warmup()
@@ -486,6 +662,11 @@ class LearnerEngine:
                 "warmup_mode": self.algo_cfg.warmup_mode,
                 "warmup_pure_base_episodes": self.algo_cfg.warmup_pure_base_episodes,
                 "random_action_noise_scale": self.algo_cfg.random_action_noise_scale,
+                "progressive_exploration_enable": bool(self.algo_cfg.progressive_exploration_enable),
+                "progressive_exploration_start_steps": int(self.algo_cfg.progressive_exploration_start_steps),
+                "progressive_exploration_end_steps": int(self.algo_cfg.progressive_exploration_end_steps),
+                "progressive_exploration_granularity": self.algo_cfg.progressive_exploration_granularity,
+                "progressive_epsilon": float(self.progressive_epsilon),
                 "moving_avg_sr": self.moving_avg_sr,
                 "best_ma_sr": self.best_ma_sr,
             }
@@ -695,6 +876,7 @@ class LearnerEngine:
             metrics["buffer/offline_size"] = float(len(self.offline_rb))
             metrics["training/actor_lr"] = actor_lr
             metrics["training/stddev"] = float(stddev)
+            metrics["training/progressive_epsilon"] = float(self.progressive_epsilon)
             metrics["training/grad_steps"] = float(self.grad_steps)
             metrics["training/online_steps"] = float(self.online_steps)
             metrics["timing/batch_sample_ms"] = float(batch_sample_ms)

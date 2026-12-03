@@ -17,6 +17,24 @@ from cover_real.web.robot_manager import RobotSessionManager
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 
+def _resolve_safe_bc_ckpt(repo_root: Path, rel_path: str) -> tuple[int, Path | None, str | None]:
+    raw_str = (rel_path or "").strip()
+    if not raw_str:
+        return 400, None, "Missing 'path' parameter"
+    raw_p = Path(raw_str)
+    if raw_p.is_absolute():
+        return 403, None, "Absolute checkpoint paths are forbidden"
+    ckpt_root = (repo_root / "checkpoints").resolve()
+    resolved = (repo_root / raw_p).resolve()
+    if ckpt_root not in resolved.parents:
+        return 403, None, "Checkpoint path must reside under checkpoints/"
+    if resolved.suffix != ".pt" or resolved.stem.endswith("_train_state"):
+        return 400, None, "Invalid checkpoint file"
+    if not resolved.is_file():
+        return 404, None, f"Checkpoint not found: {raw_str}"
+    return 200, resolved, None
+
+
 class WebGuiServer:
     """Unified multi-role HTTP + MJPEG Web GUI server (`standalone` | `robot` | `server`)."""
 
@@ -193,7 +211,13 @@ class WebGuiServer:
                     self._serve_file(safe)
                     return
                 if path == "/api/state":
-                    robot_st = gui.robot_manager.get_state() if gui.robot_manager is not None else None
+                    qs = parse_qs(parsed.query)
+                    base_eval_ckpt = (qs.get("base_eval_ckpt") or [""])[0].strip() or None
+                    robot_st = (
+                        gui.robot_manager.get_state(base_eval_ckpt=base_eval_ckpt)
+                        if gui.robot_manager is not None
+                        else None
+                    )
                     compute_st = gui._handle_compute_get_state()
                     active_cfg = gui.compute_manager.cfg if gui.compute_manager is not None else gui.cfg
                     comp_cfg = compute_st.get("config") if isinstance(compute_st, dict) else None
@@ -229,11 +253,61 @@ class WebGuiServer:
                         },
                     )
                     return
+                if path == "/api/robot/base_eval_history":
+                    if gui.robot_manager is None:
+                        self._send_json(404, {"ok": False, "error": "Robot manager unavailable"})
+                        return
+                    qs = parse_qs(parsed.query)
+                    ckpt_path = (qs.get("ckpt_path") or qs.get("base_eval_ckpt") or [""])[0].strip() or None
+                    self._send_json(200, gui.robot_manager.get_base_eval_history(ckpt_path))
+                    return
                 if path == "/api/compute/state":
                     if gui.compute_manager is None:
                         self._send_json(404, {"ok": False, "error": "Compute manager unavailable"})
                         return
                     self._send_json(200, gui.compute_manager.get_state(learner_host="127.0.0.1"))
+                    return
+                if path == "/api/compute/bc_ckpt_meta":
+                    if gui.compute_manager is None:
+                        self._send_json(404, {"ok": False, "error": "Compute manager unavailable"})
+                        return
+                    qs = parse_qs(parsed.query)
+                    req_path = (qs.get("path") or [""])[0]
+                    code, resolved, err = _resolve_safe_bc_ckpt(gui.compute_manager.repo_root, req_path)
+                    if code != 200 or resolved is None:
+                        self._send_json(code, {"ok": False, "error": err or "Invalid checkpoint path"})
+                        return
+                    st = resolved.stat()
+                    rel_str = str(resolved.relative_to(gui.compute_manager.repo_root.resolve()))
+                    self._send_json(
+                        200,
+                        {"ok": True, "rel_path": rel_str, "size": int(st.st_size), "mtime_ns": int(st.st_mtime_ns)},
+                    )
+                    return
+                if path == "/api/compute/download_bc_ckpt":
+                    if gui.compute_manager is None:
+                        self._send_json(404, {"ok": False, "error": "Compute manager unavailable"})
+                        return
+                    qs = parse_qs(parsed.query)
+                    req_path = (qs.get("path") or [""])[0]
+                    code, resolved, err = _resolve_safe_bc_ckpt(gui.compute_manager.repo_root, req_path)
+                    if code != 200 or resolved is None:
+                        self._send_json(code, {"ok": False, "error": err or "Invalid checkpoint path"})
+                        return
+                    st = resolved.stat()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(int(st.st_size)))
+                    self.send_header("X-File-Size", str(int(st.st_size)))
+                    self.send_header("X-File-Mtime-Ns", str(int(st.st_mtime_ns)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    with open(resolved, "rb") as fp:
+                        while True:
+                            chunk = fp.read(1024 * 1024)
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
                     return
                 if path in ("/api/video/main", "/api/video/wrist"):
                     self._serve_mjpeg(path.rsplit("/", 1)[-1])
@@ -353,6 +427,24 @@ class WebGuiServer:
                         res = rm.rl_stop_to_judge()
                     elif action == "rl_judge":
                         res = rm.rl_judge(data.get("outcome", ""))
+                    elif action == "base_eval_load":
+                        res = rm.base_eval_load(
+                            ckpt_path=data.get("ckpt_path", ""),
+                            ddim_steps=int(data["ddim_steps"]) if data.get("ddim_steps") is not None else None,
+                            max_steps=int(data["max_steps"]) if data.get("max_steps") is not None else None,
+                            fp16=data.get("fp16"),
+                        )
+                    elif action == "base_eval_unload":
+                        res = rm.base_eval_unload()
+                    elif action == "base_eval_start":
+                        res = rm.base_eval_start(
+                            max_steps=int(data["max_steps"]) if data.get("max_steps") is not None else None,
+                            record_video=data.get("record_video"),
+                        )
+                    elif action == "base_eval_stop_to_judge":
+                        res = rm.base_eval_stop_to_judge()
+                    elif action == "base_eval_judge":
+                        res = rm.base_eval_judge(data.get("outcome", ""))
                     elif action == "safe_reset":
                         res = rm.safe_reset()
                     elif action == "estop":
@@ -432,6 +524,18 @@ class WebGuiServer:
                             target_utd=float(data.get("target_utd", 4.0)),
                             e2c_mode=data.get("e2c_mode", "decoupled"),
                             moving_avg_window=int(data.get("moving_avg_window", 10)),
+                            progressive_exploration_enable=data.get("progressive_exploration_enable"),
+                            progressive_exploration_start_steps=(
+                                int(data["progressive_exploration_start_steps"])
+                                if data.get("progressive_exploration_start_steps") is not None
+                                else None
+                            ),
+                            progressive_exploration_end_steps=(
+                                int(data["progressive_exploration_end_steps"])
+                                if data.get("progressive_exploration_end_steps") is not None
+                                else None
+                            ),
+                            progressive_exploration_granularity=data.get("progressive_exploration_granularity"),
                             device=data.get("device"),
                             dataset_dir=data.get("dataset_dir"),
                             bc_ckpt=data.get("bc_ckpt"),
@@ -449,6 +553,10 @@ class WebGuiServer:
                             warmup_mode=data.get("warmup_mode"),
                             warmup_pure_base_episodes=data.get("warmup_pure_base_episodes"),
                             random_action_noise_scale=data.get("random_action_noise_scale"),
+                            progressive_exploration_enable=data.get("progressive_exploration_enable"),
+                            progressive_exploration_start_steps=data.get("progressive_exploration_start_steps"),
+                            progressive_exploration_end_steps=data.get("progressive_exploration_end_steps"),
+                            progressive_exploration_granularity=data.get("progressive_exploration_granularity"),
                             force_finish_warmup=bool(data.get("force_finish_warmup", False)),
                             learner_host="127.0.0.1",
                         )

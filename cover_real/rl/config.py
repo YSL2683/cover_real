@@ -75,6 +75,16 @@ class QAgentConfig:
 
 
 VALID_WARMUP_MODES = ("hybrid", "noisy_base", "pure_base")
+VALID_PROGRESSIVE_GRANULARITIES = ("step", "episode")
+
+
+def compute_progressive_epsilon(online_steps: int, start_steps: int, end_steps: int) -> float:
+    """Linear Policy Decorator mixing probability epsilon from 0 at start_steps to 1 at end_steps."""
+    if online_steps <= start_steps:
+        return 0.0
+    if end_steps <= start_steps or online_steps >= end_steps:
+        return 1.0
+    return float((online_steps - start_steps) / (end_steps - start_steps))
 
 
 @dataclass
@@ -97,6 +107,10 @@ class RLAlgoConfig:
     stddev_min: float = 0.05
     stddev_step: int = 100_000
     progressive_clipping_steps: int = 0
+    progressive_exploration_enable: bool = False
+    progressive_exploration_start_steps: int = 1_500
+    progressive_exploration_end_steps: int = 10_000
+    progressive_exploration_granularity: str = "step"  # "step" | "episode"
     moving_avg_window: int = 10
 
     reward_type: str = "reward_pbrs_no_mask_nstep_weighted_time"
@@ -117,3 +131,8 @@ class RLAlgoConfig:
     def __post_init__(self) -> None:
         if self.warmup_mode not in VALID_WARMUP_MODES:
             raise ValueError(f"warmup_mode must be one of {VALID_WARMUP_MODES}, got {self.warmup_mode!r}")
+        if self.progressive_exploration_granularity not in VALID_PROGRESSIVE_GRANULARITIES:
+            raise ValueError(
+                f"progressive_exploration_granularity must be one of {VALID_PROGRESSIVE_GRANULARITIES}, "
+                f"got {self.progressive_exploration_granularity!r}"
+            )

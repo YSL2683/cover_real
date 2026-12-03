@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 from typing import Any, Callable
 
@@ -24,6 +25,34 @@ def load_dinov2(device: torch.device | str) -> torch.nn.Module:
     model = torch.hub.load("facebookresearch/dinov2", "dinov2_vits14_reg").to(device)
     model.eval()
     return model
+
+
+_E2C_TIMESTAMP_DIR_RE = re.compile(r"^\d{14}$")
+
+
+def _e2c_required_files(mode: str) -> tuple[str, ...]:
+    return ("e2c_unified.pt",) if mode == "unified" else ("e2c_main.pt", "e2c_wrist.pt")
+
+
+def resolve_e2c_weights_dir(e2c_dir: str | Path, mode: str = "decoupled") -> Path | None:
+    """Resolve an E2C checkpoint directory (direct folder or newest YYYYMMDDHHMMSS run subdir)."""
+    d = Path(e2c_dir)
+    if not d.exists() or not d.is_dir():
+        return None
+    req = _e2c_required_files(mode)
+    if all((d / fname).is_file() for fname in req):
+        return d
+    candidates = [
+        child
+        for child in d.iterdir()
+        if child.is_dir()
+        and _E2C_TIMESTAMP_DIR_RE.fullmatch(child.name)
+        and all((child / fname).is_file() for fname in req)
+    ]
+    if not candidates:
+        return None
+    candidates.sort(key=lambda p: p.name, reverse=True)
+    return candidates[0]
 
 
 class LaNERewardShaper:
@@ -96,13 +125,15 @@ class LaNERewardShaper:
         if len(self.demo_ends) > 1:
             self.demo_starts[1:] = self.demo_ends[:-1] + 1
 
-    def load_pretrained_e2c(self, e2c_dir: str | Path) -> None:
-        d = Path(e2c_dir)
+    def load_pretrained_e2c(self, e2c_dir: str | Path) -> Path:
+        resolved = resolve_e2c_weights_dir(e2c_dir, mode=self.e2c_mode)
+        d = resolved if resolved is not None else Path(e2c_dir)
         if self.e2c_mode == "unified":
             self.e2c_unified.load_state_dict(torch.load(d / "e2c_unified.pt", map_location=self.device, weights_only=True))
         else:
             self.e2c_main.load_state_dict(torch.load(d / "e2c_main.pt", map_location=self.device, weights_only=True))
             self.e2c_wrist.load_state_dict(torch.load(d / "e2c_wrist.pt", map_location=self.device, weights_only=True))
+        return d
 
     @torch.no_grad()
     def embed_images(self, main_u8: torch.Tensor, wrist_u8: torch.Tensor) -> torch.Tensor:

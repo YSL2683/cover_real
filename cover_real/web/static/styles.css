@@ -22,13 +22,13 @@ body {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 10px 16px;
+  gap: 14px;
+  padding: 14px 18px;
   background: #0f172a;
   border-bottom: 1px solid var(--border);
 }
-.brand { display: flex; align-items: center; gap: 10px; }
-.logo { font-weight: 700; font-size: 17px; letter-spacing: 0.4px; }
+.brand { display: flex; align-items: center; gap: 12px; }
+.logo { font-weight: 800; font-size: 26px; letter-spacing: 0.4px; }
 .pill {
   padding: 4px 10px;
   border-radius: 999px;
@@ -37,21 +37,52 @@ body {
   background: #1e293b;
   border: 1px solid var(--border);
 }
-.pill-state { background: #1d4ed8; border-color: #3b82f6; }
+.topbar .pill-info {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 8px 18px;
+  font-size: 18px;
+  font-weight: 700;
+}
+.pill-state {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 230px;
+  min-height: 48px;
+  padding: 10px 24px;
+  font-size: 22px;
+  font-weight: 700;
+  line-height: 1.1;
+  letter-spacing: 0.4px;
+  background: #1d4ed8;
+  border-color: #3b82f6;
+}
 .pill-state.warn { background: #b45309; border-color: #f59e0b; }
 .pill-state.danger { background: #b91c1c; border-color: #ef4444; }
 .pill-state.ok { background: #047857; border-color: #10b981; }
-.watchdogs { display: flex; flex-wrap: wrap; gap: 6px; }
+.watchdogs { display: flex; flex-wrap: wrap; gap: 10px; }
 .wd {
-  padding: 3px 8px;
-  border-radius: 6px;
-  font-size: 11px;
-  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 8px 16px;
+  border-radius: 8px;
+  font-size: 17px;
+  font-weight: 700;
   border: 1px solid var(--border);
 }
 .wd.on { background: rgba(16, 185, 129, 0.16); color: #34d399; border-color: #059669; }
 .wd.off { background: rgba(239, 68, 68, 0.14); color: #fca5a5; border-color: #7f1d1d; }
-.global-actions { display: flex; gap: 8px; }
+.global-actions { display: flex; gap: 10px; }
+.global-actions .btn {
+  min-height: 48px;
+  padding: 10px 22px;
+  border-radius: 8px;
+  font-size: 19px;
+  font-weight: 700;
+}
 .alert-bar {
   padding: 6px 16px;
   background: #111827;

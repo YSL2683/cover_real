@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import os
+import re
+import signal
 import sys
+import threading
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -35,6 +40,24 @@ def _random_crop_batch(imgs_u8: torch.Tensor, size: int = DINO_CROP_SIZE) -> tor
     return out
 
 
+_TIMESTAMP_DIR_RE = re.compile(r"^\d{14}$")
+
+
+def _local_timestamp_str() -> str:
+    """Return YYYYMMDDHHMMSS in local timezone (defaulting UTC containers to KST when TZ is unset)."""
+    now = datetime.now().astimezone()
+    offset = now.utcoffset()
+    if not os.environ.get("TZ") and offset is not None and offset == timedelta(0):
+        now = datetime.now(timezone(timedelta(hours=9)))
+    return now.strftime("%Y%m%d%H%M%S")
+
+
+def _atomic_torch_save(state_dict: dict[str, torch.Tensor], dst: Path) -> None:
+    tmp = dst.with_name(f".{dst.name}.tmp.{os.getpid()}")
+    torch.save(state_dict, tmp)
+    os.replace(tmp, dst)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Pretrain Decoupled or Unified MLPE2C on recorded real-robot demos.")
     parser.add_argument("--config", type=str, default="configs/piper_pico_vr.yaml")
@@ -43,6 +66,17 @@ def main():
     parser.add_argument("--mode", type=str, default=None, choices=["decoupled", "unified"])
     parser.add_argument("--z-dim", type=int, default=None)
     parser.add_argument("--epochs", type=int, default=None)
+    parser.add_argument(
+        "--save-freq",
+        type=int,
+        default=None,
+        help="Save periodic checkpoints every N epochs (0 disables; defaults to e2c.save_freq or 100)",
+    )
+    parser.add_argument(
+        "--no-timestamp-dir",
+        action="store_true",
+        help="Save directly inside --save-dir instead of creating a YYYYMMDDHHMMSS subdirectory",
+    )
     parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--wandb-project", type=str, default=None)
     parser.add_argument("--wandb-name", type=str, default=None)
@@ -57,12 +91,17 @@ def main():
     z_dim = int(args.z_dim or e2c_cfg.get("z_dim", 8))
     epochs = int(args.epochs or e2c_cfg.get("epochs", 500))
     batch_size = int(e2c_cfg.get("batch_size", 128))
+    save_freq = int(e2c_cfg.get("save_freq", 100) if args.save_freq is None else args.save_freq)
     mse_tol = e2c_cfg.get("mse_tol", 0.01)
     action_scale = float(cfg.get("agent", {}).get("actor", {}).get("action_scale", 0.1))
 
     dataset_dir = Path(args.dataset_dir or (REPO_ROOT / "data" / cfg["task_name"]))
     ds_name = dataset_dir.resolve().name
-    save_dir = Path(args.save_dir or (REPO_ROOT / "checkpoints" / ds_name / "e2c"))
+    base_save_dir = Path(args.save_dir or (REPO_ROOT / "checkpoints" / ds_name / "e2c"))
+    if args.no_timestamp_dir or _TIMESTAMP_DIR_RE.fullmatch(base_save_dir.name):
+        save_dir = base_save_dir
+    else:
+        save_dir = base_save_dir / _local_timestamp_str()
     save_dir.mkdir(parents=True, exist_ok=True)
 
     ds = EpisodeDataset(dataset_dir)
@@ -103,10 +142,12 @@ def main():
         run_dir=save_dir,
         extra_config={
             "dataset_dir": str(dataset_dir),
+            "base_save_dir": str(base_save_dir),
             "save_dir": str(save_dir),
             "mode": mode,
             "z_dim": z_dim,
             "epochs": epochs,
+            "save_freq": save_freq,
             "batch_size": batch_size,
             "mse_tol": mse_tol,
             "num_episodes": ds.num_episodes,
@@ -122,12 +163,36 @@ def main():
         tags=["e2c", mode, ds_name],
     )
 
-    print(f"[E2C] Pretraining mode={mode} z_dim={z_dim} on {len(tr_ds)} transitions -> {save_dir}", flush=True)
+    def _save_e2c_weights(epoch_tag: str | None = None) -> None:
+        if mode == "unified":
+            pairs = [("e2c_unified", model_u.state_dict())]
+        else:
+            pairs = [("e2c_main", model_m.state_dict()), ("e2c_wrist", model_w.state_dict())]
+        for stem, sd in pairs:
+            _atomic_torch_save(sd, save_dir / f"{stem}.pt")
+            if epoch_tag:
+                _atomic_torch_save(sd, save_dir / f"{stem}_{epoch_tag}.pt")
+
+    print(
+        f"[E2C] Pretraining mode={mode} z_dim={z_dim} save_freq={save_freq} "
+        f"on {len(tr_ds)} transitions -> {save_dir}",
+        flush=True,
+    )
     global_step = 0
+    current_epoch = 0
     final_epoch = 0
     early_stopped = False
+
+    def _sigterm_handler(signum, _frame):
+        raise KeyboardInterrupt(f"Received signal {signum}")
+
+    prev_sigterm = None
+    if threading.current_thread() is threading.main_thread():
+        prev_sigterm = signal.signal(signal.SIGTERM, _sigterm_handler)
+
     try:
         for ep_idx in range(1, epochs + 1):
+            current_epoch = ep_idx
             ep_t0 = time.perf_counter()
             stop_early = False
             n_batches = 0
@@ -233,16 +298,15 @@ def main():
                         f"mse_m={mse_m.item():.5f} mse_w={mse_w.item():.5f}",
                         flush=True,
                     )
+            if save_freq > 0 and ep_idx % save_freq == 0:
+                _save_e2c_weights(f"epoch_{ep_idx:04d}")
+                print(f"[E2C] Saved periodic checkpoint at epoch {ep_idx}/{epochs} -> {save_dir}", flush=True)
             if stop_early:
                 early_stopped = True
                 print(f"[E2C] Reached MSE tolerance ({mse_tol}) at epoch {ep_idx}.", flush=True)
                 break
 
-        if mode == "unified":
-            torch.save(model_u.state_dict(), save_dir / "e2c_unified.pt")
-        else:
-            torch.save(model_m.state_dict(), save_dir / "e2c_main.pt")
-            torch.save(model_w.state_dict(), save_dir / "e2c_wrist.pt")
+        _save_e2c_weights()
         if wb_run is not None:
             wb_run.summary["e2c/early_stopped"] = early_stopped
             wb_run.summary["e2c/final_epoch"] = final_epoch
@@ -250,7 +314,22 @@ def main():
             wb_run.summary["e2c/num_transitions"] = len(tr_ds)
             wb_run.summary["e2c/save_dir"] = str(save_dir)
         print(f"[E2C] Saved pretrained weights to {save_dir}", flush=True)
+    except KeyboardInterrupt as exc:
+        print(f"[E2C] Training interrupted at epoch {current_epoch}/{epochs} ({exc}).", flush=True)
+        if global_step > 0:
+            _save_e2c_weights(f"interrupted_epoch_{current_epoch:04d}")
+            if wb_run is not None:
+                wb_run.summary["e2c/interrupted"] = True
+                wb_run.summary["e2c/final_epoch"] = max(final_epoch, current_epoch)
+                wb_run.summary["e2c/final_global_step"] = global_step
+                wb_run.summary["e2c/num_transitions"] = len(tr_ds)
+                wb_run.summary["e2c/save_dir"] = str(save_dir)
+            print(f"[E2C] Saved interrupted checkpoint to {save_dir}", flush=True)
+        else:
+            print("[E2C] Interrupted before first optimization step; skipping checkpoint save.", flush=True)
     finally:
+        if prev_sigterm is not None and threading.current_thread() is threading.main_thread():
+            signal.signal(signal.SIGTERM, prev_sigterm)
         finish_wandb_run(wb, wb_run)
 
 

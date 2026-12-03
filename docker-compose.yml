@@ -22,6 +22,7 @@ services:
     ipc: host
     deploy: *gpu-deploy
     environment:
+      - TZ=${TZ:-Asia/Seoul}
       - HF_TOKEN=${HF_TOKEN:-}
       - WANDB_API_KEY=${WANDB_API_KEY:-}
       - WANDB_ENTITY=${WANDB_ENTITY:-}
@@ -50,6 +51,7 @@ services:
     ipc: host
     deploy: *gpu-deploy
     environment:
+      - TZ=${TZ:-Asia/Seoul}
       - WANDB_API_KEY=${WANDB_API_KEY:-}
       - WANDB_ENTITY=${WANDB_ENTITY:-}
       - WANDB_MODE
@@ -73,6 +75,7 @@ services:
     ipc: host
     deploy: *gpu-deploy
     environment:
+      - TZ=${TZ:-Asia/Seoul}
       - WANDB_API_KEY=${WANDB_API_KEY:-}
       - WANDB_ENTITY=${WANDB_ENTITY:-}
       - WANDB_MODE
@@ -97,6 +100,7 @@ services:
     ipc: host
     deploy: *gpu-deploy
     environment:
+      - TZ=${TZ:-Asia/Seoul}
       - WANDB_API_KEY=${WANDB_API_KEY:-}
       - WANDB_ENTITY=${WANDB_ENTITY:-}
       - WANDB_MODE
@@ -128,6 +132,7 @@ services:
     privileged: true
     deploy: *gpu-deploy
     environment:
+      - TZ=${TZ:-Asia/Seoul}
       - HF_TOKEN=${HF_TOKEN:-}
       - NVIDIA_DRIVER_CAPABILITIES=all
       - MUJOCO_GL=${MUJOCO_GL:-egl}
@@ -138,6 +143,8 @@ services:
       - ./cover_real:/workspace/cover_real:ro
       - ./scripts:/workspace/scripts:ro
       - ./data:/workspace/data
+      - ./checkpoints:/workspace/checkpoints
+      - ./outputs:/workspace/outputs
       - ${HOME}/.cache/torch:/root/.cache/torch
       - ${HOME}/.cache/huggingface:/root/.cache/huggingface
     command: >
@@ -160,6 +167,7 @@ services:
     tty: true
     deploy: *gpu-deploy
     environment:
+      - TZ=${TZ:-Asia/Seoul}
       - NVIDIA_DRIVER_CAPABILITIES=all
       - MUJOCO_GL=${MUJOCO_GL:-egl}
     volumes:

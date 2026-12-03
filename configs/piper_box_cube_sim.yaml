@@ -61,6 +61,7 @@ e2c:
   mode: decoupled          # "decoupled" or "unified"
   z_dim: 8
   epochs: 200
+  save_freq: 50            # Save periodic & latest E2C checkpoints every N epochs (0 disables)
   batch_size: 128
   mse_tol: 0.01
 

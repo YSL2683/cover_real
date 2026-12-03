@@ -2,7 +2,7 @@
 # Task-specific configuration for `data/piper_pick_and_place` (36 demos, 20 Hz)
 task_name: piper_pick_and_place
 control_freq: 20.0
-max_episode_steps: 450       # 22.5s @ 20 Hz (dataset max=360 steps, p95=342 steps)
+max_episode_steps: 600       # 30.0s @ 20 Hz (dataset mean=297, max=360 steps; allows recovery)
 max_step_delta_deg: 12.0
 fp16_base: false           # Set true on small-VRAM Robot PC GPUs (e.g. RTX 2060/3060)
 
@@ -97,6 +97,7 @@ e2c:
   mode: decoupled          # "decoupled" (main + wrist) or "unified" (768D joint)
   z_dim: 8
   epochs: 1000             # Matches ~/cover/lane/pretrain_e2c.py (with mse_tol early stop)
+  save_freq: 100           # Save periodic & latest E2C checkpoints every N epochs (0 disables)
   batch_size: 128
   mse_tol: 0.01
 
@@ -129,9 +130,13 @@ algo:
   target_utd: 4.0
   actor_update_cadence: 4
   offline_fraction: 0.5
-  warmup_mode: hybrid              # "hybrid" (W1) | "noisy_base" (W2) | "pure_base" (W3)
+  warmup_mode: pure_base           # "hybrid" (W1) | "noisy_base" (W2) | "pure_base" (W3)
   warmup_pure_base_episodes: 3
   random_action_noise_scale: 0.04
+  progressive_exploration_enable: true
+  progressive_exploration_start_steps: 1500
+  progressive_exploration_end_steps: 10000
+  progressive_exploration_granularity: step
   stddev_max: 0.05
   stddev_min: 0.05
   moving_avg_window: 10

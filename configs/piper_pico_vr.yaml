@@ -87,6 +87,7 @@ e2c:
   mode: decoupled          # "decoupled" (main + wrist) or "unified" (768D joint)
   z_dim: 8
   epochs: 500
+  save_freq: 100           # Save periodic & latest E2C checkpoints every N epochs (0 disables)
   batch_size: 128
   mse_tol: 0.01
 
@@ -122,6 +123,10 @@ algo:
   warmup_mode: hybrid              # "hybrid" (W1) | "noisy_base" (W2) | "pure_base" (W3)
   warmup_pure_base_episodes: 3
   random_action_noise_scale: 0.04
+  progressive_exploration_enable: false
+  progressive_exploration_start_steps: 1500
+  progressive_exploration_end_steps: 10000
+  progressive_exploration_granularity: step
   stddev_max: 0.05
   stddev_min: 0.05
   moving_avg_window: 10

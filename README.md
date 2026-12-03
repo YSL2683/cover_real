@@ -12,7 +12,7 @@
 ┌──────────────────────────────────────────────────────────┐        LAN (TCP 8080, 6120, 6121)        ┌──────────────────────────────────────────────────────────┐
 │                 Robot PC (Docker: web-robot)             │ ◄─────────────────────────────────────────► │                 Server PC (Docker: web-server)           │
 │                                                          │                                             │                                                          │
-│  • PiPER SocketCAN (`can_slave`, 180Hz 보간)             │  1) HTTP Proxy (:8080)                      │  • HF Hub 데이터셋 다운로드 (`data/<task>/`)             │
+│  • PiPER SocketCAN (`can_follower`, 180Hz 보간)             │  1) HTTP Proxy (:8080)                      │  • HF Hub 데이터셋 다운로드 (`data/<task>/`)             │
 │  • InnoMaker USB 카메라 2대 (`/dev/v4l/by-path/*`)       │     `/api/compute/*` 원격 제어/로그/상태     │  • LaNE E2C 사전학습 (`decoupled` / `unified`)           │
 │  • Pico VR (`XRoboToolkit-PC-Service` 호스트 브리지)     │  2) ZMQ ROUTER/REQ (:6120)                  │  • Base Diffusion Policy 학습 (`bc_policy.pt`)           │
 │  • 데모 수집 (`data/<task>/`) → HF Hub 업로드            │     `get_bootstrap`, 에피소드 LZ4 전송       │  • RL Learner 비동기 학습 (`online_rb` + `offline_rb`)   │
@@ -76,16 +76,16 @@ docker run --rm --gpus all nvidia/cuda:12.8.0-base-ubuntu22.04 nvidia-smi
 
 ## 3. Robot PC 하드웨어 사전 세팅
 
-### 3.1 AgileX PiPER SocketCAN (`can_slave`) 활성화
-USB-to-CAN 어댑터를 Robot PC에 연결한 뒤 호스트에서 CAN 인터페이스를 `1 Mbps`로 올립니다(컨테이너는 `network_mode: host`이므로 호스트의 `can_slave`를 그대로 공유합니다).
+### 3.1 AgileX PiPER SocketCAN (`can_follower`) 활성화
+USB-to-CAN 어댑터를 Robot PC에 연결한 뒤 호스트에서 CAN 인터페이스를 `1 Mbps`로 올립니다(컨테이너는 `network_mode: host`이므로 호스트의 `can_follower`를 그대로 공유합니다).
 ```bash
-# 저장소 루트에서 실행 (기본 인터페이스: can_slave, 1000000 bps)
-bash scripts/can_setup.sh can_slave
+# 저장소 루트에서 실행 (기본 인터페이스: can_follower, 1000000 bps)
+bash scripts/can_setup.sh can_follower
 
 # CAN 프레임 수신 확인 (정상 시 주기적 데이터 출력, Ctrl+C로 종료)
-candump can_slave | head -n 10
+candump can_follower | head -n 10
 ```
-> *참고:* 재부팅할 때마다 `can_slave`가 내려가므로 부팅 후 1회 실행해야 합니다. 인터페이스 이름이 `can0` 등으로 잡힌 경우 `can_slave`로 udev 이름을 맞추거나 `configs/piper_pico_vr.yaml`의 `robot.can_name`을 수정하세요.
+> *참고:* 재부팅할 때마다 `can_follower`가 내려가므로 부팅 후 1회 실행해야 합니다. 인터페이스 이름이 `can0` 등으로 잡힌 경우 `can_follower`로 udev 이름을 맞추거나 `configs/piper_pico_vr.yaml`의 `robot.can_name`을 수정하세요.
 
 ### 3.2 듀얼 InnoMaker USB UVC 카메라 포트 고정
 동일 모델 InnoMaker 카메라 2대를 연결하면 `/dev/video0`, `/dev/video2` 번호가 재부팅마다 바뀔 수 있으므로, 반드시 물리 USB 포트 경로(`/dev/v4l/by-path/*-video-index0`)로 고정합니다.
@@ -201,7 +201,7 @@ docker compose --profile server-web logs -f web-server
 ### 5.2 Robot PC 기동 (`web-robot`)
 ```bash
 # 1) CAN 활성화 및 호스트 Pico PC Service 실행 확인
-bash scripts/can_setup.sh can_slave
+bash scripts/can_setup.sh can_follower
 
 # 2) Robot Web GUI 컨테이너 시작 (`--no-build`: 3.3에서 xrobotoolkit_sdk를 커밋한 경우)
 cd cover_real
@@ -340,9 +340,9 @@ CUDA_VISIBLE_DEVICES="" pytest -v
 
 #### 1) `scripts/can_setup.sh` — SocketCAN 활성화 *(Robot PC 호스트 실행)*
 ```bash
-bash scripts/can_setup.sh can_slave
+bash scripts/can_setup.sh can_follower
 ```
-- 인자 `[IFACE...]`: 기본 인터페이스 `can_slave` (예: `can0` 사용 시 `bash scripts/can_setup.sh can0`)
+- 인자 `[IFACE...]`: 기본 인터페이스 `can_follower` (예: `can0` 사용 시 `bash scripts/can_setup.sh can0`)
 - 커널 모듈(`gs_usb`) 로드, `1000000` bps 및 `txqueuelen 1000` 설정 후 인터페이스 상태 출력 (컨테이너는 `network_mode: host`로 호스트 인터페이스를 공유하므로 반드시 호스트에서 1회 실행)
 
 #### 2) `scripts/check_cameras.py` — 카메라 포트 스캔 및 실시간 확인
@@ -484,7 +484,7 @@ docker compose --profile robot-web run --rm web-robot \
 | `down` | 실행 중인 서비스 컨테이너 및 Compose 네트워크 중지·제거 (`./data`, `./checkpoints`, `./outputs` 호스트 볼륨 데이터는 유지) |
 | `logs -f <service>` | 백그라운드로 실행 중인 서비스(예: `web-server`)의 실시간 출력 로그 추적 |
 | `run --rm <service> <cmd>` | 해당 서비스 설정(볼륨, GPU, 네트워크, 권한)을 그대로 물려받아 일회성 명령 `<cmd>` 실행 후 컨테이너 자동 삭제(`--rm`) |
-| `network_mode: host` | 컨테이너가 호스트 네트워크·SocketCAN(`can0`/`can_slave`)·Pico VR `RoboticsServiceProcess` 포트를 변환 없이 직접 공유 |
+| `network_mode: host` | 컨테이너가 호스트 네트워크·SocketCAN(`can0`/`can_follower`)·Pico VR `RoboticsServiceProcess` 포트를 변환 없이 직접 공유 |
 | `ipc: host` | PyTorch DataLoader / 멀티스레드 공유 메모리 크기 제한(`64MB`) 회피 |
 | `privileged: true` + `/dev:/dev` | Robot PC 컨테이너가 USB UVC 카메라 및 USB-CAN 장치에 직접 접근 |
 | `deploy` GPU 예약 (`gpu-deploy`) | `nvidia-container-toolkit`을 통해 호스트 GPU를 컨테이너로 패스스루 |
@@ -499,7 +499,7 @@ conda create -n cover_real python=3.10 -y
 conda activate cover_real
 pip install -e ".[piper,logging,dev]"
 
-bash scripts/can_setup.sh can_slave
+bash scripts/can_setup.sh can_follower
 python scripts/run_web_gui.py --role standalone --config configs/piper_pico_vr.yaml
 ```
 </details>
@@ -510,7 +510,7 @@ python scripts/run_web_gui.py --role standalone --config configs/piper_pico_vr.y
 
 | 증상 | 원인 및 해결 방법 |
 | :--- | :--- |
-| **`Failed to enable PiPER arm on can_slave`** | 호스트에서 `bash scripts/can_setup.sh can_slave` 미실행 또는 USB-CAN 케이블 미인식. `ip -details link show can_slave`로 `UP` 상태 및 `1000000` bps 확인. |
+| **`Failed to enable PiPER arm on can_follower`** | 호스트에서 `bash scripts/can_setup.sh can_follower` 미실행 또는 USB-CAN 케이블 미인식. `ip -details link show can_follower`로 `UP` 상태 및 `1000000` bps 확인. |
 | **재부팅 후 Main / Wrist 카메라 화면이 뒤바뀜** | `/dev/video0`, `/dev/video2` 번호 변동. `scripts/check_cameras.py`로 `/dev/v4l/by-path/*-video-index0` 경로를 조회해 `configs/piper_pico_vr.yaml`에 고정 기입. |
 | **Robot Web GUI에서 Server 상태가 미연결(`Server PC unavailable`)** | `.env`의 `SERVER_HOST` 오기입, `web-server` 미기동, 또는 Server PC 방화벽에서 `8080/tcp`, `6120/tcp`, `6121/tcp` 차단. `curl http://<SERVER_IP>:8080/api/compute/state`로 확인. |
 | **Robot PC GPU 메모리 부족 (OOM)** | `configs/piper_pico_vr.yaml`에서 `fp16_base: true`로 변경 후 `web-robot` 재시작. |

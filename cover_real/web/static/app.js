@@ -1,4 +1,15 @@
 let _initializedDefaults = false;
+let _pollStateSeq = 0;
+let _lastAppliedPollSeq = 0;
+let _pollInFlight = false;
+let _pollTimer = null;
+let _baseEvalHistSeq = 0;
+let _lastAppliedHistSeq = 0;
+
+function scheduleNextPoll(delayMs = 600) {
+  if (_pollTimer) clearTimeout(_pollTimer);
+  _pollTimer = setTimeout(() => pollState(), delayMs);
+}
 
 document.querySelectorAll(".tab").forEach((btn) => {
   btn.addEventListener("click", () => {
@@ -10,6 +21,9 @@ document.querySelectorAll(".tab").forEach((btn) => {
       dvOnTabActivated();
     } else {
       dvPause();
+      if (btn.dataset.tab === "tab-base-eval") {
+        refreshBaseEvalHistory();
+      }
     }
   });
 });
@@ -33,7 +47,7 @@ async function apiPost(url, body = {}) {
     } else {
       setAlert(`${url.split("/").pop()}: OK`);
     }
-    await pollState();
+    await pollState({ force: true });
     return data;
   } catch (err) {
     setAlert(`Network error: ${err}`, true);
@@ -239,6 +253,22 @@ function applyConfigFieldsToForm(cfgObj) {
   if (algo.target_utd !== undefined) document.getElementById("rl-utd").value = algo.target_utd;
   if (algo.e2c_mode) document.getElementById("rl-e2c-mode").value = algo.e2c_mode;
   if (algo.moving_avg_window !== undefined) document.getElementById("rl-ma-window").value = algo.moving_avg_window;
+  const progEnEl = document.getElementById("rl-prog-enable");
+  if (progEnEl && algo.progressive_exploration_enable !== undefined) {
+    progEnEl.value = algo.progressive_exploration_enable ? "true" : "false";
+  }
+  const progStartEl = document.getElementById("rl-prog-start");
+  if (progStartEl && algo.progressive_exploration_start_steps !== undefined) {
+    progStartEl.value = algo.progressive_exploration_start_steps;
+  }
+  const progEndEl = document.getElementById("rl-prog-end");
+  if (progEndEl && algo.progressive_exploration_end_steps !== undefined) {
+    progEndEl.value = algo.progressive_exploration_end_steps;
+  }
+  const progGranEl = document.getElementById("rl-prog-granularity");
+  if (progGranEl && algo.progressive_exploration_granularity) {
+    progGranEl.value = algo.progressive_exploration_granularity;
+  }
   const e2c = cfgObj.e2c || {};
   if (e2c.mode) document.getElementById("lane-mode").value = e2c.mode;
   if (e2c.z_dim !== undefined) document.getElementById("lane-zdim").value = e2c.z_dim;
@@ -246,6 +276,8 @@ function applyConfigFieldsToForm(cfgObj) {
   const bc = cfgObj.bc || {};
   if (bc.steps !== undefined) document.getElementById("bc-steps").value = bc.steps;
   if (bc.batch_size !== undefined) document.getElementById("bc-batch").value = bc.batch_size;
+  const beDdimEl = document.getElementById("base-eval-ddim");
+  if (beDdimEl && bc.ddim_steps !== undefined) beDdimEl.value = bc.ddim_steps;
   const wb = cfgObj.wandb || {};
   const laneWbEl = document.getElementById("lane-wandb-project");
   if (laneWbEl) laneWbEl.value = wb.e2c_project || "real_rl_e2c";
@@ -292,7 +324,7 @@ async function applyDemoDatasetDir() {
       sel.dataset.syncedDefault = "";
       sel.innerHTML = "";
     }
-    await pollState();
+    await pollState({ force: true });
   }
 }
 
@@ -337,6 +369,10 @@ function startLearner() {
     target_utd: Number(document.getElementById("rl-utd").value),
     e2c_mode: document.getElementById("rl-e2c-mode").value,
     moving_avg_window: Number(document.getElementById("rl-ma-window").value),
+    progressive_exploration_enable: document.getElementById("rl-prog-enable").value === "true",
+    progressive_exploration_start_steps: Number(document.getElementById("rl-prog-start").value),
+    progressive_exploration_end_steps: Number(document.getElementById("rl-prog-end").value),
+    progressive_exploration_granularity: document.getElementById("rl-prog-granularity").value,
     dataset_dir: getSelectedPath("rl-dataset-dir"),
     bc_ckpt: getSelectedPath("rl-bc-ckpt"),
     e2c_dir: getSelectedPath("rl-e2c-dir"),
@@ -351,9 +387,188 @@ function applyLiveWarmup(forceFinish) {
     warmup_mode: document.getElementById("rl-warmup-mode").value,
     warmup_pure_base_episodes: Number(document.getElementById("rl-pure-eps").value),
     random_action_noise_scale: Number(document.getElementById("rl-noise-scale").value),
+    progressive_exploration_enable: document.getElementById("rl-prog-enable").value === "true",
+    progressive_exploration_start_steps: Number(document.getElementById("rl-prog-start").value),
+    progressive_exploration_end_steps: Number(document.getElementById("rl-prog-end").value),
+    progressive_exploration_granularity: document.getElementById("rl-prog-granularity").value,
     force_finish_warmup: Boolean(forceFinish),
   });
 }
+
+async function loadBaseEval() {
+  const ckptPath = getSelectedPath("base-eval-ckpt");
+  if (!ckptPath) {
+    setAlert("불러올 Base BC 체크포인트 경로를 선택하거나 입력하세요.", true);
+    return;
+  }
+  const ddimRaw = Number(document.getElementById("base-eval-ddim").value);
+  const maxRaw = Number(document.getElementById("base-eval-max-steps").value);
+  const res = await apiPost("/api/robot/base_eval_load", {
+    ckpt_path: ckptPath,
+    ddim_steps: ddimRaw > 0 ? ddimRaw : undefined,
+    max_steps: maxRaw > 0 ? maxRaw : undefined,
+    fp16: document.getElementById("base-eval-fp16").checked,
+  });
+  if (res && res.ok) {
+    const hSel = document.getElementById("base-eval-history-ckpt");
+    if (hSel) {
+      const targetStem = _ckptStem(ckptPath);
+      let opt = Array.from(hSel.options).find(
+        (o) => o.value === ckptPath || (targetStem && _ckptStem(o.value) === targetStem)
+      );
+      if (!opt) {
+        opt = document.createElement("option");
+        opt.value = ckptPath;
+        opt.textContent = targetStem || ckptPath;
+        hSel.appendChild(opt);
+      }
+      hSel.value = opt.value;
+    }
+    refreshBaseEvalHistory();
+  }
+}
+
+function unloadBaseEval() { apiPost("/api/robot/base_eval_unload"); }
+
+function startBaseEval() {
+  const maxRaw = Number(document.getElementById("base-eval-max-steps").value);
+  const recEl = document.getElementById("base-eval-record-video");
+  apiPost("/api/robot/base_eval_start", {
+    max_steps: maxRaw > 0 ? maxRaw : undefined,
+    record_video: recEl ? recEl.checked : true,
+  });
+}
+
+function _escHtml(s) {
+  return String(s == null ? "" : s)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function _ckptStem(p) {
+  return String(p || "").split(/[\\/]/).pop().replace(/\.[^.]+$/, "");
+}
+
+function _syncBaseEvalHistorySelect(evalVideoCkpts, allCkptPaths, loadedCkpt) {
+  const sel = document.getElementById("base-eval-history-ckpt");
+  if (!sel) return;
+  const stemToPath = new Map();
+  const sortedPaths = Array.from(new Set(allCkptPaths || [])).filter(Boolean).sort();
+  sortedPaths.forEach((p) => {
+    const st = _ckptStem(p);
+    if (st && !stemToPath.has(st)) {
+      stemToPath.set(st, p);
+    }
+  });
+  const vidSet = new Set(
+    (evalVideoCkpts || []).map((v) => String(v || "").trim()).filter(Boolean)
+  );
+  vidSet.forEach((dirName) => {
+    if (!stemToPath.has(dirName)) {
+      stemToPath.set(dirName, dirName);
+    }
+  });
+
+  const entries = Array.from(stemToPath.entries()).map(([stem, value]) => ({
+    stem,
+    value,
+    hasVideo: vidSet.has(stem),
+  }));
+  entries.sort((a, b) => {
+    if (a.hasVideo !== b.hasVideo) return a.hasVideo ? -1 : 1;
+    return a.stem.localeCompare(b.stem);
+  });
+
+  const options = entries.length > 0
+    ? entries.map((e) => ({
+        value: e.value,
+        label: e.hasVideo ? `${e.stem} [영상 있음]` : e.stem,
+        stem: e.stem,
+        hasVideo: e.hasVideo,
+      }))
+    : [{ value: "", label: "(체크포인트 없음)", stem: "", hasVideo: false }];
+
+  const sig = JSON.stringify(options.map((o) => [o.value, o.label]));
+  if (sel.dataset.optionsSig === sig) return;
+  const prev = sel.value;
+  sel.dataset.optionsSig = sig;
+  sel.innerHTML = options
+    .map((o) => `<option value="${_escHtml(o.value)}">${_escHtml(o.label)}</option>`)
+    .join("");
+
+  const validValues = new Set(options.map((o) => o.value));
+  const loadedStem = _ckptStem(loadedCkpt);
+  const loadedMatch = loadedStem ? options.find((o) => o.stem === loadedStem) : null;
+  const firstVideoMatch = options.find((o) => o.hasVideo);
+  if (prev && validValues.has(prev)) {
+    sel.value = prev;
+  } else if (loadedMatch) {
+    sel.value = loadedMatch.value;
+  } else if (firstVideoMatch) {
+    sel.value = firstVideoMatch.value;
+  } else {
+    sel.value = options[0].value;
+  }
+}
+
+function renderBaseEvalHistory(be) {
+  if (!be) return;
+  const beSrEl = document.getElementById("base-eval-sr");
+  if (beSrEl) beSrEl.textContent = `${Math.round((be.success_rate || 0) * 100)}%`;
+  const beTrialsEl = document.getElementById("base-eval-trials");
+  if (beTrialsEl) beTrialsEl.textContent = `${be.num_successes || 0} / ${be.num_episodes || 0}`;
+  const beHistDirEl = document.getElementById("base-eval-history-dir");
+  if (beHistDirEl) {
+    beHistDirEl.textContent = be.history_dir ? `기준 폴더: ${be.history_dir}` : "체크포인트 미지정";
+  }
+  const beVidEl = document.getElementById("base-eval-last-video");
+  if (beVidEl) {
+    beVidEl.textContent = be.last_video_path ? `최근 저장 영상: ${be.last_video_path}` : "최근 저장 영상: 없음";
+  }
+  const beHistBody = document.getElementById("base-eval-history-body");
+  if (beHistBody) {
+    beHistBody.innerHTML = (be.history || [])
+      .slice()
+      .reverse()
+      .map(
+        (item) =>
+          `<tr><td>${item.trial ?? "-"}</td><td>${_escHtml(item.ckpt || "-")}</td><td>${item.ddim_steps ?? "-"}</td>` +
+          `<td>${_escHtml(item.outcome || "-")}</td><td>${item.steps ?? "-"}</td>` +
+          `<td>${item.avg_infer_ms != null ? Number(item.avg_infer_ms).toFixed(1) : "-"}</td>` +
+          `<td>${item.avg_chunk_ms != null ? Number(item.avg_chunk_ms).toFixed(1) : "-"}</td>` +
+          `<td>${_escHtml(item.video_path ? item.video_path.split("/").pop() : "-")}</td></tr>`
+      )
+      .join("");
+  }
+}
+
+async function refreshBaseEvalHistory() {
+  const sel = document.getElementById("base-eval-history-ckpt");
+  const ckptPath = (sel ? sel.value : "") || "";
+  const mySeq = ++_baseEvalHistSeq;
+  try {
+    const url = ckptPath
+      ? `/api/robot/base_eval_history?ckpt_path=${encodeURIComponent(ckptPath)}`
+      : "/api/robot/base_eval_history";
+    const resp = await fetch(url);
+    if (!resp.ok || mySeq < _lastAppliedHistSeq) return;
+    const res = await resp.json();
+    if (mySeq < _lastAppliedHistSeq || !res || res.ok === false) return;
+    _lastAppliedHistSeq = mySeq;
+    renderBaseEvalHistory(res);
+  } catch (_) {
+    // ignore transient fetch errors
+  }
+}
+
+function onBaseEvalHistoryCkptChange() {
+  refreshBaseEvalHistory();
+}
+
+function judgeBaseEval(outcome) { apiPost("/api/robot/base_eval_judge", { outcome }); }
 
 function connectActorToLearner() {
   apiPost("/api/robot/rl_connect_learner", {
@@ -428,11 +643,22 @@ function drawSuccessChart(history) {
   });
 }
 
-async function pollState() {
+async function pollState({ force = false } = {}) {
+  if (_pollInFlight && !force) return;
+  _pollInFlight = true;
+  const myPollSeq = ++_pollStateSeq;
+  const histSeqBefore = _baseEvalHistSeq;
   try {
-    const resp = await fetch("/api/state");
+    const histSel = document.getElementById("base-eval-history-ckpt");
+    const selectedHistCkpt = (histSel ? histSel.value : "").trim();
+    const stateUrl = selectedHistCkpt
+      ? `/api/state?base_eval_ckpt=${encodeURIComponent(selectedHistCkpt)}`
+      : "/api/state";
+    const resp = await fetch(stateUrl);
     if (!resp.ok) return;
     const data = await resp.json();
+    if (myPollSeq < _lastAppliedPollSeq) return;
+    _lastAppliedPollSeq = myPollSeq;
     const taskName = data.task_name || (data.config && data.config.task_name) || "piper_task";
 
     document.getElementById("role-badge").textContent = `role: ${data.role}`;
@@ -445,6 +671,10 @@ async function pollState() {
       document.getElementById("hf-repo-id").value = data.default_hf_repo || "";
       document.getElementById("rl-learner-host").value = data.learner_host || "127.0.0.1";
       applyConfigFieldsToForm(data.config);
+      if (data.robot && data.robot.base_eval && data.robot.base_eval.max_steps) {
+        const beMaxEl = document.getElementById("base-eval-max-steps");
+        if (beMaxEl) beMaxEl.value = data.robot.base_eval.max_steps;
+      }
       if (data.robot && data.robot.cameras_config) {
         const mc = data.robot.cameras_config.main || {};
         const wc = data.robot.cameras_config.wrist || {};
@@ -462,7 +692,7 @@ async function pollState() {
       sb.className = "pill pill-state " + (
         r.state === "ESTOP" ? "danger" :
         r.state === "AWAITING_JUDGMENT" || r.state === "RESETTING" ? "warn" :
-        r.state === "IDLE_READY" || r.state === "RL_RUNNING" || r.state === "DEMO_RECORDING" ? "ok" : ""
+        r.state === "IDLE_READY" || r.state === "RL_RUNNING" || r.state === "BASE_EVAL_RUNNING" || r.state === "DEMO_RECORDING" ? "ok" : ""
       );
       document.getElementById("btn-clear-estop").classList.toggle("hidden", r.state !== "ESTOP");
 
@@ -617,6 +847,15 @@ async function pollState() {
       _syncPathSelect("rl-e2c-dir", avE2c, def.e2c_dir);
       _syncPathSelect("rl-work-dir", avWork, def.work_dir);
 
+      const localBeCkpts = (r && r.base_eval && r.base_eval.available_local_ckpts) || [];
+      const mergedBeCkpts = Array.from(new Set([...(avBc || []), ...localBeCkpts])).sort();
+      _syncPathSelect("base-eval-ckpt", mergedBeCkpts, def.bc_ckpt);
+
+      const evalVidCkpts = (r && r.base_eval && r.base_eval.available_eval_video_ckpts) || [];
+      const loadedCkptPath = (r && r.base_eval && r.base_eval.meta && r.base_eval.meta.ckpt_path) || "";
+      const allHistCkpts = loadedCkptPath ? [...mergedBeCkpts, loadedCkptPath] : mergedBeCkpts;
+      _syncBaseEvalHistorySelect(evalVidCkpts, allHistCkpts, loadedCkptPath);
+
       const laneSaveSel = document.getElementById("lane-save-dir");
       if (laneSaveSel && !laneSaveSel.dataset.pinnedValue && getSelectedPath("lane-dataset-dir")) {
         syncSavePathFromDataset("lane-dataset-dir", "lane-save-dir", "e2c");
@@ -637,6 +876,44 @@ async function pollState() {
       _syncPathSelect("rl-bc-ckpt", [], fallbackDefaults.bc_ckpt);
       _syncPathSelect("rl-e2c-dir", [], fallbackDefaults.e2c_dir);
       _syncPathSelect("rl-work-dir", [], fallbackDefaults.work_dir);
+      const localBeCkpts = (r && r.base_eval && r.base_eval.available_local_ckpts) || [];
+      _syncPathSelect("base-eval-ckpt", localBeCkpts, fallbackDefaults.bc_ckpt);
+
+      const evalVidCkpts = (r && r.base_eval && r.base_eval.available_eval_video_ckpts) || [];
+      const loadedCkptPath = (r && r.base_eval && r.base_eval.meta && r.base_eval.meta.ckpt_path) || "";
+      const allHistCkpts = loadedCkptPath ? [...localBeCkpts, loadedCkptPath] : localBeCkpts;
+      _syncBaseEvalHistorySelect(evalVidCkpts, allHistCkpts, loadedCkptPath);
+    }
+
+    const syncedHistCkpt = (document.getElementById("base-eval-history-ckpt")?.value || "").trim();
+    if (syncedHistCkpt && syncedHistCkpt !== selectedHistCkpt) {
+      refreshBaseEvalHistory();
+    }
+
+    if (r && r.base_eval) {
+      const be = r.base_eval;
+      const metaEl = document.getElementById("base-eval-loaded-meta");
+      if (metaEl) {
+        if (be.loaded && be.meta) {
+          metaEl.textContent =
+            `로드 완료: ${be.meta.ckpt_path} | DDIM=${be.meta.ddim_steps} · n_obs=${be.meta.n_obs_steps} · ` +
+            `n_act=${be.meta.n_action_steps} · device=${be.meta.device}${be.meta.fp16 ? " (FP16)" : ""}` +
+            (be.meta.downloaded ? " · [Server에서 다운로드됨]" : " · [로컬]");
+        } else {
+          metaEl.textContent = "로드된 Base Policy 없음";
+        }
+      }
+      const beStepEl = document.getElementById("base-eval-step");
+      if (beStepEl) beStepEl.textContent = `${be.step || 0} / ${be.max_steps || 450}`;
+      const beLatEl = document.getElementById("base-eval-latency");
+      if (beLatEl) {
+        const avgS = be.avg_infer_ms != null ? be.avg_infer_ms.toFixed(1) : "-";
+        const chkS = be.avg_chunk_ms != null ? be.avg_chunk_ms.toFixed(1) : "-";
+        beLatEl.textContent = `${avgS} / ${chkS} ms`;
+      }
+      if (histSeqBefore === _baseEvalHistSeq && syncedHistCkpt === selectedHistCkpt) {
+        renderBaseEvalHistory(be);
+      }
     }
 
     const job = c.active_job || c.last_job;
@@ -670,7 +947,61 @@ async function pollState() {
       `${lm["train/actor_loss_total"] != null ? lm["train/actor_loss_total"].toFixed(3) : "-"}`;
     const ls = lr.learning_starts || 1;
     const wp = lr.warmup_done ? 100 : Math.min(99, Math.round(((lr.online_steps || 0) / ls) * 100));
-    document.getElementById("kpi-warmup").textContent = lr.warmup_done ? "DONE" : `${wp}% (${lr.warmup_mode || "-"})`;
+    const epsStr = lr.progressive_exploration_enable
+      ? ` · ε=${Number(lr.progressive_epsilon != null ? lr.progressive_epsilon : 0).toFixed(2)}`
+      : "";
+    document.getElementById("kpi-warmup").textContent = lr.warmup_done
+      ? `DONE${epsStr}`
+      : `${wp}% (${lr.warmup_mode || "-"}${epsStr})`;
+
+    const stateLabels = {
+      warmup_collect: "Warmup 수집 중 (Grad 정지)",
+      critic_warmup: "Critic Warmup 실행 중",
+      training: "비동기 학습 중",
+      idle_utd_cap: "UTD 상한 도달 · 새 에피소드 대기",
+      paused_during_ep: "에피소드 중 업데이트 일시정지",
+    };
+    const lrBadgeEl = document.getElementById("rl-learner-state-badge");
+    const utdBarEl = document.getElementById("rl-utd-bar");
+    const utdTextEl = document.getElementById("rl-utd-text");
+    const syncTextEl = document.getElementById("rl-weight-sync-text");
+    const gradSteps = Number(lr.grad_steps || 0);
+    const maxAllowed = Number(
+      lr.max_allowed_grads != null
+        ? lr.max_allowed_grads
+        : Math.floor(Number(lr.online_steps || 0) * Number(lr.target_utd || 0))
+    );
+    const utdPct = maxAllowed > 0 ? Math.min(100, Math.round((gradSteps / maxAllowed) * 100)) : 0;
+    if (lrBadgeEl) {
+      lrBadgeEl.textContent = lr.connected
+        ? (stateLabels[lr.learner_state] || lr.learner_state || "연결됨")
+        : "Learner 미연결";
+    }
+    if (utdBarEl) utdBarEl.style.width = `${utdPct}%`;
+    if (utdTextEl) {
+      const pubInt = lr.weight_publish_interval || 50;
+      utdTextEl.textContent =
+        `UTD 예산: ${gradSteps.toLocaleString()} / ${maxAllowed.toLocaleString()} grad steps (${utdPct}%)` +
+        ` · publish 주기: ${pubInt} step`;
+    }
+    if (syncTextEl) {
+      const actorConn = Boolean(r && r.actor && r.actor.connected);
+      const actorSeq = actorConn ? Number(r.actor.weight_seq || 0) : null;
+      const pendingSeq = actorConn && r.actor.pending_weight_seq != null ? Number(r.actor.pending_weight_seq) : null;
+      const learnerSeq = lr.connected && lr.weight_seq != null ? Number(lr.weight_seq) : null;
+      const actorStr = actorSeq != null ? `#${actorSeq}` : "-";
+      const learnerStr = learnerSeq != null ? `#${learnerSeq}` : "-";
+      let bufStr = "비어있음";
+      if (pendingSeq != null) {
+        bufStr = actorSeq != null && pendingSeq > actorSeq ? `#${pendingSeq} (스왑 대기)` : `#${pendingSeq}`;
+      }
+      let syncNote = "";
+      if (actorConn && lr.connected && actorSeq != null && learnerSeq != null) {
+        const behind = learnerSeq > actorSeq || (pendingSeq != null && pendingSeq > actorSeq);
+        syncNote = behind ? " · ⏳ 경계 스왑 예정" : " · ✓ 최신 동기화됨";
+      }
+      syncTextEl.textContent = `Actor 적용: ${actorStr} | 1-슬롯 버퍼: ${bufStr} | Learner 발행: ${learnerStr}${syncNote}`;
+    }
 
     const hist = lr.episode_history || [];
     drawSuccessChart(hist);
@@ -683,8 +1014,33 @@ async function pollState() {
           `<td>${Math.round((ep.moving_avg_sr || 0) * 100)}%</td><td>${ep.grad_steps}</td></tr>`
       )
       .join("");
+
+    const lrProcBadge = document.getElementById("rl-learner-proc-badge");
+    if (lrProcBadge) {
+      if (lr.connected) lrProcBadge.textContent = "ZMQ 연결됨 (실행 중)";
+      else if (lr.process_running) lrProcBadge.textContent = "초기화 중 (Offline Buffer / DINOv2 로딩...)";
+      else lrProcBadge.textContent = "프로세스 중지됨";
+    }
+    const lrLogsEl = document.getElementById("rl-learner-logs");
+    if (lrLogsEl) {
+      const lrLines = lr.logs || [];
+      const nextLrText = lrLines.length
+        ? lrLines.slice(-120).join("\n")
+        : "Learner 시작 시 초기화(Offline Buffer/캐시·DINOv2·Critic Warmup) 및 학습 로그가 여기에 표시됩니다.";
+      if (lrLogsEl.textContent !== nextLrText) {
+        const hadContent = lrLogsEl.textContent.length > 0;
+        const nearBottom = lrLogsEl.scrollHeight - lrLogsEl.scrollTop - lrLogsEl.clientHeight <= 40;
+        lrLogsEl.textContent = nextLrText;
+        if (!hadContent || nearBottom) {
+          lrLogsEl.scrollTop = lrLogsEl.scrollHeight;
+        }
+      }
+    }
   } catch (e) {
     // ignore transient poll failures
+  } finally {
+    if (myPollSeq === _pollStateSeq) _pollInFlight = false;
+    scheduleNextPoll(600);
   }
 }
 
@@ -720,6 +1076,11 @@ const dv = {
 
 function dvIsActive() {
   const panel = document.getElementById("tab-viewer");
+  return Boolean(panel && panel.classList.contains("active"));
+}
+
+function baseEvalIsActive() {
+  const panel = document.getElementById("tab-base-eval");
   return Boolean(panel && panel.classList.contains("active"));
 }
 
@@ -992,7 +1353,7 @@ async function dvDeleteEpisodes(filenames) {
     }
 
     await dvLoadEpisodes(prevIdx);
-    await pollState();
+    await pollState({ force: true });
   } catch (err) {
     setAlert(`에피소드 삭제 요청 오류: ${err}`, true);
   }
@@ -1577,10 +1938,16 @@ document.addEventListener("keydown", (e) => {
     }
     return;
   }
-  if (e.key === "s") judgeEpisode("success");
-  else if (e.key === "f") judgeEpisode("failed");
-  else if (e.key === "x") judgeEpisode("discarded");
+  const keyLower = e.key.toLowerCase();
+  if (baseEvalIsActive()) {
+    if (keyLower === "s") judgeBaseEval("success");
+    else if (keyLower === "f") judgeBaseEval("failed");
+    else if (keyLower === "x") judgeBaseEval("discarded");
+    return;
+  }
+  if (keyLower === "s") judgeEpisode("success");
+  else if (keyLower === "f") judgeEpisode("failed");
+  else if (keyLower === "x") judgeEpisode("discarded");
 });
 
-setInterval(pollState, 600);
 pollState();
