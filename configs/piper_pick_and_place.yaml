@@ -76,7 +76,7 @@ web:
 
 bc:
   steps: 100000
-  batch_size: 128            # Verified on RTX 5070 Ti: ~4.65 GB VRAM, ~108 ms/step
+  batch_size: 256            # Matches ~/cover (verified on RTX 5070 Ti: ~8.84 GB / 16 GB, no OOM)
   save_freq: 10000
   ddim_steps: 20             # Matches ~/cover (44.4 ms per 8-step chunk on RTX 5070 Ti)
   n_obs_steps: 2
