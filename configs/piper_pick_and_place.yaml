@@ -75,18 +75,28 @@ web:
   port: 8080
 
 bc:
-  steps: 50000
-  batch_size: 64
+  steps: 100000
+  batch_size: 128            # Verified on RTX 5070 Ti: ~4.65 GB VRAM, ~108 ms/step
   save_freq: 10000
-  ddim_steps: 10
+  ddim_steps: 20             # Matches ~/cover (44.4 ms per 8-step chunk on RTX 5070 Ti)
   n_obs_steps: 2
   horizon: 16
   n_action_steps: 8
+  num_workers: 4
+  image_transforms:
+    enable: true
+    max_num_transforms: 3
+    random_order: false
+    brightness: [0.8, 1.2]
+    contrast: [0.8, 1.2]
+    saturation: [0.5, 1.5]
+    hue: [-0.05, 0.05]
+    sharpness: [0.5, 1.5]
 
 e2c:
   mode: decoupled          # "decoupled" (main + wrist) or "unified" (768D joint)
   z_dim: 8
-  epochs: 500
+  epochs: 1000             # Matches ~/cover/lane/pretrain_e2c.py (with mse_tol early stop)
   batch_size: 128
   mse_tol: 0.01
 

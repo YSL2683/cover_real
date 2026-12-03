@@ -15,6 +15,7 @@ from torch.utils.data import DataLoader
 
 from cover_real.config_loader import load_yaml_config
 from cover_real.data.episode_dataset import EpisodeDataset
+from cover_real.data.transforms import build_image_transforms
 from cover_real.policies import DiffusionConfig, DiffusionPolicy, save_policy
 
 
@@ -39,6 +40,7 @@ def main():
         default=None,
         help="Output checkpoint file or directory (default: checkpoints/<dataset_name>/base/bc_policy.pt)",
     )
+    parser.add_argument("--no-image-transforms", action="store_true", help="Disable config image transforms")
     parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args()
 
@@ -50,6 +52,8 @@ def main():
     n_obs = int(args.n_obs_steps or bc_cfg_raw.get("n_obs_steps", 2))
     horizon = int(args.horizon or bc_cfg_raw.get("horizon", 16))
     n_act = int(args.n_action_steps or bc_cfg_raw.get("n_action_steps", 8))
+    img_tf = None if args.no_image_transforms else build_image_transforms(bc_cfg_raw.get("image_transforms"))
+    num_workers = int(bc_cfg_raw.get("num_workers", 4 if args.device != "cpu" else 0))
 
     dataset_dir = Path(args.dataset_dir or (REPO_ROOT / "data" / cfg["task_name"]))
     ds_name = dataset_dir.resolve().name
@@ -59,7 +63,13 @@ def main():
     else:
         out_path = REPO_ROOT / "checkpoints" / ds_name / "base" / "bc_policy.pt"
 
-    ds = EpisodeDataset(dataset_dir, n_obs_steps=n_obs, action_horizon=horizon, squeeze_single_obs=False)
+    ds = EpisodeDataset(
+        dataset_dir,
+        n_obs_steps=n_obs,
+        action_horizon=horizon,
+        squeeze_single_obs=False,
+        image_transforms=img_tf,
+    )
     p_cfg = DiffusionConfig(
         state_dim=ds.state_dim,
         action_dim=ds.action_dim,
@@ -76,10 +86,20 @@ def main():
         weight_decay=p_cfg.optimizer_weight_decay,
     )
 
-    loader = DataLoader(ds, batch_size=min(batch_size, len(ds)), shuffle=True, num_workers=2, pin_memory=(args.device != "cpu"))
+    loader = DataLoader(
+        ds,
+        batch_size=min(batch_size, len(ds)),
+        shuffle=True,
+        num_workers=num_workers,
+        pin_memory=(args.device != "cpu"),
+        persistent_workers=(num_workers > 0),
+    )
     data_iter = _infinite_loader(loader)
 
-    print(f"[BC] Training diffusion on {dataset_dir} ({ds.num_episodes} eps, {len(ds)} frames) -> {out_path}")
+    print(
+        f"[BC] Training diffusion on {dataset_dir} ({ds.num_episodes} eps, {len(ds)} frames, "
+        f"bs={batch_size}, steps={total_steps}, image_transforms={img_tf is not None}, workers={num_workers}) -> {out_path}"
+    )
     policy.train()
     for step in range(1, total_steps + 1):
         batch = {k: v.to(args.device, non_blocking=True) for k, v in next(data_iter).items()}

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import bisect
 import json
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
@@ -218,6 +219,7 @@ class EpisodeDataset(Dataset):
         action_horizon: int = 1,
         num_episodes: int | None = None,
         squeeze_single_obs: bool = False,
+        image_transforms: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ):
         super().__init__()
         self.root_dir = Path(root_dir)
@@ -230,6 +232,7 @@ class EpisodeDataset(Dataset):
         self.n_obs_steps = int(n_obs_steps)
         self.action_horizon = int(action_horizon)
         self.squeeze_single_obs = bool(squeeze_single_obs)
+        self.image_transforms = image_transforms
 
         ep_files = sorted(self.root_dir.glob("episode_*.npz"))
         if num_episodes is not None:
@@ -305,6 +308,9 @@ class EpisodeDataset(Dataset):
         state_t = torch.from_numpy(ep["state"][obs_indices])
         main_t = torch.from_numpy(ep["main_img"][obs_indices]).float() / 255.0
         wrist_t = torch.from_numpy(ep["wrist_img"][obs_indices]).float() / 255.0
+        if self.image_transforms is not None:
+            main_t = self.image_transforms(main_t)
+            wrist_t = self.image_transforms(wrist_t)
         action_t = torch.from_numpy(ep["action"][act_indices])
         pad_t = torch.tensor(act_is_pad, dtype=torch.bool)
 
