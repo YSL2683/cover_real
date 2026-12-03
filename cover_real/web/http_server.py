@@ -222,6 +222,7 @@ class WebGuiServer:
                                 "algo": (comp_cfg.get("algo") if comp_cfg else None) or active_cfg.get("algo", {}),
                                 "ipc": active_cfg.get("ipc", {}),
                                 "safety": active_cfg.get("safety", {}),
+                                "wandb": (comp_cfg.get("wandb") if comp_cfg else None) or active_cfg.get("wandb", {}),
                             },
                             "robot": robot_st,
                             "compute": compute_st,
@@ -403,6 +404,9 @@ class WebGuiServer:
                             dataset_dir=data.get("dataset_dir"),
                             save_dir=data.get("save_dir"),
                             config_path=data.get("config_path"),
+                            wandb_project=data.get("wandb_project"),
+                            wandb_name=data.get("wandb_name"),
+                            wandb_enable=data.get("wandb_enable"),
                         )
                     elif action == "train_bc_start":
                         res = cm.train_bc_start(
@@ -412,6 +416,9 @@ class WebGuiServer:
                             dataset_dir=data.get("dataset_dir"),
                             output_path=data.get("output_path"),
                             config_path=data.get("config_path"),
+                            wandb_project=data.get("wandb_project"),
+                            wandb_name=data.get("wandb_name"),
+                            wandb_enable=data.get("wandb_enable"),
                         )
                     elif action == "job_stop":
                         res = cm.stop_job()
@@ -431,6 +438,9 @@ class WebGuiServer:
                             e2c_dir=data.get("e2c_dir"),
                             work_dir=data.get("work_dir"),
                             config_path=data.get("config_path"),
+                            wandb_project=data.get("wandb_project"),
+                            wandb_name=data.get("wandb_name"),
+                            wandb_enable=data.get("wandb_enable"),
                         )
                     elif action == "learner_stop":
                         res = cm.learner_stop()

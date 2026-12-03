@@ -163,6 +163,7 @@ class LearnerEngine:
         self.stddev_schedule = f"linear({algo_cfg.stddev_max},{algo_cfg.stddev_min},{algo_cfg.stddev_step})"
 
         self.episode_history: list[dict[str, Any]] = []
+        self._pending_episode_logs: list[dict[str, Any]] = []
         self._train_outcomes: list[float] = []
         self._baseline_outcomes: list[float] = []
         self._eval_outcomes: list[float] = []
@@ -324,6 +325,7 @@ class LearnerEngine:
             base_sr = float(sum(self._baseline_outcomes) / len(self._baseline_outcomes)) if self._baseline_outcomes else 0.0
             ev_sr = float(sum(self._eval_outcomes) / len(self._eval_outcomes)) if self._eval_outcomes else 0.0
 
+            ep_return = float((self.algo_cfg.gamma ** max(int(steps), 0)) * val)
             rec = {
                 "ep_index": len(self.episode_history) + 1,
                 "timestamp": time.time(),
@@ -331,6 +333,7 @@ class LearnerEngine:
                 "outcome": outcome,
                 "success": bool(success),
                 "steps": int(steps),
+                "episode_return": ep_return,
                 "online_steps": int(self.online_steps),
                 "grad_steps": int(self.grad_steps),
                 "moving_avg_sr": ma_sr,
@@ -339,10 +342,23 @@ class LearnerEngine:
                 "eval_sr": ev_sr,
             }
             self.episode_history.append(rec)
+            log_rec = dict(rec)
+            log_rec["online_episodes"] = int(self.online_episodes)
+            log_rec["eval_episodes"] = int(self.eval_episodes)
+            log_rec["base_eval_episodes"] = int(self.base_eval_episodes)
+            log_rec["best_ma_sr"] = float(self.best_ma_sr)
+            self._pending_episode_logs.append(log_rec)
 
         with open(self.metrics_history_path, "a", encoding="utf-8") as fp:
             fp.write(json.dumps(rec) + "\n")
         return rec
+
+    def pop_pending_episode_logs(self) -> list[dict[str, Any]]:
+        """Atomically drain queued episode outcome summaries for external loggers (e.g. W&B)."""
+        with self._status_lock:
+            items = list(self._pending_episode_logs)
+            self._pending_episode_logs.clear()
+            return items
 
     def get_status_dict(self) -> dict[str, Any]:
         with self._status_lock:
@@ -614,7 +630,7 @@ class LearnerEngine:
         self.save_checkpoint(self.ckpt_dir / "agent_latest.pt")
         self._publish_weights()
 
-    def step_training(self) -> dict[str, float] | None:
+    def step_training(self) -> dict[str, Any] | None:
         with self._train_lock:
             self.drain_incoming()
 
@@ -632,7 +648,10 @@ class LearnerEngine:
             if self.grad_steps >= max_allowed_grads:
                 return None
 
+            t_sample0 = time.perf_counter()
             batch = self._sample_mixed_batch()
+            batch_sample_ms = (time.perf_counter() - t_sample0) * 1000.0
+
             update_actor = ((self.grad_steps + 1) % max(1, self.algo_cfg.actor_update_cadence)) == 0
             if update_actor:
                 if self.algo_cfg.actor_lr_warmup_steps > 0:
@@ -641,26 +660,58 @@ class LearnerEngine:
                         pg["lr"] = self.agent_cfg.actor_lr * prog
                 self.actor_updates += 1
 
+            t_lane0 = time.perf_counter()
             lane_stats = self.lane_shaper.shape_reward(batch, step=self.grad_steps)
+            lane_shape_ms = (time.perf_counter() - t_lane0) * 1000.0
+
             stddev = schedule(self.stddev_schedule, self.online_steps)
+            t_upd0 = time.perf_counter()
             metrics = self.agent.update(batch, stddev=stddev, update_actor=update_actor)
+            grad_update_ms = (time.perf_counter() - t_upd0) * 1000.0
             metrics.update(lane_stats)
 
+            terminal_mask = ~batch["nonterminal"].bool().view(-1)
+            metrics["data/terminal_share"] = float(terminal_mask.float().mean().item())
+            if terminal_mask.any():
+                metrics["data/batch_terminal_R"] = float(batch["next", "reward"].view(-1)[terminal_mask].mean().item())
+
             self.grad_steps += 1
+            actor_lr = float(self.agent.actor_opt.param_groups[0]["lr"])
+            ma_sr = float(self.moving_avg_sr)
+            ma20_sr = float(self.moving_avg_20_sr)
+            base_sr = float(self.baseline_sr)
+            eval_sr = float(self.eval_sr)
+
             metrics["learner/online_steps"] = float(self.online_steps)
             metrics["learner/online_episodes"] = float(self.online_episodes)
             metrics["learner/grad_steps"] = float(self.grad_steps)
-            metrics["learner/moving_avg_sr"] = float(self.moving_avg_sr)
-            metrics["learner/moving_avg_20_sr"] = float(self.moving_avg_20_sr)
-            metrics["learner/baseline_sr"] = float(self.baseline_sr)
+            metrics["learner/moving_avg_sr"] = ma_sr
+            metrics["learner/moving_avg_20_sr"] = ma20_sr
+            metrics["learner/baseline_sr"] = base_sr
+            metrics["learner/eval_sr"] = eval_sr
             metrics["learner/best_ma_sr"] = float(self.best_ma_sr)
 
-            with self._status_lock:
-                self._latest_metrics = dict(metrics)
+            metrics["buffer/online_size"] = float(len(self.online_rb))
+            metrics["buffer/offline_size"] = float(len(self.offline_rb))
+            metrics["training/actor_lr"] = actor_lr
+            metrics["training/stddev"] = float(stddev)
+            metrics["training/grad_steps"] = float(self.grad_steps)
+            metrics["training/online_steps"] = float(self.online_steps)
+            metrics["timing/batch_sample_ms"] = float(batch_sample_ms)
+            metrics["timing/lane_shape_ms"] = float(lane_shape_ms)
+            metrics["timing/grad_update_ms"] = float(grad_update_ms)
 
             if not self.algo_cfg.freeze_e2c and self.grad_steps % 300 == 0:
                 metrics.update(self.lane_shaper.update_e2c(num_updates=200))
                 self.lane_shaper.initialize_demos()
+
+            scalar_metrics = {
+                k: float(v)
+                for k, v in metrics.items()
+                if not k.startswith("_") and isinstance(v, (int, float, np.number))
+            }
+            with self._status_lock:
+                self._latest_metrics = scalar_metrics
 
             if self.grad_steps % max(1, self.algo_cfg.weight_publish_interval) == 0 or self.grad_steps == max_allowed_grads:
                 self._publish_weights()

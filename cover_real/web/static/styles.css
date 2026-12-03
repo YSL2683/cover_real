@@ -199,13 +199,19 @@ input, select {
   border: 1px solid var(--border);
   border-radius: 6px;
   padding: 8px;
-  height: 200px;
+  height: 420px;
+  min-height: 220px;
+  resize: vertical;
   overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  line-height: 1.4;
   font-size: 12px;
   margin: 0;
 }
 .log-box-sm {
-  height: 115px;
+  height: 160px;
+  min-height: 120px;
 }
 .sub-label {
   margin-top: 10px;

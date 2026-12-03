@@ -14,6 +14,7 @@ from cover_real.config_loader import load_yaml_config
 from cover_real.data.hf_hub import download_dataset_from_hub, upload_dataset_to_hub, upload_online_buffer_to_hub
 from cover_real.rl.config import VALID_WARMUP_MODES
 from cover_real.runtime.ipc import EpisodeClient
+from cover_real.runtime.wandb_utils import resolve_wandb_settings
 
 _BC_LOG_RE = re.compile(r"\[BC\]\s+step=(\d+)/(\d+)\s+loss=([0-9eE.+\-]+)")
 _E2C_LOG_RE = re.compile(r"\[E2C\]\s+epoch=(\d+)/(\d+)\s+mode=(\w+)\s+mse=([0-9eE.+\-]+)")
@@ -82,6 +83,37 @@ class ComputeJobManager:
         p = self._resolve_path(raw, default_file)
         return p if p.suffix == ".pt" else (p / "bc_policy.pt")
 
+    def _load_effective_cfg(self, cfg_path: Path) -> dict[str, Any]:
+        try:
+            if cfg_path.resolve() == self.config_path.resolve():
+                return self.cfg
+        except OSError:
+            pass
+        return load_yaml_config(cfg_path)
+
+    def _wandb_cli_args(
+        self,
+        cfg_dict: dict[str, Any],
+        stage: str,
+        *,
+        wandb_project: str | None = None,
+        wandb_name: str | None = None,
+        wandb_enable: bool | None = None,
+    ) -> list[str]:
+        settings = resolve_wandb_settings(
+            cfg_dict,
+            stage,
+            project=wandb_project,
+            name=wandb_name,
+            disabled=(wandb_enable is False),
+        )
+        if not settings["enabled"]:
+            return ["--no-wandb"]
+        args = ["--wandb-project", str(settings["project"])]
+        if settings["name"]:
+            args.extend(["--wandb-name", str(settings["name"])])
+        return args
+
     def _rel_path(self, p: Path) -> str:
         try:
             return str(p.relative_to(self.repo_root))
@@ -111,6 +143,7 @@ class ComputeJobManager:
                 "algo": new_cfg.get("algo", {}),
                 "ipc": new_cfg.get("ipc", {}),
                 "safety": new_cfg.get("safety", {}),
+                "wandb": new_cfg.get("wandb", {}),
             },
         }
 
@@ -414,12 +447,16 @@ class ComputeJobManager:
         dataset_dir: str | None = None,
         save_dir: str | None = None,
         config_path: str | None = None,
+        wandb_project: str | None = None,
+        wandb_name: str | None = None,
+        wandb_enable: bool | None = None,
     ) -> dict[str, Any]:
         if mode not in ("decoupled", "unified"):
             return {"ok": False, "error": f"Invalid LaNE mode: {mode!r}"}
         cfg_path = self._resolve_config_path(config_path)
         if not cfg_path.is_file():
             return {"ok": False, "error": f"Config file not found at {cfg_path}"}
+        cfg_dict = self._load_effective_cfg(cfg_path)
         ds_dir = self._resolve_path(dataset_dir, self.dataset_dir)
         out_dir = self._resolve_path(save_dir, self.repo_root / "checkpoints" / ds_dir.name / "e2c")
         if not (ds_dir / "meta.json").exists():
@@ -441,6 +478,13 @@ class ComputeJobManager:
             str(int(epochs)),
             "--device",
             str(device or self.device),
+            *self._wandb_cli_args(
+                cfg_dict,
+                "e2c",
+                wandb_project=wandb_project,
+                wandb_name=wandb_name,
+                wandb_enable=wandb_enable,
+            ),
         ]
         return self._start_training_subprocess("lane", cmd)
 
@@ -453,10 +497,14 @@ class ComputeJobManager:
         dataset_dir: str | None = None,
         output_path: str | None = None,
         config_path: str | None = None,
+        wandb_project: str | None = None,
+        wandb_name: str | None = None,
+        wandb_enable: bool | None = None,
     ) -> dict[str, Any]:
         cfg_path = self._resolve_config_path(config_path)
         if not cfg_path.is_file():
             return {"ok": False, "error": f"Config file not found at {cfg_path}"}
+        cfg_dict = self._load_effective_cfg(cfg_path)
         ds_dir = self._resolve_path(dataset_dir, self.dataset_dir)
         out_ckpt = self._resolve_bc_output(output_path, ds_dir.name)
         if not (ds_dir / "meta.json").exists():
@@ -476,6 +524,13 @@ class ComputeJobManager:
             str(int(batch_size)),
             "--device",
             str(device or self.device),
+            *self._wandb_cli_args(
+                cfg_dict,
+                "base",
+                wandb_project=wandb_project,
+                wandb_name=wandb_name,
+                wandb_enable=wandb_enable,
+            ),
         ]
         return self._start_training_subprocess("diffusion", cmd)
 
@@ -510,12 +565,16 @@ class ComputeJobManager:
         e2c_dir: str | None = None,
         work_dir: str | None = None,
         config_path: str | None = None,
+        wandb_project: str | None = None,
+        wandb_name: str | None = None,
+        wandb_enable: bool | None = None,
     ) -> dict[str, Any]:
         if warmup_mode not in VALID_WARMUP_MODES:
             return {"ok": False, "error": f"Invalid warmup_mode {warmup_mode!r}"}
         cfg_path = self._resolve_config_path(config_path)
         if not cfg_path.is_file():
             return {"ok": False, "error": f"Config file not found at {cfg_path}"}
+        cfg_dict = self._load_effective_cfg(cfg_path)
         ds_dir = self._resolve_path(dataset_dir, self.dataset_dir)
         if bc_ckpt is not None and str(bc_ckpt).strip():
             bc_path = self._resolve_bc_output(bc_ckpt, ds_dir.name)
@@ -564,6 +623,13 @@ class ComputeJobManager:
                 str(int(moving_avg_window)),
                 "--device",
                 str(device or self.device),
+                *self._wandb_cli_args(
+                    cfg_dict,
+                    "residual",
+                    wandb_project=wandb_project,
+                    wandb_name=wandb_name,
+                    wandb_enable=wandb_enable,
+                ),
             ]
             if resume:
                 cmd.append("--resume")
@@ -690,6 +756,7 @@ class ComputeJobManager:
                 "bc": self.cfg.get("bc", {}),
                 "e2c": self.cfg.get("e2c", {}),
                 "algo": self.cfg.get("algo", {}),
+                "wandb": self.cfg.get("wandb", {}),
             },
             "artifacts": self.get_artifacts_info(),
             "hf_status": hf_status,

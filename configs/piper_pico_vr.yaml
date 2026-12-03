@@ -151,3 +151,13 @@ safety:
     check_driver_faults: true # Auto-stop on collision/stall/overcurrent/overheating/driver error
   reset_before_rl_episode: true
   reset_before_demo_episode: true
+
+wandb:
+  enable: true
+  entity: null
+  mode: online               # "online" | "offline" | "disabled" (auto-falls back to "offline" if no API key)
+  e2c_project: real_rl_e2c
+  base_project: real_rl_base
+  residual_project: real_rl_residual
+  group: null
+  notes: null

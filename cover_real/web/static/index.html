@@ -237,6 +237,14 @@
               <label>Epochs</label>
               <input id="lane-epochs" type="number" value="500" />
             </div>
+            <div>
+              <label>W&amp;B Project (--wandb-project)</label>
+              <input id="lane-wandb-project" type="text" value="real_rl_e2c" />
+            </div>
+            <div>
+              <label>W&amp;B Run Name (--wandb-name, 선택)</label>
+              <input id="lane-wandb-name" type="text" placeholder="자동 생성" />
+            </div>
           </div>
           <div class="row">
             <button class="btn btn-primary" onclick="startLaneTrain()">LaNE E2C 학습 시작</button>
@@ -264,6 +272,14 @@
             <div>
               <label>Batch Size</label>
               <input id="bc-batch" type="number" value="64" />
+            </div>
+            <div>
+              <label>W&amp;B Project (--wandb-project)</label>
+              <input id="bc-wandb-project" type="text" value="real_rl_base" />
+            </div>
+            <div>
+              <label>W&amp;B Run Name (--wandb-name, 선택)</label>
+              <input id="bc-wandb-name" type="text" placeholder="자동 생성" />
             </div>
           </div>
           <div class="row">
@@ -345,6 +361,14 @@
             <div>
               <label>이동 평균 Window (13번)</label>
               <input id="rl-ma-window" type="number" value="10" />
+            </div>
+            <div>
+              <label>W&amp;B Project (--wandb-project)</label>
+              <input id="rl-wandb-project" type="text" value="real_rl_residual" />
+            </div>
+            <div>
+              <label>W&amp;B Run Name (--wandb-name, 선택)</label>
+              <input id="rl-wandb-name" type="text" placeholder="자동 생성" />
             </div>
           </div>
           <label class="checkbox-inline"><input id="rl-resume" type="checkbox" checked /> 기존 Online Buffer &amp; 체크포인트 이어서 학습 (--resume)</label>

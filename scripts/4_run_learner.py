@@ -12,16 +12,95 @@ import os
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+import numpy as np
 import torch
 
 from cover_real.config_loader import build_rl_configs, load_yaml_config
 from cover_real.rl.config import VALID_WARMUP_MODES
-from cover_real.runtime import EpisodeServer, LearnerEngine
+from cover_real.runtime import (
+    EpisodeServer,
+    LearnerEngine,
+    finish_wandb_run,
+    init_wandb_run,
+    make_wandb_histogram,
+)
+from cover_real.runtime.wandb_utils import default_run_name
+
+
+def _format_episode_wandb_log(ep_rec: dict[str, Any]) -> dict[str, Any]:
+    """Convert a queued LearnerEngine episode summary into ~/cover-aligned W&B episode/eval metrics."""
+    mode = str(ep_rec.get("mode", "rl"))
+    success = 1.0 if bool(ep_rec.get("success", False)) else 0.0
+    steps = int(ep_rec.get("steps", 0))
+    payload: dict[str, Any] = {
+        "episode/index": int(ep_rec.get("ep_index", 0)),
+        "episode/success": success,
+        "episode/steps": steps,
+        "episode/return": float(ep_rec.get("episode_return", 0.0)),
+        "episode/online_steps": int(ep_rec.get("online_steps", 0)),
+        "episode/online_episodes": int(ep_rec.get("online_episodes", 0)),
+        "episode/grad_steps": int(ep_rec.get("grad_steps", 0)),
+        "episode/moving_avg_sr": float(ep_rec.get("moving_avg_sr", 0.0)),
+        "episode/moving_avg_20_sr": float(ep_rec.get("moving_avg_20_sr", 0.0)),
+        "episode/baseline_sr": float(ep_rec.get("baseline_sr", 0.0)),
+        "episode/eval_sr": float(ep_rec.get("eval_sr", 0.0)),
+        "episode/best_ma_sr": float(ep_rec.get("best_ma_sr", 0.0)),
+        "episode/is_eval": 1.0 if mode in ("eval", "base_eval") else 0.0,
+        "episode/is_base_eval": 1.0 if mode in ("base_eval", "warmup_pure") else 0.0,
+        "episode/is_warmup": 1.0 if mode.startswith("warmup") else 0.0,
+    }
+    if mode in ("eval", "base_eval"):
+        payload["eval/success_rate"] = float(ep_rec.get("eval_sr", 0.0))
+        payload["eval/baseline_success_rate"] = float(ep_rec.get("baseline_sr", 0.0))
+        payload["eval/episode_success"] = success
+        payload["eval/episode_steps"] = steps
+        payload["eval/episodes"] = int(
+            ep_rec.get("base_eval_episodes", 0) if mode == "base_eval" else ep_rec.get("eval_episodes", 0)
+        )
+    return payload
+
+
+def _format_train_wandb_log(
+    wb: Any,
+    metrics: dict[str, Any],
+    *,
+    elapsed_s: float,
+    grad_steps_delta: int,
+    reward_type: str,
+) -> dict[str, Any]:
+    """Filter internal RL/LaNE metric tensors and attach W&B histograms & throughput."""
+    log_dict: dict[str, Any] = {
+        k: (float(v) if isinstance(v, (int, float, np.number)) else v)
+        for k, v in metrics.items()
+        if not k.startswith("_")
+    }
+    log_dict["training/SPS"] = float(grad_steps_delta / elapsed_s) if elapsed_s > 0 else 0.0
+    log_dict["timing/training_total_time"] = float(elapsed_s)
+
+    hist_map = [
+        ("_actions", "histograms/residual_actions"),
+        ("_target_q", "histograms/critic_qt"),
+        ("_lane_Phi_next", "lane/Phi_next_hist"),
+        (
+            "_lane_PBRS_dense",
+            "lane/potential_dense_hist" if "similarity_potential" in reward_type else "lane/PBRS_dense_hist",
+        ),
+        ("_lane_S_main_next", "lane/S_main_next_hist"),
+        ("_lane_S_wrist_next", "lane/S_wrist_next_hist"),
+        ("_lane_S_unified_next", "lane/S_unified_next_hist"),
+    ]
+    for src_key, dst_key in hist_map:
+        if src_key in metrics:
+            hist = make_wandb_histogram(wb, metrics[src_key])
+            if hist is not None:
+                log_dict[dst_key] = hist
+    return log_dict
 
 
 def main():
@@ -43,9 +122,13 @@ def main():
     parser.add_argument("--moving-avg-window", type=int, default=None)
     parser.add_argument("--resume", action="store_true", help="Restore saved online_rb, metrics_history, and agent_latest.pt")
     parser.add_argument("--max-grad-steps", type=int, default=200_000)
+    parser.add_argument("--log-freq", type=int, default=50)
     parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--wandb-project", type=str, default=None)
     parser.add_argument("--wandb-name", type=str, default=None)
+    parser.add_argument("--wandb-entity", type=str, default=None)
+    parser.add_argument("--wandb-mode", type=str, default=None, choices=["online", "offline", "disabled"])
+    parser.add_argument("--no-wandb", action="store_true", help="Disable Weights & Biases logging")
     args = parser.parse_args()
 
     if torch.device(args.device).type == "cpu":
@@ -91,13 +174,6 @@ def main():
     server = EpisodeServer(host=bind_host, port=port, broadcast_port=bport)
     server.start()
 
-    wb = None
-    if args.wandb_project:
-        import wandb
-
-        wb = wandb
-        wb.init(project=args.wandb_project, name=args.wandb_name, config=cfg, dir=str(work_dir))
-
     learner = LearnerEngine(
         dataset_dir=dataset_dir,
         bc_ckpt_path=bc_ckpt,
@@ -109,6 +185,56 @@ def main():
         ddim_steps=cfg.get("bc", {}).get("ddim_steps"),
         resume=args.resume,
     )
+
+    wb, wb_run = init_wandb_run(
+        cfg=cfg,
+        stage="residual",
+        run_dir=work_dir,
+        extra_config={
+            "dataset_dir": str(dataset_dir),
+            "bc_ckpt": str(bc_ckpt),
+            "e2c_dir": str(e2c_dir),
+            "work_dir": str(work_dir),
+            "warmup_mode": algo_cfg.warmup_mode,
+            "target_utd": algo_cfg.target_utd,
+            "learning_starts": algo_cfg.learning_starts,
+            "e2c_mode": algo_cfg.e2c_mode,
+            "device": args.device,
+            "resume": args.resume,
+        },
+        project=args.wandb_project,
+        name=args.wandb_name,
+        entity=args.wandb_entity,
+        mode=args.wandb_mode,
+        disabled=args.no_wandb,
+        default_name=default_run_name(f"{ds_name}_residual_{algo_cfg.warmup_mode}_utd{algo_cfg.target_utd:g}"),
+        tags=["residual_rl", algo_cfg.e2c_mode, ds_name],
+    )
+    if wb is not None:
+        if wb_run is not None:
+            wb_run.summary["environment/horizon"] = cfg.get("max_episode_steps")
+            wb_run.summary["buffer/offline_size"] = len(learner.offline_rb)
+            wb_run.summary["dataset_dir"] = str(dataset_dir)
+            wb_run.summary["bc_ckpt"] = str(bc_ckpt)
+            wb_run.summary["e2c_dir"] = str(e2c_dir)
+            wb_run.summary["work_dir"] = str(work_dir)
+        if hasattr(wb, "define_metric"):
+            wb.define_metric("training/grad_steps")
+            wb.define_metric("episode/index")
+            for prefix in (
+                "train/*",
+                "data/*",
+                "lane/*",
+                "buffer/*",
+                "timing/*",
+                "histograms/*",
+                "learner/*",
+                "training/*",
+            ):
+                wb.define_metric(prefix, step_metric="training/grad_steps")
+            for prefix in ("episode/*", "eval/*"):
+                wb.define_metric(prefix, step_metric="episode/index")
+
     print(
         f"[Learner] ZMQ ROUTER={server.address} | ZMQ PUB_PORT={server.broadcast_port} | "
         f"warmup_mode={algo_cfg.warmup_mode} | resume={args.resume}",
@@ -120,13 +246,20 @@ def main():
         flush=True,
     )
 
+    log_freq = max(1, int(args.log_freq))
+    start_grad_steps = learner.grad_steps
+    train_start_t = time.perf_counter()
+
     try:
         while learner.grad_steps < args.max_grad_steps:
             metrics = learner.step_training()
+            if wb is not None:
+                for ep_rec in learner.pop_pending_episode_logs():
+                    wb.log(_format_episode_wandb_log(ep_rec))
             if metrics is None:
                 time.sleep(0.02)
                 continue
-            if learner.grad_steps % 50 == 0 or learner.grad_steps == 1:
+            if learner.grad_steps % log_freq == 0 or learner.grad_steps == 1:
                 msg = (
                     f"[Learner grad={learner.grad_steps} | online={learner.online_steps} "
                     f"eps={learner.online_episodes} | ma_sr={learner.moving_avg_sr:.2f} "
@@ -139,15 +272,21 @@ def main():
                     msg += f" pbrs={metrics['lane/PBRS_dense_avg']:.4f}"
                 print(msg, flush=True)
                 if wb is not None:
-                    wb.log(metrics, step=learner.grad_steps)
+                    train_log = _format_train_wandb_log(
+                        wb,
+                        metrics,
+                        elapsed_s=time.perf_counter() - train_start_t,
+                        grad_steps_delta=max(0, learner.grad_steps - start_grad_steps),
+                        reward_type=algo_cfg.reward_type,
+                    )
+                    wb.log(train_log)
     except KeyboardInterrupt:
         print("\n[Learner] Interrupted — saving checkpoints...")
     finally:
         learner.save_checkpoint(learner.ckpt_dir / "agent_latest.pt")
         learner.save_checkpoint(learner.ckpt_dir / "agent_final.pt")
         server.stop()
-        if wb is not None:
-            wb.finish()
+        finish_wandb_run(wb, wb_run)
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 import numpy as np
 import torch
@@ -178,7 +178,9 @@ class LaNERewardShaper:
         return batch["dino"], batch["action"], batch["next", "dino"]
 
     def update_e2c(self, num_updates: int = 500, batch_size: int = 128, mse_tol: float | None = 0.2) -> dict[str, float]:
+        updates = 0
         for i in range(num_updates):
+            updates = i + 1
             dino_obs, act, dino_nxt = self._sample_e2c(batch_size=batch_size)
             if self.e2c_mode == "unified":
                 dkl, mse, rkl, _ = self.e2c_unified(dino_obs, act, dino_nxt)
@@ -201,13 +203,20 @@ class LaNERewardShaper:
                 if mse_tol is not None and ((mse_m + mse_w) * 0.5).item() < mse_tol:
                     break
 
+        if updates == 0:
+            return {"lane/e2c_updates": 0.0}
         if self.e2c_mode == "unified":
-            return {"lane/e2c_loss_u": float(loss_u.item()), "lane/e2c_mse_u": float(mse.item())}
+            return {
+                "lane/e2c_loss_u": float(loss_u.item()),
+                "lane/e2c_mse_u": float(mse.item()),
+                "lane/e2c_updates": float(updates),
+            }
         return {
             "lane/e2c_loss_m": float(loss_m.item()),
             "lane/e2c_loss_w": float(loss_w.item()),
             "lane/e2c_mse_m": float(mse_m.item()),
             "lane/e2c_mse_w": float(mse_w.item()),
+            "lane/e2c_updates": float(updates),
         }
 
     @torch.no_grad()
@@ -276,8 +285,9 @@ class LaNERewardShaper:
             rem_wt = (S_m * rem_m + S_w * rem_w) / (S_m + S_w + 1e-8)
             Phi = (self.w_m * S_m + self.w_w * S_w) * (self.alpha**rem_wt)
         else:
+            rem_wt = None
             Phi = self.w_m * S_m * (self.alpha**rem_m) + self.w_w * S_w * (self.alpha**rem_w)
-        return Phi, S_m, S_w
+        return Phi, S_m, S_w, min_d_m, min_d_w, rem_m, rem_w, rem_wt
 
     @torch.no_grad()
     def _potential_unified(self, dino_tensor: torch.Tensor):
@@ -288,9 +298,9 @@ class LaNERewardShaper:
         gamma_u = self.beta / ((self.ref_one_step_dist_unified**2) + 1e-8)
         S_u = torch.exp(-gamma_u * (min_d_u**2))
         Phi = S_u * (self.alpha**rem_u)
-        return Phi, S_u
+        return Phi, S_u, min_d_u, rem_u
 
-    def shape_reward(self, batch, step: int = 0) -> dict[str, float]:
+    def shape_reward(self, batch, step: int = 0) -> dict[str, Any]:
         # Pure sparse RL with optional residual L2 penalty
         if self.p_reward == 0.0 or self.reward_type.lower() == "none":
             if self.action_l2_reg_weight > 0:
@@ -306,13 +316,14 @@ class LaNERewardShaper:
         gamma_env = batch["gamma"].view(-1) if "gamma" in batch.keys() else torch.full((batch.shape[0],), self.gamma, device=self.device)
         dino_curr = batch["dino"].to(self.device)
         dino_next = batch["next", "dino"].to(self.device)
+        is_sim_pot = "similarity_potential" in self.reward_type
 
         if self.e2c_mode == "unified":
-            Phi_next, S_u_next = self._potential_unified(dino_next)
-            Phi_curr, S_u_curr = self._potential_unified(dino_curr)
+            Phi_next, S_u_next, min_d_u_next, rem_u_next = self._potential_unified(dino_next)
+            Phi_curr, S_u_curr, _, _ = self._potential_unified(dino_curr)
             r_dense = (
                 Phi_next * self.p_reward
-                if "similarity_potential" in self.reward_type
+                if is_sim_pot
                 else (gamma_env * Phi_next - Phi_curr) * self.p_reward
             )
             batch["next", "reward"] += r_dense.view(batch["next", "reward"].shape)
@@ -324,20 +335,36 @@ class LaNERewardShaper:
                 batch["next", "reward"] -= r_reg
                 reg_mean = float(r_reg.mean().item())
 
-            return {
+            out: dict[str, Any] = {
                 "lane/Phi_next_avg": float(Phi_next.mean().item()),
+                "lane/Phi_curr_avg": float(Phi_curr.mean().item()),
                 "lane/PBRS_dense_avg": float(r_dense.mean().item()),
+                "lane/PBRS_dense_min": float(r_dense.min().item()),
+                "lane/PBRS_dense_max": float(r_dense.max().item()),
                 "lane/S_unified_next_avg": float(S_u_next.mean().item()),
+                "lane/min_dist_unified_next_avg": float(min_d_u_next.mean().item()),
+                "lane/rem_t_unified_next_avg": float(rem_u_next.mean().item()),
                 "lane/action_l2_penalty": reg_mean,
+                "lane/ref_one_step_dist_unified": float(self.ref_one_step_dist_unified),
+                "_lane_Phi_next": Phi_next.detach().cpu().numpy().reshape(-1),
+                "_lane_PBRS_dense": r_dense.detach().cpu().numpy().reshape(-1),
+                "_lane_S_unified_next": S_u_next.detach().cpu().numpy().reshape(-1),
             }
+            if is_sim_pot:
+                out["lane/potential_dense_avg"] = float(r_dense.mean().item())
+                out["lane/potential_dense_min"] = float(r_dense.min().item())
+                out["lane/potential_dense_max"] = float(r_dense.max().item())
+            return out
 
         weighted_t = "weighted_time" in self.reward_type or "time_weighted" in self.reward_type
-        Phi_next, S_m_next, S_w_next = self._potential_decoupled(dino_next, weighted_time=weighted_t)
-        Phi_curr, S_m_curr, S_w_curr = self._potential_decoupled(dino_curr, weighted_time=weighted_t)
+        Phi_next, S_m_next, S_w_next, min_d_m_next, min_d_w_next, rem_m_next, rem_w_next, rem_wt_next = (
+            self._potential_decoupled(dino_next, weighted_time=weighted_t)
+        )
+        Phi_curr, S_m_curr, S_w_curr, _, _, _, _, _ = self._potential_decoupled(dino_curr, weighted_time=weighted_t)
 
         r_dense = (
             Phi_next * self.p_reward
-            if "similarity_potential" in self.reward_type
+            if is_sim_pot
             else (gamma_env * Phi_next - Phi_curr) * self.p_reward
         )
         batch["next", "reward"] += r_dense.view(batch["next", "reward"].shape)
@@ -350,11 +377,30 @@ class LaNERewardShaper:
             batch["next", "reward"] -= r_reg
             reg_mean = float(r_reg.mean().item())
 
-        return {
+        out = {
             "lane/Phi_next_avg": float(Phi_next.mean().item()),
             "lane/Phi_curr_avg": float(Phi_curr.mean().item()),
             "lane/PBRS_dense_avg": float(r_dense.mean().item()),
+            "lane/PBRS_dense_min": float(r_dense.min().item()),
+            "lane/PBRS_dense_max": float(r_dense.max().item()),
             "lane/S_main_next_avg": float(S_m_next.mean().item()),
             "lane/S_wrist_next_avg": float(S_w_next.mean().item()),
+            "lane/min_dist_main_next_avg": float(min_d_m_next.mean().item()),
+            "lane/min_dist_wrist_next_avg": float(min_d_w_next.mean().item()),
+            "lane/rem_t_main_next_avg": float(rem_m_next.mean().item()),
+            "lane/rem_t_wrist_next_avg": float(rem_w_next.mean().item()),
             "lane/action_l2_penalty": reg_mean,
+            "lane/ref_one_step_dist_main": float(self.ref_one_step_dist_main),
+            "lane/ref_one_step_dist_wrist": float(self.ref_one_step_dist_wrist),
+            "_lane_Phi_next": Phi_next.detach().cpu().numpy().reshape(-1),
+            "_lane_PBRS_dense": r_dense.detach().cpu().numpy().reshape(-1),
+            "_lane_S_main_next": S_m_next.detach().cpu().numpy().reshape(-1),
+            "_lane_S_wrist_next": S_w_next.detach().cpu().numpy().reshape(-1),
         }
+        if rem_wt_next is not None:
+            out["lane/rem_t_weighted_next"] = float(rem_wt_next.mean().item())
+        if is_sim_pot:
+            out["lane/potential_dense_avg"] = float(r_dense.mean().item())
+            out["lane/potential_dense_min"] = float(r_dense.min().item())
+            out["lane/potential_dense_max"] = float(r_dense.max().item())
+        return out

@@ -246,6 +246,13 @@ function applyConfigFieldsToForm(cfgObj) {
   const bc = cfgObj.bc || {};
   if (bc.steps !== undefined) document.getElementById("bc-steps").value = bc.steps;
   if (bc.batch_size !== undefined) document.getElementById("bc-batch").value = bc.batch_size;
+  const wb = cfgObj.wandb || {};
+  const laneWbEl = document.getElementById("lane-wandb-project");
+  if (laneWbEl) laneWbEl.value = wb.e2c_project || "real_rl_e2c";
+  const bcWbEl = document.getElementById("bc-wandb-project");
+  if (bcWbEl) bcWbEl.value = wb.base_project || "real_rl_base";
+  const rlWbEl = document.getElementById("rl-wandb-project");
+  if (rlWbEl) rlWbEl.value = wb.residual_project || "real_rl_residual";
 }
 
 function onTrainConfigChange() {
@@ -289,6 +296,11 @@ async function applyDemoDatasetDir() {
   }
 }
 
+function _optInput(id) {
+  const el = document.getElementById(id);
+  return el ? el.value.trim() || undefined : undefined;
+}
+
 function startLaneTrain() {
   apiPost("/api/compute/train_lane_start", {
     config_path: getSelectedPath("train-config-path"),
@@ -297,6 +309,8 @@ function startLaneTrain() {
     epochs: Number(document.getElementById("lane-epochs").value),
     dataset_dir: getSelectedPath("lane-dataset-dir"),
     save_dir: getSelectedPath("lane-save-dir"),
+    wandb_project: _optInput("lane-wandb-project"),
+    wandb_name: _optInput("lane-wandb-name"),
   });
 }
 
@@ -307,6 +321,8 @@ function startBcTrain() {
     batch_size: Number(document.getElementById("bc-batch").value),
     dataset_dir: getSelectedPath("bc-dataset-dir"),
     output_path: getSelectedPath("bc-output-path"),
+    wandb_project: _optInput("bc-wandb-project"),
+    wandb_name: _optInput("bc-wandb-name"),
   });
 }
 
@@ -325,6 +341,8 @@ function startLearner() {
     bc_ckpt: getSelectedPath("rl-bc-ckpt"),
     e2c_dir: getSelectedPath("rl-e2c-dir"),
     work_dir: getSelectedPath("rl-work-dir"),
+    wandb_project: _optInput("rl-wandb-project"),
+    wandb_name: _optInput("rl-wandb-name"),
   });
 }
 
@@ -626,7 +644,18 @@ async function pollState() {
       document.getElementById("job-progress-text").textContent =
         `${job.type} (${job.status}) ${job.current}/${job.total}` + (job.last_metric != null ? ` metric=${job.last_metric.toFixed(5)}` : "");
       document.getElementById("job-progress-bar").style.width = `${Math.round((job.progress || 0) * 100)}%`;
-      document.getElementById("job-logs").textContent = (job.logs || []).slice(-40).join("\n");
+      const jobLogsEl = document.getElementById("job-logs");
+      if (jobLogsEl) {
+        const nextJobText = (job.logs || []).slice(-120).join("\n");
+        if (jobLogsEl.textContent !== nextJobText) {
+          const hadContent = jobLogsEl.textContent.length > 0;
+          const nearBottom = jobLogsEl.scrollHeight - jobLogsEl.scrollTop - jobLogsEl.clientHeight <= 40;
+          jobLogsEl.textContent = nextJobText;
+          if (!hadContent || nearBottom) {
+            jobLogsEl.scrollTop = jobLogsEl.scrollHeight;
+          }
+        }
+      }
     }
 
     document.getElementById("kpi-ma-w").textContent = `${Math.round((lr.moving_avg_sr || 0) * 100)}%`;

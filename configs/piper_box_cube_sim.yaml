@@ -111,3 +111,13 @@ algo:
   weight_publish_interval: 50
   checkpoint_interval: 500
   pause_update_during_episode: false
+
+wandb:
+  enable: false
+  entity: null
+  mode: online               # "online" | "offline" | "disabled" (auto-falls back to "offline" if no API key)
+  e2c_project: real_rl_e2c
+  base_project: real_rl_base
+  residual_project: real_rl_residual
+  group: null
+  notes: null

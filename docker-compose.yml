@@ -24,6 +24,8 @@ services:
     environment:
       - HF_TOKEN=${HF_TOKEN:-}
       - WANDB_API_KEY=${WANDB_API_KEY:-}
+      - WANDB_ENTITY=${WANDB_ENTITY:-}
+      - WANDB_MODE
     volumes:
       - ./data:/workspace/data
       - ./checkpoints:/workspace/checkpoints
@@ -47,6 +49,10 @@ services:
     profiles: ["bc"]
     ipc: host
     deploy: *gpu-deploy
+    environment:
+      - WANDB_API_KEY=${WANDB_API_KEY:-}
+      - WANDB_ENTITY=${WANDB_ENTITY:-}
+      - WANDB_MODE
     volumes:
       - ./data:/workspace/data:ro
       - ./checkpoints:/workspace/checkpoints
@@ -66,6 +72,10 @@ services:
     profiles: ["e2c"]
     ipc: host
     deploy: *gpu-deploy
+    environment:
+      - WANDB_API_KEY=${WANDB_API_KEY:-}
+      - WANDB_ENTITY=${WANDB_ENTITY:-}
+      - WANDB_MODE
     volumes:
       - ./data:/workspace/data:ro
       - ./checkpoints:/workspace/checkpoints
@@ -88,6 +98,8 @@ services:
     deploy: *gpu-deploy
     environment:
       - WANDB_API_KEY=${WANDB_API_KEY:-}
+      - WANDB_ENTITY=${WANDB_ENTITY:-}
+      - WANDB_MODE
     volumes:
       - ./data:/workspace/data:ro
       - ./checkpoints:/workspace/checkpoints:ro

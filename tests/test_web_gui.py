@@ -742,10 +742,13 @@ def test_compute_manager_shared_config_and_dataset_derived_checkpoint_dirs(tmp_p
         assert set_res["task_name"] == "piper_pick_and_place"
         assert set_res["config"]["bc"]["steps"] == 12345
         assert set_res["config"]["algo"]["learning_starts"] == 1500
+        assert set_res["config"]["wandb"]["e2c_project"] == "real_rl_e2c"
 
         code, state_res = _http_json(f"{base}/api/state")
         assert code == 200 and state_res["config_path"] == "configs/piper_pick_and_place.yaml"
         assert state_res["task_name"] == "piper_pick_and_place"
+        assert state_res["config"]["wandb"]["base_project"] == "real_rl_base"
+        assert state_res["config"]["wandb"]["residual_project"] == "real_rl_residual"
 
         captured_cmds: list[tuple[str, list[str]]] = []
         monkeypatch.setattr(
@@ -754,7 +757,7 @@ def test_compute_manager_shared_config_and_dataset_derived_checkpoint_dirs(tmp_p
             lambda job_type, cmd: (captured_cmds.append((job_type, cmd)), {"ok": True, "job_type": job_type, "pid": 11})[1],
         )
 
-        # Dataset-based default E2C save path -> checkpoints/<dataset>/e2c
+        # Dataset-based default E2C save path -> checkpoints/<dataset>/e2c + default real_rl_e2c project
         res_lane = cm.train_lane_start(
             dataset_dir="data/piper_pick_and_place",
             save_dir=None,
@@ -764,8 +767,28 @@ def test_compute_manager_shared_config_and_dataset_derived_checkpoint_dirs(tmp_p
         lane_cmd = captured_cmds[-1][1]
         assert lane_cmd[lane_cmd.index("--config") + 1] == str(cfg_pnp_path)
         assert lane_cmd[lane_cmd.index("--save-dir") + 1] == str(tmp_path / "checkpoints" / "piper_pick_and_place" / "e2c")
+        assert lane_cmd[lane_cmd.index("--wandb-project") + 1] == "real_rl_e2c"
 
-        # BC save path accepts directory (checkpoints/<dataset>/base) or None -> .../base/bc_policy.pt
+        # Custom W&B overrides & disable flag
+        res_lane_custom = cm.train_lane_start(
+            dataset_dir="data/piper_pick_and_place",
+            config_path="configs/piper_pick_and_place.yaml",
+            wandb_project="custom_e2c_proj",
+            wandb_name="exp_e2c_1",
+        )
+        assert res_lane_custom["ok"] is True
+        lane_custom_cmd = captured_cmds[-1][1]
+        assert lane_custom_cmd[lane_custom_cmd.index("--wandb-project") + 1] == "custom_e2c_proj"
+        assert lane_custom_cmd[lane_custom_cmd.index("--wandb-name") + 1] == "exp_e2c_1"
+
+        res_lane_off = cm.train_lane_start(
+            dataset_dir="data/piper_pick_and_place",
+            config_path="configs/piper_pick_and_place.yaml",
+            wandb_enable=False,
+        )
+        assert res_lane_off["ok"] is True and "--no-wandb" in captured_cmds[-1][1]
+
+        # BC save path accepts directory (checkpoints/<dataset>/base) or None -> .../base/bc_policy.pt + real_rl_base
         for out_arg in ("checkpoints/piper_pick_and_place/base", None):
             res_bc = cm.train_bc_start(
                 dataset_dir="data/piper_pick_and_place",
@@ -778,8 +801,9 @@ def test_compute_manager_shared_config_and_dataset_derived_checkpoint_dirs(tmp_p
             assert bc_cmd[bc_cmd.index("--output") + 1] == str(
                 tmp_path / "checkpoints" / "piper_pick_and_place" / "base" / "bc_policy.pt"
             )
+            assert bc_cmd[bc_cmd.index("--wandb-project") + 1] == "real_rl_base"
 
-        # Learner accepts checkpoints/<dataset>/base directory and resolves base/bc_policy.pt + shared config
+        # Learner accepts checkpoints/<dataset>/base directory and resolves base/bc_policy.pt + shared config + real_rl_residual
         bc_base_file = tmp_path / "checkpoints" / "piper_pick_and_place" / "base" / "bc_policy.pt"
         bc_base_file.parent.mkdir(parents=True, exist_ok=True)
         bc_base_file.write_bytes(b"ok")
@@ -815,12 +839,20 @@ def test_compute_manager_shared_config_and_dataset_derived_checkpoint_dirs(tmp_p
         assert l_cmd[l_cmd.index("--config") + 1] == str(cfg_pnp_path)
         assert l_cmd[l_cmd.index("--bc-ckpt") + 1] == str(bc_base_file)
         assert l_cmd[l_cmd.index("--e2c-dir") + 1] == str(tmp_path / "checkpoints" / "piper_pick_and_place" / "e2c")
+        assert l_cmd[l_cmd.index("--wandb-project") + 1] == "real_rl_residual"
 
-        # UI contains shared config selectors
+        # UI contains shared config selectors and W&B project inputs
         code, html_bytes = _http_bytes(f"{base}/")
         html = html_bytes.decode("utf-8")
         assert code == 200
-        for marker in ("train-config-path", "train-config-badge", "rl-config-badge"):
+        for marker in (
+            "train-config-path",
+            "train-config-badge",
+            "rl-config-badge",
+            "lane-wandb-project",
+            "bc-wandb-project",
+            "rl-wandb-project",
+        ):
             assert marker in html
     finally:
         gui.shutdown()

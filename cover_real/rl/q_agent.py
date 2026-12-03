@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+from typing import Any
 import torchvision.transforms.functional as TF
 import torch
 from torch import nn
@@ -154,7 +155,7 @@ class QAgent(nn.Module):
         dist = net(obs, stddev)
         return dist.mean if eval_mode else dist.sample(clip=clip)
 
-    def update(self, batch, stddev: float, update_actor: bool) -> dict[str, float]:
+    def update(self, batch, stddev: float, update_actor: bool) -> dict[str, Any]:
         obs = {k: v for k, v in batch["obs"].items()}
         next_obs = {k: v for k, v in batch["next", "obs"].items()}
         action = batch["action"]
@@ -196,12 +197,13 @@ class QAgent(nn.Module):
         self.critic_opt.step()
         utils.soft_update_params(self.critic, self.critic_target, self.cfg.critic_target_tau)
 
-        metrics = {
+        metrics: dict[str, Any] = {
             "data/batch_R": float(reward.mean().item()),
             "train/critic_qt": float(target_q.mean().item()),
             "train/critic_loss": float(critic_loss.item()),
             "train/encoder_grad_norm": float(enc_gn.item()),
             "train/critic_grad_norm": float(crit_gn.item()),
+            "_target_q": target_q.detach().cpu(),
         }
         if not update_actor:
             return metrics
@@ -217,11 +219,15 @@ class QAgent(nn.Module):
         self.actor_opt.step()
         utils.soft_update_params(self.actor, self.actor_target, self.cfg.critic_target_tau)
 
+        res_det = pred_res.detach()
         metrics.update(
             {
+                "train/actor_loss_base": float(actor_loss.item()),
                 "train/actor_loss_total": float(actor_loss.item()),
                 "train/actor_grad_norm": float(act_gn.item()),
-                "train/residual_l1_magnitude": float(pred_res.detach().abs().mean().item()),
+                "train/residual_l1_magnitude": float(res_det.abs().mean().item()),
+                "train/residual_l2_magnitude": float(res_det.square().mean().item()),
+                "_actions": res_det.cpu(),
             }
         )
         return metrics
