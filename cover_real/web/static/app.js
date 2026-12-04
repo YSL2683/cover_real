@@ -1144,7 +1144,7 @@ async function pollState({ force = false } = {}) {
           const pct = learningStarts > 0 ? Math.min(100, Math.round((onlineSteps / learningStarts) * 100)) : 0;
           phaseClass = "phase-warmup";
           title = "Phase 1 · Online Buffer Warmup";
-          detail = `${onlineSteps}/${learningStarts} steps (${pct}%) · mode=${lr.warmup_mode || "mixed"} · ${actorSuffix}`;
+          detail = `${onlineSteps}/${learningStarts} steps (${pct}%) · mode=${lr.warmup_mode || "noisy_base"} · ${actorSuffix}`;
         } else if (lState === "critic_warmup" || !warmupDone) {
           const prog = Number(lr.critic_warmup_progress || 0);
           const total = Math.max(0, Number(lr.critic_warmup_steps || 0));

@@ -1823,7 +1823,7 @@ class RobotSessionManager:
                 else None
             ),
             "warmup_done": self._actor.warmup_done if self._actor is not None else False,
-            "warmup_mode": self._actor.warmup_mode if self._actor is not None else self.cfg.get("algo", {}).get("warmup_mode", "hybrid"),
+            "warmup_mode": self._actor.warmup_mode if self._actor is not None else self.cfg.get("algo", {}).get("warmup_mode", "noisy_base"),
             "warmup_pure_base_episodes": self._actor.warmup_pure_base_episodes if self._actor is not None else self.cfg.get("algo", {}).get("warmup_pure_base_episodes", 3),
             "random_action_noise_scale": self._actor.random_action_noise_scale if self._actor is not None else self.cfg.get("algo", {}).get("random_action_noise_scale", 0.04),
             "learner_online_steps": self._actor.learner_online_steps if self._actor is not None else 0,

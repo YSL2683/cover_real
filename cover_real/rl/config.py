@@ -92,7 +92,7 @@ def compute_progressive_epsilon(online_steps: int, start_steps: int, end_steps: 
 class RLAlgoConfig:
     batch_size: int = 256
     buffer_size: int = 100_000
-    learning_starts: int = 900
+    learning_starts: int = 3_000
     critic_warmup_steps: int = 10_000
     actor_lr_warmup_steps: int = 25_000
     gamma: float = 0.99
@@ -101,7 +101,7 @@ class RLAlgoConfig:
     actor_update_cadence: int = 4
     offline_fraction: float = 0.5
 
-    warmup_mode: str = "hybrid"  # "hybrid" (W1) | "noisy_base" (W2) | "pure_base" (W3)
+    warmup_mode: str = "noisy_base"  # "hybrid" (W1) | "noisy_base" (W2) | "pure_base" (W3)
     warmup_pure_base_episodes: int = 3
     random_action_noise_scale: float = 0.04
     stddev_max: float = 0.01
@@ -109,7 +109,7 @@ class RLAlgoConfig:
     stddev_step: int = 100_000
     progressive_clipping_steps: int = 0
     progressive_exploration_enable: bool = False
-    progressive_exploration_start_steps: int = 1_500
+    progressive_exploration_start_steps: int = 3_000
     progressive_exploration_end_steps: int = 20_000
     progressive_exploration_granularity: str = "episode"  # "step" | "episode"
     moving_avg_window: int = 10

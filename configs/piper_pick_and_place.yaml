@@ -123,7 +123,7 @@ agent:
 algo:
   batch_size: 256
   buffer_size: 100000
-  learning_starts: 1500            # ~5 episodes (3 pure_base + ~2 noisy_base) @ ~300 steps/ep
+  learning_starts: 3000            # ~10 episodes @ ~300 steps/ep
   critic_warmup_steps: 10000
   actor_lr_warmup_steps: 25000
   gamma: 0.99
@@ -131,11 +131,11 @@ algo:
   target_utd: 4.0
   actor_update_cadence: 4
   offline_fraction: 0.5
-  warmup_mode: pure_base           # "hybrid" (W1) | "noisy_base" (W2) | "pure_base" (W3)
+  warmup_mode: noisy_base          # "hybrid" (W1) | "noisy_base" (W2) | "pure_base" (W3)
   warmup_pure_base_episodes: 3
   random_action_noise_scale: 0.04
   progressive_exploration_enable: true
-  progressive_exploration_start_steps: 1500
+  progressive_exploration_start_steps: 3000
   progressive_exploration_end_steps: 20000
   progressive_exploration_granularity: episode
   stddev_max: 0.01

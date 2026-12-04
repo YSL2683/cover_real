@@ -95,7 +95,7 @@ algo:
   target_utd: 4.0
   actor_update_cadence: 4
   offline_fraction: 0.5
-  warmup_mode: hybrid              # "hybrid" (W1) | "noisy_base" (W2) | "pure_base" (W3)
+  warmup_mode: noisy_base          # "hybrid" (W1) | "noisy_base" (W2) | "pure_base" (W3)
   warmup_pure_base_episodes: 2
   random_action_noise_scale: 0.04
   stddev_max: 0.05

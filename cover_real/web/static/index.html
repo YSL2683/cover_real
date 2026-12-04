@@ -345,7 +345,7 @@
               <label>Warmup 전략 (12번)</label>
               <select id="rl-warmup-mode">
                 <option value="hybrid">W1: Hybrid (순수 Base 측정 → 미세노이즈)</option>
-                <option value="noisy_base">W2: Noisy Base (ResFiT 표준 Base+노이즈)</option>
+                <option value="noisy_base" selected>W2: Noisy Base (ResFiT 표준 Base+노이즈)</option>
                 <option value="pure_base">W3: Pure Base (무노이즈 Base만 수집)</option>
               </select>
             </div>
@@ -359,7 +359,7 @@
             </div>
             <div>
               <label>learning_starts (steps)</label>
-              <input id="rl-learning-starts" type="number" value="900" />
+              <input id="rl-learning-starts" type="number" value="3000" />
             </div>
             <div>
               <label>Target UTD Ratio</label>
@@ -385,7 +385,7 @@
             </div>
             <div>
               <label>ε 시작 Step (0 →)</label>
-              <input id="rl-prog-start" type="number" value="1500" />
+              <input id="rl-prog-start" type="number" value="3000" />
             </div>
             <div>
               <label>ε 종료 Step (→ 1)</label>
