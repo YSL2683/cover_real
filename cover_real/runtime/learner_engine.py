@@ -7,6 +7,7 @@ import re
 import shutil
 import threading
 import time
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Callable
 
@@ -20,6 +21,7 @@ from cover_real.lane.reward_shaper import LaNERewardShaper
 from cover_real.policies import load_policy_from_payload
 from cover_real.rl.buffers import compute_episode_multistep, make_replay_buffer, populate_offline_buffer
 from cover_real.rl.config import (
+    VALID_ACTION_NOISE_SPACES,
     VALID_PROGRESSIVE_GRANULARITIES,
     VALID_WARMUP_MODES,
     QAgentConfig,
@@ -29,6 +31,7 @@ from cover_real.rl.config import (
 from cover_real.rl.normalization import ActionScaler, StateStandardizer
 from cover_real.rl.q_agent import QAgent
 from cover_real.rl.utils import schedule
+from cover_real.robots.kinematics import PiperKinematics
 from cover_real.runtime.ipc import EpisodeServer
 
 
@@ -45,6 +48,24 @@ def _resolve_shared_offline_cache_root(work_dir: str | Path) -> Path:
     return resolved.parent / ".offline_rb_cache"
 
 
+def _best_effort_repo_rel_path(path: str | Path, *, work_dir: Path) -> str:
+    p = Path(path)
+    if not p.is_absolute():
+        return p.as_posix()
+    resolved_p = p.resolve()
+    resolved_w = work_dir.resolve()
+    for cand in (resolved_w, *resolved_w.parents):
+        if cand.name == "outputs" and cand.parent.is_dir():
+            try:
+                return resolved_p.relative_to(cand.parent).as_posix()
+            except ValueError:
+                break
+    s = str(p)
+    if s.startswith("/workspace/"):
+        return s[len("/workspace/") :]
+    return s
+
+
 def has_rl_run_artifacts(work_dir: str | Path) -> bool:
     d = Path(work_dir)
     if not d.exists() or not d.is_dir():
@@ -53,6 +74,44 @@ def has_rl_run_artifacts(work_dir: str | Path) -> bool:
         return True
     ep_dir = d / "online_episodes"
     return ep_dir.is_dir() and any(ep_dir.glob("online_ep_*.npz"))
+
+
+def compute_eval_rounds(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Group consecutive mode=='eval' records into discrete evaluation rounds."""
+    rounds: list[dict[str, Any]] = []
+    cur: dict[str, Any] | None = None
+    for idx, rec in enumerate(history, start=1):
+        mode = str(rec.get("mode", ""))
+        if mode == "eval":
+            ep_idx = int(rec.get("ep_index") or idx)
+            succ = 1 if bool(rec.get("success", False)) else 0
+            online_steps = int(rec.get("online_steps", 0))
+            grad_steps = int(rec.get("grad_steps", 0))
+            if cur is None:
+                cur = {
+                    "round_index": len(rounds) + 1,
+                    "start_ep_index": ep_idx,
+                    "end_ep_index": ep_idx,
+                    "online_steps": online_steps,
+                    "grad_steps": grad_steps,
+                    "num_episodes": 1,
+                    "num_successes": succ,
+                    "success_rate": round(float(succ), 4),
+                }
+            else:
+                cur["end_ep_index"] = ep_idx
+                cur["online_steps"] = online_steps
+                cur["grad_steps"] = grad_steps
+                cur["num_episodes"] += 1
+                cur["num_successes"] += succ
+                cur["success_rate"] = round(cur["num_successes"] / cur["num_episodes"], 4)
+        else:
+            if cur is not None:
+                rounds.append(cur)
+                cur = None
+    if cur is not None:
+        rounds.append(cur)
+    return rounds
 
 
 def allocate_run_work_dir(
@@ -186,10 +245,24 @@ class LearnerEngine:
         embed_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
         use_offline_cache: bool = True,
         run_meta_extra: dict[str, Any] | None = None,
+        kinematics: PiperKinematics | None = None,
+        tip_offset_z: float = 0.1358,
+        joint_limits_deg: tuple[np.ndarray, np.ndarray] | None = None,
     ):
         self.agent_cfg = agent_cfg
         self.algo_cfg = algo_cfg
         self.server = server
+        self._kinematics = kinematics
+        self._tip_offset_z = float(tip_offset_z)
+        self._joint_limits_deg = (
+            (
+                np.asarray(joint_limits_deg[0], dtype=np.float32),
+                np.asarray(joint_limits_deg[1], dtype=np.float32),
+            )
+            if joint_limits_deg is not None
+            else None
+        )
+        self.bc_ckpt_path = Path(bc_ckpt_path)
         self.work_dir = Path(work_dir)
         self.work_dir.mkdir(parents=True, exist_ok=True)
         self.ckpt_dir = self.work_dir / "checkpoints"
@@ -211,6 +284,7 @@ class LearnerEngine:
         bc_payload_cpu = torch.load(Path(bc_ckpt_path), map_location="cpu", weights_only=False)
         self._bootstrap_payload: dict[str, Any] = {
             "ok": True,
+            "run_name": self.work_dir.name,
             "bc_payload": bc_payload_cpu,
             "dataset_stats": dataset.stats,
             "robot_type": dataset.robot_type,
@@ -477,6 +551,8 @@ class LearnerEngine:
             "dataset_name": Path(dataset_dir).resolve().name,
             "bc_ckpt": str(Path(bc_ckpt_path)),
             "bc_ckpt_name": Path(bc_ckpt_path).name,
+            "ddim_steps": self._bootstrap_payload.get("ddim_steps"),
+            "action_scale": float(self.agent_cfg.actor.action_scale),
             "e2c_dir": str(Path(e2c_dir)) if e2c_dir is not None else None,
             "e2c_mode": str(self.algo_cfg.e2c_mode),
             "warmup_mode": str(self.algo_cfg.warmup_mode),
@@ -678,6 +754,32 @@ class LearnerEngine:
             fp.write(json.dumps(rec) + "\n")
         return rec
 
+    def _noise_meta_dict(self) -> dict[str, Any]:
+        return {
+            "action_noise_space": self.algo_cfg.action_noise_space,
+            "ee_warmup_pos_noise_m": float(self.algo_cfg.ee_warmup_pos_noise_m),
+            "ee_warmup_rot_noise_deg": float(self.algo_cfg.ee_warmup_rot_noise_deg),
+            "ee_rl_pos_noise_std_m": float(self.algo_cfg.ee_rl_pos_noise_std_m),
+            "ee_rl_rot_noise_std_deg": float(self.algo_cfg.ee_rl_rot_noise_std_deg),
+            "ee_noise_clip_sigma": float(self.algo_cfg.ee_noise_clip_sigma),
+            "ee_ik_damping": float(self.algo_cfg.ee_ik_damping),
+            "ee_ik_max_joint_delta_deg": float(self.algo_cfg.ee_ik_max_joint_delta_deg),
+            "stddev_max": float(self.algo_cfg.stddev_max),
+        }
+
+    def _get_ee_noise_ctx(self) -> dict[str, Any] | None:
+        if self.algo_cfg.action_noise_space != "ee_ik":
+            return None
+        if self._kinematics is None:
+            self._kinematics = PiperKinematics(tip_offset_z=self._tip_offset_z)
+        return {
+            **self._noise_meta_dict(),
+            "action_scaler": self.action_scaler,
+            "kinematics": self._kinematics,
+            "mask_gripper_residual": bool(self.agent_cfg.actor.mask_gripper_residual),
+            "joint_limits_deg": self._joint_limits_deg,
+        }
+
     def pop_pending_episode_logs(self) -> list[dict[str, Any]]:
         """Atomically drain queued episode outcome summaries for external loggers (e.g. W&B)."""
         with self._status_lock:
@@ -692,6 +794,7 @@ class LearnerEngine:
             ma20_sr = float(sum(self._train_outcomes[-20:]) / len(self._train_outcomes[-20:])) if self._train_outcomes else 0.0
             base_sr = float(sum(self._baseline_outcomes) / len(self._baseline_outcomes)) if self._baseline_outcomes else 0.0
             ev_sr = float(sum(self._eval_outcomes) / len(self._eval_outcomes)) if self._eval_outcomes else 0.0
+            eval_rounds = compute_eval_rounds(self.episode_history)
             history_tail = list(self.episode_history[-50:])
             latest_metrics = dict(self._latest_metrics)
 
@@ -712,7 +815,10 @@ class LearnerEngine:
 
         return {
             "ok": True,
+            "run_name": self.work_dir.name,
             "work_dir": str(self.work_dir),
+            "bc_ckpt": str(self.bc_ckpt_path),
+            "bc_ckpt_name": self.bc_ckpt_path.name,
             "resume_warnings": list(self.resume_warnings),
             "online_steps": self.online_steps,
             "online_episodes": self.online_episodes,
@@ -734,6 +840,7 @@ class LearnerEngine:
             "warmup_mode": self.algo_cfg.warmup_mode,
             "warmup_pure_base_episodes": self.algo_cfg.warmup_pure_base_episodes,
             "random_action_noise_scale": self.algo_cfg.random_action_noise_scale,
+            **self._noise_meta_dict(),
             "progressive_exploration_enable": bool(self.algo_cfg.progressive_exploration_enable),
             "progressive_exploration_start_steps": int(self.algo_cfg.progressive_exploration_start_steps),
             "progressive_exploration_end_steps": int(self.algo_cfg.progressive_exploration_end_steps),
@@ -755,6 +862,8 @@ class LearnerEngine:
             "weight_seq": weight_seq,
             "actor_is_running": self.actor_is_running,
             "latest_metrics": latest_metrics,
+            "eval_rounds": eval_rounds,
+            "latest_eval_round": eval_rounds[-1] if eval_rounds else None,
             "episode_history": history_tail,
         }
 
@@ -770,6 +879,7 @@ class LearnerEngine:
             base_meta = {
                 "ok": True,
                 "seq": cur_seq,
+                "run_name": self.work_dir.name,
                 "online_steps": self.online_steps,
                 "online_episodes": self.online_episodes,
                 "grad_steps": self.grad_steps,
@@ -777,6 +887,7 @@ class LearnerEngine:
                 "warmup_mode": self.algo_cfg.warmup_mode,
                 "warmup_pure_base_episodes": self.algo_cfg.warmup_pure_base_episodes,
                 "random_action_noise_scale": self.algo_cfg.random_action_noise_scale,
+                **self._noise_meta_dict(),
                 "progressive_exploration_enable": bool(self.algo_cfg.progressive_exploration_enable),
                 "progressive_exploration_start_steps": int(self.algo_cfg.progressive_exploration_start_steps),
                 "progressive_exploration_end_steps": int(self.algo_cfg.progressive_exploration_end_steps),
@@ -819,6 +930,25 @@ class LearnerEngine:
             self.algo_cfg.warmup_pure_base_episodes = max(0, int(req["warmup_pure_base_episodes"]))
         if "random_action_noise_scale" in req and req["random_action_noise_scale"] is not None:
             self.algo_cfg.random_action_noise_scale = max(0.0, float(req["random_action_noise_scale"]))
+        if "action_noise_space" in req and req["action_noise_space"] is not None:
+            space = str(req["action_noise_space"])
+            if space not in VALID_ACTION_NOISE_SPACES:
+                return {"ok": False, "error": f"Invalid action_noise_space {space!r}; expected {VALID_ACTION_NOISE_SPACES}"}
+            self.algo_cfg.action_noise_space = space
+        if "ee_warmup_pos_noise_m" in req and req["ee_warmup_pos_noise_m"] is not None:
+            self.algo_cfg.ee_warmup_pos_noise_m = max(0.0, float(req["ee_warmup_pos_noise_m"]))
+        if "ee_warmup_rot_noise_deg" in req and req["ee_warmup_rot_noise_deg"] is not None:
+            self.algo_cfg.ee_warmup_rot_noise_deg = max(0.0, float(req["ee_warmup_rot_noise_deg"]))
+        if "ee_rl_pos_noise_std_m" in req and req["ee_rl_pos_noise_std_m"] is not None:
+            self.algo_cfg.ee_rl_pos_noise_std_m = max(0.0, float(req["ee_rl_pos_noise_std_m"]))
+        if "ee_rl_rot_noise_std_deg" in req and req["ee_rl_rot_noise_std_deg"] is not None:
+            self.algo_cfg.ee_rl_rot_noise_std_deg = max(0.0, float(req["ee_rl_rot_noise_std_deg"]))
+        if "ee_noise_clip_sigma" in req and req["ee_noise_clip_sigma"] is not None:
+            self.algo_cfg.ee_noise_clip_sigma = max(0.0, float(req["ee_noise_clip_sigma"]))
+        if "ee_ik_damping" in req and req["ee_ik_damping"] is not None:
+            self.algo_cfg.ee_ik_damping = max(1e-4, float(req["ee_ik_damping"]))
+        if "ee_ik_max_joint_delta_deg" in req and req["ee_ik_max_joint_delta_deg"] is not None:
+            self.algo_cfg.ee_ik_max_joint_delta_deg = max(0.5, float(req["ee_ik_max_joint_delta_deg"]))
         if "progressive_exploration_enable" in req and req["progressive_exploration_enable"] is not None:
             self.algo_cfg.progressive_exploration_enable = bool(req["progressive_exploration_enable"])
         if "progressive_exploration_start_steps" in req and req["progressive_exploration_start_steps"] is not None:
@@ -850,6 +980,7 @@ class LearnerEngine:
             seq = self._weight_seq
             payload = {
                 "seq": seq,
+                "run_name": self.work_dir.name,
                 "actor_state": actor_sd,
                 "online_steps": self.online_steps,
                 "online_episodes": self.online_episodes,
@@ -858,6 +989,7 @@ class LearnerEngine:
                 "warmup_mode": self.algo_cfg.warmup_mode,
                 "warmup_pure_base_episodes": self.algo_cfg.warmup_pure_base_episodes,
                 "random_action_noise_scale": self.algo_cfg.random_action_noise_scale,
+                **self._noise_meta_dict(),
                 "progressive_exploration_enable": bool(self.algo_cfg.progressive_exploration_enable),
                 "progressive_exploration_start_steps": int(self.algo_cfg.progressive_exploration_start_steps),
                 "progressive_exploration_end_steps": int(self.algo_cfg.progressive_exploration_end_steps),
@@ -1061,7 +1193,12 @@ class LearnerEngine:
 
             stddev = schedule(self.stddev_schedule, self.online_steps)
             t_upd0 = time.perf_counter()
-            metrics = self.agent.update(batch, stddev=stddev, update_actor=update_actor)
+            metrics = self.agent.update(
+                batch,
+                stddev=stddev,
+                update_actor=update_actor,
+                ee_noise_ctx=self._get_ee_noise_ctx(),
+            )
             grad_update_ms = (time.perf_counter() - t_upd0) * 1000.0
             metrics.update(lane_stats)
 
@@ -1121,6 +1258,19 @@ class LearnerEngine:
 
             return metrics
 
+    def _build_eval_meta_dict(self) -> dict[str, Any]:
+        return {
+            "dataset_stats": self._bootstrap_payload["dataset_stats"],
+            "bc_ckpt": _best_effort_repo_rel_path(self.bc_ckpt_path, work_dir=self.work_dir),
+            "bc_ckpt_name": self.bc_ckpt_path.name,
+            "ddim_steps": self._bootstrap_payload.get("ddim_steps"),
+            "state_dim": int(self.state_dim),
+            "action_dim": int(self.action_dim),
+            "action_scale": float(self.agent_cfg.actor.action_scale),
+            "mask_gripper_residual": bool(self.agent_cfg.actor.mask_gripper_residual),
+            "agent_cfg": asdict(self.agent_cfg),
+        }
+
     def save_best_checkpoint(self) -> None:
         best_actor_path = self.ckpt_dir / "best_actor.pt"
         tmp_actor = best_actor_path.with_suffix(".pt.tmp")
@@ -1131,6 +1281,7 @@ class LearnerEngine:
                 "online_steps": self.online_steps,
                 "online_episodes": self.online_episodes,
                 "grad_steps": self.grad_steps,
+                "eval_meta": self._build_eval_meta_dict(),
             },
             tmp_actor,
         )
@@ -1154,6 +1305,7 @@ class LearnerEngine:
                 "critic_warmed_up": self.critic_warmed_up,
                 "forced_warmup_done": self._forced_warmup_done,
                 "best_ma_sr": self.best_ma_sr,
+                "eval_meta": self._build_eval_meta_dict(),
             },
             tmp,
         )

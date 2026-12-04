@@ -150,8 +150,11 @@ def test_web_gui_standalone_state_machine_and_2pc_proxy(tmp_path: Path):
         # 1) HTML & static JS & placeholder JPEG frames
         code, html = _http_bytes(f"{base_url}/")
         assert code == 200 and b"cover_real" in html
-        code_js, js = _http_bytes(f"{base_url}/static/app.js")
-        assert code_js == 200 and b"pollState" in js
+        with urllib.request.urlopen(f"{base_url}/static/app.js", timeout=10.0) as resp:
+            assert int(resp.status) == 200
+            assert resp.headers.get("Cache-Control") == "no-store"
+            js = resp.read()
+        assert b"pollState" in js
         code_jpg, jpg = _http_bytes(f"{base_url}/api/frame/main.jpg")
         assert code_jpg == 200 and jpg.startswith(b"\xff\xd8")
 
@@ -1140,7 +1143,7 @@ def test_web_gui_standalone_base_policy_eval_and_2pc_ckpt_download(tmp_path: Pat
         assert "clearBaseEvalHistory" not in html and "이력 초기화" not in html
         assert "rl-sync-box" in html and "rl-utd-bar" in html and "rl-weight-sync-text" in html
         assert "rl-learner-logs" in html and "rl-learner-proc-badge" in html
-        assert "startRollout('eval')" not in html
+        assert "startRollout('eval')" in html
         assert "startRollout('base_eval')" not in html
         assert 'class="btn btn-judge btn-secondary" onclick="apiPost(\'/api/robot/rl_stop_to_judge\')"' in html
         assert 'class="btn btn-judge btn-secondary" onclick="apiPost(\'/api/robot/base_eval_stop_to_judge\')"' in html
@@ -1343,6 +1346,11 @@ def test_compute_manager_run_isolation_resume_guard_and_web_markers(tmp_path: Pa
         res_new = cm.learner_start(
             run_mode="new",
             run_label="cw10k grip",
+            action_noise_space="ee_ik",
+            ee_warmup_pos_noise_m=0.02,
+            ee_warmup_rot_noise_deg=4.5,
+            ee_rl_pos_noise_std_m=0.006,
+            ee_rl_rot_noise_std_deg=2.5,
             dataset_dir="data/piper_pick_and_place",
             bc_ckpt="checkpoints/piper_pick_and_place/base/bc_policy.pt",
         )
@@ -1352,6 +1360,9 @@ def test_compute_manager_run_isolation_resume_guard_and_web_markers(tmp_path: Pa
         assert res_new["work_dir"].endswith("_cw10k_grip")
         cmd_new = learner_cmds[-1]
         assert "--resume" not in cmd_new
+        assert "--action-noise-space" in cmd_new
+        assert cmd_new[cmd_new.index("--action-noise-space") + 1] == "ee_ik"
+        assert cmd_new[cmd_new.index("--ee-warmup-pos-noise-m") + 1] == "0.02"
         assert cmd_new[cmd_new.index("--wandb-name") + 1].endswith("_cw10k_grip")
 
         # 2) New run refuses silent overwrite of non-empty directory
@@ -1387,3 +1398,517 @@ def test_compute_manager_run_isolation_resume_guard_and_web_markers(tmp_path: Pa
     finally:
         gui.shutdown()
         cm.shutdown()
+
+
+def test_web_gui_main_pose_guide_overlay_and_auto_randomize(tmp_path: Path):
+    # 1) Pure display-only overlay geometry, 50%-alpha purple blending, and caller immutability
+    rgb = np.full((480, 640, 3), 40, dtype=np.uint8)
+    orig = rgb.copy()
+    pose_guide = {
+        "enabled": True,
+        "cx": 100.0,
+        "cy": 100.0,
+        "length": 20.0,
+        "width": 10.0,
+        "angle_deg": 0.0,
+        "alpha": 0.5,
+    }
+    jpg = _encode_rgb_jpeg(rgb, quality=95, draw_crop_guides=True, cam_label="main", pose_guide=pose_guide)
+    assert len(jpg) > 0
+    assert np.array_equal(rgb, orig)
+
+    bgr = cv2.imdecode(np.frombuffer(jpg, dtype=np.uint8), cv2.IMREAD_COLOR)
+    assert bgr is not None and bgr.shape == (480, 640, 3)
+    for py, px in ((375, 455), (375, 465)):
+        b, g, r = (int(v) for v in bgr[py, px])
+        assert b > g + 40 and r > g + 30, f"Expected purple tint at {(py, px)}, got BGR={(b, g, r)}"
+    assert int(np.max(np.abs(bgr[50, 150].astype(int) - 40))) < 5
+
+    jpg_off = _encode_rgb_jpeg(
+        rgb,
+        quality=95,
+        draw_crop_guides=True,
+        cam_label="main",
+        pose_guide={**pose_guide, "enabled": False},
+    )
+    bgr_off = cv2.imdecode(np.frombuffer(jpg_off, dtype=np.uint8), cv2.IMREAD_COLOR)
+    assert bgr_off is not None
+    assert int(np.max(np.abs(bgr_off[375, 455].astype(int) - 40))) < 5
+
+    # 2) Live Web GUI endpoints, UI markers, and automatic reroll on reset / demo_save
+    cfg = load_yaml_config(Path("configs/piper_pico_vr.yaml"))
+    cfg["task_name"] = "pose_guide_test"
+    cfg["control_freq"] = 100.0
+    rm = RobotSessionManager(repo_root=tmp_path, cfg=cfg, mock=True, device="cpu")
+    gui = WebGuiServer(host="127.0.0.1", port=0, role="standalone", cfg=cfg, robot_manager=rm)
+    gui.start()
+    base = f"http://127.0.0.1:{gui.address[1]}"
+    try:
+        _, conn = _http_json(f"{base}/api/robot/connect", "POST", {})
+        assert conn["ok"] is True and conn["state"] == "IDLE_READY"
+
+        _, st = _http_json(f"{base}/api/state", "GET")
+        pg = st["robot"]["pose_guide"]
+        assert pg["enabled"] is True
+        assert pg["cx"] == 100.0 and pg["cy"] == 100.0
+        assert pg["length"] == 20.0 and pg["width"] == 10.0
+        assert pg["alpha"] == 0.5
+        assert 0.0 <= float(pg["angle_deg"]) < 360.0
+
+        _, upd = _http_json(
+            f"{base}/api/robot/pose_guide_set",
+            "POST",
+            {"cx": 96, "cy": 102, "length": 24, "width": 12, "angle_deg": 45},
+        )
+        assert upd["ok"] is True
+        assert upd["pose_guide"]["cx"] == 96.0
+        assert upd["pose_guide"]["cy"] == 102.0
+        assert upd["pose_guide"]["length"] == 24.0
+        assert upd["pose_guide"]["width"] == 12.0
+        assert upd["pose_guide"]["angle_deg"] == 45.0
+
+        _, rnd = _http_json(f"{base}/api/robot/pose_guide_randomize", "POST", {})
+        assert rnd["ok"] is True and 0.0 <= float(rnd["pose_guide"]["angle_deg"]) < 360.0
+
+        rm._pose_guide_rng = np.random.default_rng(123)
+        _http_json(f"{base}/api/robot/pose_guide_set", "POST", {"angle_deg": 12.3})
+        _, rst = _http_json(f"{base}/api/robot/safe_reset", "POST", {})
+        assert rst["ok"] is True
+        _, st_after_reset = _http_json(f"{base}/api/state", "GET")
+        assert st_after_reset["robot"]["pose_guide"]["angle_deg"] != 12.3
+
+        _http_json(f"{base}/api/robot/pose_guide_set", "POST", {"angle_deg": 23.4})
+        _, d_on = _http_json(f"{base}/api/robot/demo_start", "POST", {})
+        assert d_on["ok"] is True and d_on["state"] == "DEMO_RECORDING"
+        time.sleep(0.08)
+        _, d_sv = _http_json(f"{base}/api/robot/demo_save", "POST", {})
+        assert d_sv["ok"] is True
+        _, st_after_save = _http_json(f"{base}/api/state", "GET")
+        assert st_after_save["robot"]["pose_guide"]["angle_deg"] != 23.4
+
+        _, html_b = _http_bytes(f"{base}/")
+        html = html_b.decode("utf-8")
+        assert "pose-guide-angle" in html and "pg-cx" in html
+        _, js_b = _http_bytes(f"{base}/static/app.js")
+        assert "randomizePoseGuide" in js_b.decode("utf-8")
+        _, css_b = _http_bytes(f"{base}/static/styles.css")
+        assert ".pose-guide-bar" in css_b.decode("utf-8")
+    finally:
+        gui.shutdown()
+        rm.shutdown()
+
+
+def test_web_gui_ma50_default_no_ma20_and_checkpoint_base_eval_baseline(tmp_path: Path):
+    assert RLAlgoConfig().moving_avg_window == 50
+
+    eval_dir = tmp_path / "outputs" / "piper_task" / "eval_videos" / "base" / "bc_policy_step_60000"
+    eval_dir.mkdir(parents=True, exist_ok=True)
+    for idx, outcome in ((1, "success"), (2, "failed"), (3, "success"), (4, "failed"), (5, "success")):
+        (eval_dir / f"trial_{idx:03d}_{outcome}_280steps.mp4").write_bytes(b"mp4")
+
+    cfg = load_yaml_config(Path("configs/piper_pico_vr.yaml"))
+    cfg["task_name"] = "piper_pick_and_place"
+    assert cfg["algo"]["moving_avg_window"] == 50
+
+    rm = RobotSessionManager(repo_root=tmp_path, cfg=cfg, mock=True, device="cpu")
+    gui = WebGuiServer(host="127.0.0.1", port=0, role="standalone", cfg=cfg, robot_manager=rm)
+    gui.start()
+    base = f"http://127.0.0.1:{gui.address[1]}"
+    try:
+        _, st = _http_json(f"{base}/api/state", "GET")
+        summaries = st["robot"]["base_eval"]["summaries_by_ckpt"]
+        assert "bc_policy_step_60000" in summaries
+        rec = summaries["bc_policy_step_60000"]
+        assert rec["num_episodes"] == 5
+        assert rec["num_successes"] == 3
+        assert rec["success_rate"] == pytest.approx(0.6)
+        assert rec["history_dir"] == "outputs/piper_task/eval_videos/base/bc_policy_step_60000"
+
+        _, html_b = _http_bytes(f"{base}/")
+        html = html_b.decode("utf-8")
+        assert 'id="rl-ma-window" type="number" value="50"' in html
+        assert "kpi-ma-20" not in html
+        assert "kpi-base-sr-label" in html
+        assert "sr-chart-meta" in html
+        assert 'id="rl-noise-space"' in html
+        assert 'id="rl-ee-warmup-pos"' in html
+
+        _, js_b = _http_bytes(f"{base}/static/app.js")
+        js = js_b.decode("utf-8")
+        assert "_resolveCheckpointBaseEval" in js
+        assert "Online Steps" in js
+        assert "onNoiseSpaceChange" in js
+        assert "moving_avg_20_sr" not in js
+    finally:
+        gui.shutdown()
+        rm.shutdown()
+
+
+def test_web_gui_mid_rl_eval_and_standalone_rl_policy_eval_2pc(tmp_path: Path):
+    import yaml
+
+    srv_root = tmp_path / "server"
+    rob_root = tmp_path / "robot"
+    srv_root.mkdir()
+    rob_root.mkdir()
+    (srv_root / "configs").mkdir()
+    (rob_root / "configs").mkdir()
+
+    cfg = load_yaml_config(Path("configs/piper_pico_vr.yaml"))
+    cfg["task_name"] = "rl_eval_task"
+    cfg["control_freq"] = 100.0
+    cfg["max_episode_steps"] = 12
+    cfg.setdefault("safety", {})["reset_before_rl_episode"] = False
+    cfg["agent"] = {
+        "actor_lr": 1e-3,
+        "critic_lr": 1e-3,
+        "vit": {"depth": 1, "embed_dim": 32, "num_heads": 4},
+        "critic": {"hidden_dim": 64, "spatial_emb": 64, "num_q": 4, "num_layers": 1},
+        "actor": {
+            "feature_dim": 32,
+            "hidden_dim": 64,
+            "num_layers": 1,
+            "action_scale": 0.1,
+            "actor_last_layer_init_scale": 0.05,
+        },
+    }
+    cfg["algo"]["batch_size"] = 4
+    cfg["algo"]["learning_starts"] = 4
+    cfg["algo"]["critic_warmup_steps"] = 2
+
+    cfg_path = srv_root / "configs" / "rl_eval.yaml"
+    cfg_path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+
+    ds_rel = "data/rl_eval_task"
+    ds_dir = srv_root / ds_rel
+    rec = EpisodeRecorder(ds_dir, robot_type="piper", fps=20.0, state_dim=PIPER_ACTION_DIM, action_dim=PIPER_ACTION_DIM)
+    for _ in range(2):
+        for t in range(4):
+            rec.add_step(
+                state=np.full(PIPER_ACTION_DIM, float(t), dtype=np.float32),
+                main_img=np.full((3, *IMAGE_SIZE), 50, dtype=np.uint8),
+                wrist_img=np.full((3, *IMAGE_SIZE), 90, dtype=np.uint8),
+                action=np.full(PIPER_ACTION_DIM, float(t + 0.5), dtype=np.float32),
+            )
+        rec.save_episode()
+
+    ds = EpisodeDataset(ds_dir, n_obs_steps=2, action_horizon=8)
+    bc_cfg = DiffusionConfig(
+        state_dim=PIPER_ACTION_DIM,
+        action_dim=PIPER_ACTION_DIM,
+        n_obs_steps=2,
+        horizon=8,
+        n_action_steps=4,
+        down_dims=(32, 64),
+        diffusion_step_embed_dim=32,
+        spatial_softmax_num_keypoints=8,
+        num_train_timesteps=10,
+        num_inference_steps=2,
+        noise_scheduler_type="DDIM",
+        pretrained_backbone_weights=None,
+    )
+    bc_rel = "checkpoints/rl_eval_task/base/bc_policy.pt"
+    bc_ckpt = srv_root / bc_rel
+    save_policy(DiffusionPolicy(bc_cfg, ds.stats), bc_ckpt)
+
+    run_name = "20261204_120000_exp_eval"
+    work_dir = srv_root / "outputs" / "rl_eval_task" / "runs" / run_name
+    ep_srv = EpisodeServer(host="127.0.0.1", port=0, broadcast_port=0)
+    agent_cfg = QAgentConfig(
+        device="cpu",
+        vit=VitEncoderConfig(depth=1, embed_dim=32, num_heads=4),
+        critic=CriticConfig(hidden_dim=64, spatial_emb=64, num_q=4, num_layers=1),
+        actor=ActorConfig(
+            feature_dim=32,
+            hidden_dim=64,
+            num_layers=1,
+            action_scale=0.1,
+            actor_last_layer_init_scale=0.05,
+        ),
+    )
+    algo_cfg = RLAlgoConfig(batch_size=4, learning_starts=4, critic_warmup_steps=2, moving_avg_window=50)
+    learner = LearnerEngine(
+        dataset_dir=ds_dir,
+        bc_ckpt_path=bc_ckpt,
+        agent_cfg=agent_cfg,
+        algo_cfg=algo_cfg,
+        server=ep_srv,
+        work_dir=work_dir,
+        ddim_steps=2,
+        embed_fn=_mock_dino_embed,
+    )
+    ep_srv.start()
+    l_host, l_port = ep_srv.address
+    cfg["ipc"]["host"] = l_host
+    cfg["ipc"]["port"] = l_port
+    cfg["ipc"]["broadcast_port"] = ep_srv.broadcast_port
+
+    cm = ComputeJobManager(repo_root=srv_root, config_path=cfg_path, cfg=cfg, device="cpu")
+    srv_gui = WebGuiServer(host="127.0.0.1", port=0, role="server", cfg=cfg, compute_manager=cm)
+    srv_gui.start()
+    srv_url = f"http://127.0.0.1:{srv_gui.address[1]}"
+
+    rm = RobotSessionManager(
+        repo_root=rob_root,
+        cfg=cfg,
+        mock=True,
+        learner_host=l_host,
+        server_url=srv_url,
+        device="cpu",
+    )
+    rob_gui = WebGuiServer(host="127.0.0.1", port=0, role="robot", cfg=cfg, robot_manager=rm, server_url=srv_url)
+    rob_gui.start()
+    rob_url = f"http://127.0.0.1:{rob_gui.address[1]}"
+
+    try:
+        # ---- Part 1: Mid-RL Eval (zero noise, excluded from online_rb, discrete eval_rounds, MP4 saving) ----
+        code, conn = _http_json(f"{rob_url}/api/robot/connect", "POST", {})
+        assert code == 200 and conn["state"] == "IDLE_READY"
+        code, rl_conn = _http_json(
+            f"{rob_url}/api/robot/rl_connect_learner",
+            "POST",
+            {"host": l_host, "port": l_port},
+        )
+        assert code == 200 and rl_conn["ok"] is True
+
+        for outcome in ("success", "failed"):
+            code, go = _http_json(
+                f"{rob_url}/api/robot/rl_start_episode",
+                "POST",
+                {"rollout_kind": "eval", "record_video": True},
+            )
+            assert code == 200 and go["state"] == "RL_RUNNING" and go["episode_mode"] == "eval"
+            time.sleep(0.08)
+            code, pause = _http_json(f"{rob_url}/api/robot/rl_stop_to_judge", "POST", {})
+            assert code == 200 and pause["state"] == "AWAITING_JUDGMENT"
+            code, judge = _http_json(f"{rob_url}/api/robot/rl_judge", "POST", {"outcome": outcome})
+            assert code == 200 and judge["state"] == "IDLE_READY"
+            assert judge["result"]["eval_mode"] is True
+            assert judge["result"]["episode_mode"] == "eval"
+            vid_rel = judge["result"]["video_path"]
+            assert vid_rel.startswith(f"outputs/rl_eval_task/eval_videos/rl/{run_name}__live_eval/trial_")
+            vid_abs = rob_root / vid_rel
+            v_dl = time.time() + 5.0
+            while not vid_abs.is_file() and time.time() < v_dl:
+                time.sleep(0.05)
+            assert vid_abs.is_file() and vid_abs.stat().st_size > 0
+
+        deadline = time.time() + 2.0
+        while learner.eval_episodes < 2 and time.time() < deadline:
+            learner.drain_incoming()
+            time.sleep(0.02)
+        assert learner.online_episodes == 0
+        assert learner.online_steps == 0
+        assert learner.eval_episodes == 2
+        assert learner.eval_successes == 1
+        assert learner.eval_sr == pytest.approx(0.5)
+        st_l = learner.get_status_dict()
+        assert len(st_l["eval_rounds"]) == 1
+        assert st_l["eval_rounds"][0]["num_episodes"] == 2
+        assert st_l["eval_rounds"][0]["num_successes"] == 1
+        assert st_l["eval_rounds"][0]["success_rate"] == pytest.approx(0.5)
+        assert st_l["latest_eval_round"] == st_l["eval_rounds"][0]
+
+        # Save self-contained checkpoints + a legacy checkpoint (no eval_meta), then stop Learner & disconnect Actor
+        learner.online_steps = 123
+        learner.grad_steps = 456
+        learner.best_ma_sr = 0.75
+        learner.save_best_checkpoint()
+        learner.save_checkpoint(learner.ckpt_dir / "agent_latest.pt")
+
+        legacy_ckpt_rel = f"outputs/rl_eval_task/runs/{run_name}/checkpoints/agent_legacy.pt"
+        legacy_payload = torch.load(learner.ckpt_dir / "agent_latest.pt", map_location="cpu", weights_only=False)
+        legacy_payload.pop("eval_meta", None)
+        torch.save(legacy_payload, srv_root / legacy_ckpt_rel)
+
+        # Disconnect Robot & stop Learner completely -> verify standalone RL eval works with zero Learner!
+        _http_json(f"{rob_url}/api/robot/disconnect", "POST", {})
+        ep_srv.stop()
+        assert rm._actor is None
+        _http_json(f"{rob_url}/api/robot/connect", "POST", {})
+
+        # ---- Part 2: Standalone Post-RL Eval (2-PC HTTP download + legacy fallback + history persistence) ----
+        best_rel = f"outputs/rl_eval_task/runs/{run_name}/checkpoints/best_actor.pt"
+        _, comp_st = _http_json(f"{srv_url}/api/compute/state", "GET")
+        rl_ckpt_paths = [c["path"] for c in comp_st["artifacts"]["available_rl_ckpts"]]
+        assert best_rel in rl_ckpt_paths
+        assert legacy_ckpt_rel in rl_ckpt_paths
+
+        for bad_q, exp_code in (
+            ("../secret.pt", 403),
+            (bc_rel, 403),
+            ("outputs/.offline_rb_cache/foo.pt", 403),
+        ):
+            with pytest.raises(urllib.error.HTTPError) as exc_sec:
+                urllib.request.urlopen(
+                    f"{srv_url}/api/compute/rl_ckpt_meta?{urllib.parse.urlencode({'path': bad_q})}",
+                    timeout=5.0,
+                )
+            assert exc_sec.value.code == exp_code
+
+        code_meta, rmeta = _http_json(
+            f"{srv_url}/api/compute/rl_ckpt_meta?{urllib.parse.urlencode({'path': best_rel})}"
+        )
+        assert code_meta == 200 and rmeta["ok"] is True
+        assert rmeta["ddim_steps"] == 2
+        assert rmeta["bc_ckpt"] == bc_rel
+        assert rmeta["dataset_stats"] is not None
+        assert rmeta["agent_cfg"] is not None
+
+        # 1st load: auto-downloads best_actor.pt and bc_policy.pt over HTTP
+        code, rl_l1 = _http_json(
+            f"{rob_url}/api/robot/rl_eval_load",
+            "POST",
+            {"rl_ckpt_path": best_rel, "ddim_steps": 2, "max_steps": 4},
+        )
+        assert code == 200 and rl_l1["ok"] is True
+        assert rl_l1["meta"]["rl_downloaded"] is True
+        assert rl_l1["meta"]["bc_downloaded"] is True
+        assert rl_l1["meta"]["ddim_steps"] == 2
+        assert (rob_root / best_rel).is_file()
+
+        # 2nd load: hits local cache
+        code, rl_l2 = _http_json(
+            f"{rob_url}/api/robot/rl_eval_load",
+            "POST",
+            {"rl_ckpt_path": best_rel, "ddim_steps": 2, "max_steps": 4},
+        )
+        assert code == 200 and rl_l2["ok"] is True
+        assert rl_l2["meta"]["rl_downloaded"] is False
+        assert rl_l2["meta"]["bc_downloaded"] is False
+
+        # Start standalone RL eval -> auto-pauses into AWAITING_JUDGMENT after 4 steps
+        code, rl_s = _http_json(
+            f"{rob_url}/api/robot/rl_eval_start",
+            "POST",
+            {"max_steps": 4, "record_video": True},
+        )
+        assert code == 200 and rl_s["state"] == "RL_EVAL_RUNNING"
+        deadline = time.time() + 5.0
+        st_mid = {}
+        while time.time() < deadline:
+            _, st_mid = _http_json(f"{rob_url}/api/state", "GET")
+            if st_mid["robot"]["state"] == "AWAITING_JUDGMENT":
+                break
+            time.sleep(0.03)
+        assert st_mid["robot"]["state"] == "AWAITING_JUDGMENT"
+        re_mid = st_mid["robot"]["rl_eval"]
+        assert re_mid["step"] == 4
+        assert re_mid["avg_infer_ms"] is not None and re_mid["avg_infer_ms"] > 0
+        assert re_mid["avg_res_ms"] is not None and re_mid["avg_res_ms"] > 0
+        assert re_mid["avg_chunk_ms"] is not None and re_mid["avg_chunk_ms"] > 0
+
+        # Mismatched judges rejected cleanly (400)
+        for bad_ep in ("rl_judge", "base_eval_judge"):
+            with pytest.raises(urllib.error.HTTPError) as exc_mm:
+                _http_json(f"{rob_url}/api/robot/{bad_ep}", "POST", {"outcome": "success"})
+            assert exc_mm.value.code == 400
+
+        code, rl_j = _http_json(
+            f"{rob_url}/api/robot/rl_eval_judge",
+            "POST",
+            {"outcome": "success"},
+        )
+        assert code == 200 and rl_j["ok"] is True and rl_j["state"] == "IDLE_READY"
+        rl_vid_rel = rl_j["result"]["video_path"]
+        assert rl_vid_rel == f"outputs/rl_eval_task/eval_videos/rl/{run_name}__best_actor/trial_001_success_4steps.mp4"
+        rl_vid_abs = rob_root / rl_vid_rel
+        v_dl = time.time() + 5.0
+        while not rl_vid_abs.is_file() and time.time() < v_dl:
+            time.sleep(0.05)
+        assert rl_vid_abs.is_file() and rl_vid_abs.stat().st_size > 0
+        cap = cv2.VideoCapture(str(rl_vid_abs))
+        try:
+            assert cap.isOpened()
+            assert int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) > int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            assert int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) == 4
+        finally:
+            cap.release()
+
+        _, re_hist = _http_json(
+            f"{rob_url}/api/robot/rl_eval_history?{urllib.parse.urlencode({'ckpt_path': best_rel})}"
+        )
+        assert re_hist["ok"] is True
+        assert re_hist["num_episodes"] == 1
+        assert re_hist["num_successes"] == 1
+        assert re_hist["success_rate"] == pytest.approx(1.0)
+
+        # Load legacy checkpoint (no eval_meta -> resolved via run_meta.json + dataset meta.json) and run 1 trial
+        code, leg_l = _http_json(
+            f"{rob_url}/api/robot/rl_eval_load",
+            "POST",
+            {"rl_ckpt_path": legacy_ckpt_rel, "max_steps": 4},
+        )
+        assert code == 200 and leg_l["ok"] is True and leg_l["meta"]["rl_downloaded"] is True
+        code, _ = _http_json(f"{rob_url}/api/robot/rl_eval_start", "POST", {"max_steps": 4, "record_video": True})
+        assert code == 200
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            _, st_leg = _http_json(f"{rob_url}/api/state", "GET")
+            if st_leg["robot"]["state"] == "AWAITING_JUDGMENT":
+                break
+            time.sleep(0.03)
+        code, leg_j = _http_json(f"{rob_url}/api/robot/rl_eval_judge", "POST", {"outcome": "failed"})
+        assert code == 200 and leg_j["ok"] is True
+        assert (
+            leg_j["result"]["video_path"]
+            == f"outputs/rl_eval_task/eval_videos/rl/{run_name}__agent_legacy/trial_001_failed_4steps.mp4"
+        )
+        leg_vid_abs = rob_root / leg_j["result"]["video_path"]
+        v_dl = time.time() + 5.0
+        while not leg_vid_abs.is_file() and time.time() < v_dl:
+            time.sleep(0.05)
+        assert leg_vid_abs.is_file() and leg_vid_abs.stat().st_size > 0
+
+        # Restart simulation: fresh RobotSessionManager recovers standalone RL eval history from disk
+        rm2 = RobotSessionManager(repo_root=rob_root, cfg=cfg, mock=True, device="cpu")
+        try:
+            st_restarted = rm2.get_state(rl_eval_ckpt=best_rel)["rl_eval"]
+            assert st_restarted["num_episodes"] == 1
+            assert st_restarted["num_successes"] == 1
+            assert st_restarted["success_rate"] == pytest.approx(1.0)
+            assert st_restarted["last_video_path"] == rl_vid_rel
+        finally:
+            rm2.shutdown()
+
+        # Verify Web UI HTML/JS markers and ordered tabs
+        _, html_b = _http_bytes(f"{rob_url}/")
+        html = html_b.decode("utf-8")
+        for marker in (
+            "tab-rl-eval",
+            "btn-rl-mid-eval",
+            "rl-mid-eval-record-video",
+            "rl-eval-ckpt",
+            "rl-eval-bc-ckpt",
+            "rl-eval-dataset-dir",
+            "rl-eval-history-ckpt",
+            "rl-eval-latency",
+            "kpi-eval-sr-label",
+        ):
+            assert marker in html
+        pos_data = html.index('data-tab="tab-data"')
+        pos_viewer = html.index('data-tab="tab-viewer"')
+        pos_pretrain = html.index('data-tab="tab-pretrain"')
+        pos_base_eval = html.index('data-tab="tab-base-eval"')
+        pos_rl = html.index('data-tab="tab-rl"')
+        pos_rl_eval = html.index('data-tab="tab-rl-eval"')
+        assert pos_data < pos_viewer < pos_pretrain < pos_base_eval < pos_rl < pos_rl_eval
+
+        _, js_b = _http_bytes(f"{rob_url}/static/app.js")
+        js = js_b.decode("utf-8")
+        for marker in (
+            "loadRlEval",
+            "startRlEval",
+            "judgeRlEval",
+            "rlEvalIsActive",
+            "refreshRlEvalHistory",
+            "onRlEvalCkptChange",
+            "eval_rounds",
+        ):
+            assert marker in js
+    finally:
+        rob_gui.shutdown()
+        rm.shutdown()
+        srv_gui.shutdown()
+        cm.shutdown()
+        ep_srv.stop()

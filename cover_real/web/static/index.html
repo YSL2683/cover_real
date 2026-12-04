@@ -40,6 +40,15 @@
       <div class="cam-guide-legend">
         <span class="guide-green">■ Dataset (128×128) / ViT (84×84)</span>
         <span class="guide-yellow">■ Policy / LaNE (112×112)</span>
+        <span class="guide-purple">■ 물티슈 가이드 (<span id="pose-guide-angle">-</span>°)</span>
+      </div>
+      <div class="pose-guide-bar">
+        <label class="pg-toggle"><input id="pg-enabled" type="checkbox" checked onchange="updatePoseGuide()" /> 가이드</label>
+        <label>X <input id="pg-cx" type="number" min="0" max="128" step="1" value="100" onchange="updatePoseGuide()" /></label>
+        <label>Y <input id="pg-cy" type="number" min="0" max="128" step="1" value="100" onchange="updatePoseGuide()" /></label>
+        <label>L <input id="pg-length" type="number" min="2" max="128" step="1" value="20" onchange="updatePoseGuide()" /></label>
+        <label>W <input id="pg-width" type="number" min="2" max="128" step="1" value="10" onchange="updatePoseGuide()" /></label>
+        <button class="btn btn-secondary btn-xs" onclick="randomizePoseGuide()">방향 랜덤</button>
       </div>
     </div>
     <div class="cam-card">
@@ -83,6 +92,7 @@
     <button class="tab" data-tab="tab-pretrain">5–6. LaNE · Diffusion 학습</button>
     <button class="tab" data-tab="tab-base-eval">Base Policy Eval</button>
     <button class="tab" data-tab="tab-rl">7–13. Residual RL · 성공률</button>
+    <button class="tab" data-tab="tab-rl-eval">RL Policy Eval</button>
   </nav>
 
   <main class="panels">
@@ -358,6 +368,29 @@
               <input id="rl-noise-scale" type="number" step="0.01" value="0.04" />
             </div>
             <div>
+              <label>액션 노이즈 공간 (Action Noise)</label>
+              <select id="rl-noise-space" onchange="onNoiseSpaceChange()">
+                <option value="joint" selected>Joint Space (기존 관절 노이즈)</option>
+                <option value="ee_ik">EE Pose + URDF IK (End-Effector 6D)</option>
+              </select>
+            </div>
+            <div class="ee-noise-field hidden">
+              <label>EE Warmup 위치 노이즈 (±m)</label>
+              <input id="rl-ee-warmup-pos" type="number" step="0.001" min="0" value="0.015" />
+            </div>
+            <div class="ee-noise-field hidden">
+              <label>EE Warmup 회전 노이즈 (±deg)</label>
+              <input id="rl-ee-warmup-rot" type="number" step="0.5" min="0" value="5.0" />
+            </div>
+            <div class="ee-noise-field hidden">
+              <label>EE RL/TD3 위치 std (m)</label>
+              <input id="rl-ee-rl-pos" type="number" step="0.001" min="0" value="0.005" />
+            </div>
+            <div class="ee-noise-field hidden">
+              <label>EE RL/TD3 회전 std (deg)</label>
+              <input id="rl-ee-rl-rot" type="number" step="0.5" min="0" value="2.0" />
+            </div>
+            <div>
               <label>learning_starts (steps)</label>
               <input id="rl-learning-starts" type="number" value="3000" />
             </div>
@@ -374,7 +407,7 @@
             </div>
             <div>
               <label>이동 평균 Window (13번)</label>
-              <input id="rl-ma-window" type="number" value="10" />
+              <input id="rl-ma-window" type="number" value="50" />
             </div>
             <div>
               <label>Policy Decorator (에피소드 단위 ε)</label>
@@ -420,8 +453,10 @@
             </div>
           </div>
           <hr />
-          <div class="row">
+          <div class="row" style="align-items:center;">
             <button class="btn btn-success" onclick="startRollout('train')">▶ Train 에피소드 시작 (RL/Warmup)</button>
+            <button id="btn-rl-mid-eval" class="btn btn-primary" onclick="startRollout('eval')">▶ RL Eval 시작 (무노이즈)</button>
+            <label class="checkbox-inline" style="margin:0;"><input id="rl-mid-eval-record-video" type="checkbox" checked /> Eval 영상 저장</label>
           </div>
           <div class="judge-panel">
             <button class="btn btn-judge btn-success" onclick="judgeEpisode('success')">✓ 성공 (+1.0) [S]</button>
@@ -446,10 +481,9 @@
 
       <!-- KPIs & Real-time Moving Average Chart -->
       <div class="kpi-grid mt-12">
-        <div class="kpi"><span class="k-label">이동평균 성공률 (MA-W)</span><strong id="kpi-ma-w">0%</strong></div>
-        <div class="kpi"><span class="k-label">이동평균 성공률 (MA-20)</span><strong id="kpi-ma-20">0%</strong></div>
-        <div class="kpi"><span class="k-label">Base Policy 기준 성공률</span><strong id="kpi-base-sr">0%</strong></div>
-        <div class="kpi"><span class="k-label">Eval 성공률</span><strong id="kpi-eval-sr">0%</strong></div>
+        <div class="kpi"><span id="kpi-ma-w-label" class="k-label">이동평균 성공률 (MA-50)</span><strong id="kpi-ma-w">0%</strong></div>
+        <div class="kpi"><span id="kpi-base-sr-label" class="k-label">Base Policy 기준 성공률</span><strong id="kpi-base-sr">-</strong></div>
+        <div class="kpi"><span id="kpi-eval-sr-label" class="k-label">Eval 성공률</span><strong id="kpi-eval-sr">-</strong></div>
         <div class="kpi"><span class="k-label">Best MA (best_actor.pt)</span><strong id="kpi-best-sr">0%</strong></div>
         <div class="kpi"><span class="k-label">Online / Grad Steps</span><strong id="kpi-steps">0 / 0</strong></div>
         <div class="kpi"><span class="k-label">Critic / Actor Loss</span><strong id="kpi-losses">- / -</strong></div>
@@ -459,7 +493,8 @@
       <div class="grid-2 mt-12">
         <div class="card">
           <h3>13. 실시간 이동 평균 성공률 추이</h3>
-          <canvas id="sr-chart" width="600" height="220"></canvas>
+          <canvas id="sr-chart" width="600" height="232"></canvas>
+          <div id="sr-chart-meta" class="muted" style="font-size:12px;margin-top:6px;">Online Steps: 0</div>
         </div>
         <div class="card">
           <h3>최근 에피소드 판정 이력</h3>
@@ -480,6 +515,94 @@
           <span id="rl-learner-proc-badge" class="muted">프로세스 대기</span>
         </div>
         <pre id="rl-learner-logs" class="log-box log-box-sm">Learner 시작 시 초기화(Offline Buffer/캐시·DINOv2·Critic Warmup) 및 학습 로그가 여기에 표시됩니다.</pre>
+      </div>
+    </section>
+
+    <!-- TAB RL Policy Eval: Standalone Residual RL Policy Evaluation (No Learner Required) -->
+    <section id="tab-rl-eval" class="tab-panel">
+      <div class="grid-2">
+        <div class="card">
+          <h3>RL Policy 체크포인트 로드 (Learner 불필요)</h3>
+          <div class="form-grid">
+            <div style="grid-column: 1 / -1">
+              <label>RL 체크포인트 경로 (best_actor.pt / agent_latest.pt / agent_final.pt / agent_grad_*.pt)</label>
+              <select id="rl-eval-ckpt" onchange="onRlEvalCkptChange()"></select>
+              <input id="rl-eval-ckpt-custom" type="text" class="custom-path-input hidden" placeholder="outputs/piper_pick_and_place/runs/.../checkpoints/best_actor.pt" />
+            </div>
+            <div>
+              <label>Base BC 체크포인트 오버라이드 (선택)</label>
+              <select id="rl-eval-bc-ckpt" onchange="onPathSelectChange('rl-eval-bc-ckpt')"></select>
+              <input id="rl-eval-bc-ckpt-custom" type="text" class="custom-path-input hidden" placeholder="비우면 eval_meta/run_meta에서 자동 로드" />
+            </div>
+            <div>
+              <label>Dataset 경로 오버라이드 (구 체크포인트용, 선택)</label>
+              <select id="rl-eval-dataset-dir" onchange="onPathSelectChange('rl-eval-dataset-dir')"></select>
+              <input id="rl-eval-dataset-dir-custom" type="text" class="custom-path-input hidden" placeholder="비우면 eval_meta/run_meta에서 자동 로드" />
+            </div>
+            <div>
+              <label>DDIM Inference Steps</label>
+              <input id="rl-eval-ddim" type="number" value="20" min="1" />
+            </div>
+            <div>
+              <label>Max Episode Steps</label>
+              <input id="rl-eval-max-steps" type="number" value="450" min="1" />
+            </div>
+          </div>
+          <label class="checkbox-inline"><input id="rl-eval-fp16" type="checkbox" /> CUDA FP16 Base 추론 사용 (--fp16-base)</label>
+          <div class="row">
+            <button class="btn btn-primary" onclick="loadRlEval()">RL 정책 불러오기 / 적용</button>
+            <button class="btn btn-secondary" onclick="unloadRlEval()">언로드</button>
+          </div>
+          <div id="rl-eval-loaded-meta" class="status-box">로드된 RL Policy 없음</div>
+        </div>
+
+        <div class="card">
+          <h3>단독 RL Policy 실행 &amp; 사람 성공/실패 판정 (무노이즈 결정적 추론)</h3>
+          <div class="row">
+            <button class="btn btn-success" onclick="startRlEval()">▶ RL Policy Eval 시작</button>
+            <button class="btn btn-secondary" onclick="apiPost('/api/robot/safe_reset')">안전 리셋 (Safe Reset)</button>
+          </div>
+          <label class="checkbox-inline"><input id="rl-eval-record-video" type="checkbox" checked /> 평가 영상 저장 (Main + Wrist 가로 결합 MP4 → <code>outputs/&lt;task&gt;/eval_videos/rl/</code>)</label>
+          <div class="judge-panel">
+            <button class="btn btn-judge btn-success" onclick="judgeRlEval('success')">✓ 성공 (+1.0) [S]</button>
+            <button class="btn btn-judge btn-danger" onclick="judgeRlEval('failed')">✗ 실패 (0.0) [F]</button>
+            <button class="btn btn-judge btn-warn" onclick="judgeRlEval('discarded')">↺ 폐기 (Discard) [X]</button>
+            <button class="btn btn-judge btn-secondary" onclick="apiPost('/api/robot/rl_eval_stop_to_judge')">정지 → 판정대기</button>
+          </div>
+          <p class="muted">
+            Learner 프로세스 없이 저장된 RL 체크포인트와 짝지어진 Diffusion Base Policy로 무노이즈(`eval_mode=True`) 성능을 평가합니다.
+            2-PC 환경에서 Robot PC에 체크포인트가 없으면 Server PC에서 HTTP로 자동 다운로드·캐시합니다.
+          </p>
+        </div>
+      </div>
+
+      <div class="kpi-grid mt-12">
+        <div class="kpi"><span class="k-label">RL Eval 성공률</span><strong id="rl-eval-sr">0%</strong></div>
+        <div class="kpi"><span class="k-label">시행 횟수 (성공 / 전체)</span><strong id="rl-eval-trials">0 / 0</strong></div>
+        <div class="kpi"><span class="k-label">현재 Step / Max</span><strong id="rl-eval-step">0 / 450</strong></div>
+        <div class="kpi"><span class="k-label">평균 Total / Res / Chunk 지연</span><strong id="rl-eval-latency">- / - / - ms</strong></div>
+      </div>
+
+      <div class="card mt-12">
+        <div class="card-head" style="gap: 10px; flex-wrap: wrap;">
+          <h3 style="margin:0">RL Policy Eval 시행 이력</h3>
+          <div class="row" style="margin:0; align-items:center; gap:8px;">
+            <label for="rl-eval-history-ckpt" style="margin:0; white-space:nowrap;">체크포인트:</label>
+            <select id="rl-eval-history-ckpt" style="width:auto; min-width:300px;" onchange="onRlEvalHistoryCkptChange()"></select>
+          </div>
+        </div>
+        <div class="row" style="justify-content:space-between; margin:4px 0 0;">
+          <span id="rl-eval-last-video" class="muted">최근 저장 영상: 없음</span>
+          <span id="rl-eval-history-dir" class="muted">체크포인트 미지정</span>
+        </div>
+        <div class="table-wrap mt-12">
+          <table>
+            <thead>
+              <tr><th>#</th><th>Checkpoint</th><th>DDIM</th><th>Outcome</th><th>Steps</th><th>Total ms</th><th>Res ms</th><th>Chunk ms</th><th>Video</th></tr>
+            </thead>
+            <tbody id="rl-eval-history-body"></tbody>
+          </table>
+        </div>
       </div>
     </section>
 

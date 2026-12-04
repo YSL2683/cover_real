@@ -13,6 +13,7 @@ from cover_real.envs.real_env import RealRobotEnv
 from cover_real.envs.residual_wrapper import ResidualEnvWrapper
 from cover_real.policies import load_policy_from_payload
 from cover_real.rl.config import (
+    VALID_ACTION_NOISE_SPACES,
     VALID_PROGRESSIVE_GRANULARITIES,
     QAgentConfig,
     RLAlgoConfig,
@@ -21,6 +22,7 @@ from cover_real.rl.config import (
 from cover_real.rl.normalization import ActionScaler, StateStandardizer
 from cover_real.rl.q_agent import ActorInferenceAgent
 from cover_real.rl.utils import schedule
+from cover_real.robots.kinematics import PiperKinematics, perturb_naction_ee_ik
 from cover_real.runtime.ipc import DEFAULT_AUTHKEY, EpisodeClient
 
 
@@ -60,6 +62,7 @@ class ActorRunner:
 
     def _init_runtime_state(self) -> None:
         self.weight_seq: int = 0
+        self.learner_run_name: str = ""
         self.warmup_done: bool = False
         self.learner_online_steps: int = 0
         self.learner_online_episodes: int = 0
@@ -67,6 +70,16 @@ class ActorRunner:
         self.warmup_mode: str = self.algo_cfg.warmup_mode
         self.warmup_pure_base_episodes: int = int(self.algo_cfg.warmup_pure_base_episodes)
         self.random_action_noise_scale: float = float(self.algo_cfg.random_action_noise_scale)
+        self.action_noise_space: str = str(self.algo_cfg.action_noise_space)
+        self.ee_warmup_pos_noise_m: float = float(self.algo_cfg.ee_warmup_pos_noise_m)
+        self.ee_warmup_rot_noise_deg: float = float(self.algo_cfg.ee_warmup_rot_noise_deg)
+        self.ee_rl_pos_noise_std_m: float = float(self.algo_cfg.ee_rl_pos_noise_std_m)
+        self.ee_rl_rot_noise_std_deg: float = float(self.algo_cfg.ee_rl_rot_noise_std_deg)
+        self.ee_noise_clip_sigma: float = float(self.algo_cfg.ee_noise_clip_sigma)
+        self.ee_ik_damping: float = float(self.algo_cfg.ee_ik_damping)
+        self.ee_ik_max_joint_delta_deg: float = float(self.algo_cfg.ee_ik_max_joint_delta_deg)
+        self.stddev_max: float = float(self.algo_cfg.stddev_max)
+        self._kinematics: PiperKinematics | None = None
         self.progressive_exploration_enable: bool = bool(self.algo_cfg.progressive_exploration_enable)
         self.progressive_exploration_start_steps: int = int(self.algo_cfg.progressive_exploration_start_steps)
         self.progressive_exploration_end_steps: int = int(self.algo_cfg.progressive_exploration_end_steps)
@@ -156,6 +169,7 @@ class ActorRunner:
             residual_actor=True,
         )
         runner._init_runtime_state()
+        runner.learner_run_name = str(boot.get("run_name") or "")
 
         init_w = boot.get("weights")
         if init_w and "actor_state" in init_w:
@@ -163,6 +177,8 @@ class ActorRunner:
         return runner
 
     def _update_metadata_from_payload(self, payload: dict[str, Any]) -> None:
+        if payload.get("run_name"):
+            self.learner_run_name = str(payload["run_name"])
         self.warmup_done = bool(payload.get("warmup_done", self.warmup_done))
         self.learner_online_steps = int(payload.get("online_steps", self.learner_online_steps))
         self.learner_online_episodes = int(payload.get("online_episodes", self.learner_online_episodes))
@@ -172,6 +188,20 @@ class ActorRunner:
         self.random_action_noise_scale = float(
             payload.get("random_action_noise_scale", self.random_action_noise_scale)
         )
+        space = payload.get("action_noise_space", self.action_noise_space)
+        if space in VALID_ACTION_NOISE_SPACES:
+            self.action_noise_space = str(space)
+        self.ee_warmup_pos_noise_m = float(payload.get("ee_warmup_pos_noise_m", self.ee_warmup_pos_noise_m))
+        self.ee_warmup_rot_noise_deg = float(payload.get("ee_warmup_rot_noise_deg", self.ee_warmup_rot_noise_deg))
+        self.ee_rl_pos_noise_std_m = float(payload.get("ee_rl_pos_noise_std_m", self.ee_rl_pos_noise_std_m))
+        self.ee_rl_rot_noise_std_deg = float(payload.get("ee_rl_rot_noise_std_deg", self.ee_rl_rot_noise_std_deg))
+        self.ee_noise_clip_sigma = float(payload.get("ee_noise_clip_sigma", self.ee_noise_clip_sigma))
+        self.ee_ik_damping = float(payload.get("ee_ik_damping", self.ee_ik_damping))
+        self.ee_ik_max_joint_delta_deg = float(
+            payload.get("ee_ik_max_joint_delta_deg", self.ee_ik_max_joint_delta_deg)
+        )
+        if "stddev_max" in payload and payload["stddev_max"] is not None:
+            self.stddev_max = float(payload["stddev_max"])
         self.progressive_exploration_enable = bool(
             payload.get("progressive_exploration_enable", self.progressive_exploration_enable)
         )
@@ -247,12 +277,39 @@ class ActorRunner:
             self.progressive_exploration_end_steps,
         )
 
+    def _get_kinematics(self) -> PiperKinematics:
+        env_kin = getattr(getattr(self.env, "env", None), "_kinematics", None)
+        if env_kin is not None:
+            return env_kin
+        if self._kinematics is None:
+            self._kinematics = PiperKinematics()
+        return self._kinematics
+
+    def _get_joint_limits_deg(self) -> tuple[np.ndarray, np.ndarray] | None:
+        return getattr(getattr(self.env, "env", None), "joint_limits_deg", None)
+
     def _select_residual_action(self, obs: dict[str, torch.Tensor], *, episode_mode: str) -> torch.Tensor:
         if episode_mode in ("base_eval", "warmup_pure"):
             return torch.zeros(self.action_dim, dtype=torch.float32)
         if episode_mode == "eval":
             return self.infer_agent.act(obs, eval_mode=True, stddev=0.0, cpu=True)
         if episode_mode == "warmup_noisy":
+            if self.action_noise_space == "ee_ik" and self.action_dim >= 6:
+                _, act = perturb_naction_ee_ik(
+                    base_naction=obs[BASE_ACTION_KEY],
+                    residual_naction=torch.zeros(self.action_dim, dtype=torch.float32),
+                    action_scaler=self.env.action_scaler,
+                    kinematics=self._get_kinematics(),
+                    pos_noise_m=self.ee_warmup_pos_noise_m,
+                    rot_noise_deg=self.ee_warmup_rot_noise_deg,
+                    distribution="uniform",
+                    mask_gripper=self.mask_gripper_residual,
+                    joint_limits_deg=self._get_joint_limits_deg(),
+                    damping=self.ee_ik_damping,
+                    max_joint_delta_deg=self.ee_ik_max_joint_delta_deg,
+                    max_iters=8,
+                )
+                return act
             act = (torch.rand(self.action_dim) * 2.0 - 1.0) * self.random_action_noise_scale
             if self.mask_gripper_residual and self.action_dim > 0:
                 act[-1] = 0.0
@@ -268,6 +325,31 @@ class ActorRunner:
                     return torch.zeros(self.action_dim, dtype=torch.float32)
 
         stddev = schedule(self.stddev_schedule, self.learner_online_steps)
+        if self.action_noise_space == "ee_ik" and self.action_dim >= 6:
+            mu_res = self.infer_agent.act(obs, eval_mode=True, stddev=0.0, cpu=True)
+            if self.algo_cfg.progressive_clipping_steps > 0:
+                factor = min(1.0, self.learner_online_steps / self.algo_cfg.progressive_clipping_steps)
+                mu_res = mu_res * factor
+            if stddev <= 0.0:
+                return mu_res
+            decay = (float(stddev) / self.stddev_max) if self.stddev_max > 0.0 else 1.0
+            _, act = perturb_naction_ee_ik(
+                base_naction=obs[BASE_ACTION_KEY],
+                residual_naction=mu_res,
+                action_scaler=self.env.action_scaler,
+                kinematics=self._get_kinematics(),
+                pos_noise_m=self.ee_rl_pos_noise_std_m * decay,
+                rot_noise_deg=self.ee_rl_rot_noise_std_deg * decay,
+                distribution="truncated_normal",
+                clip_sigma=self.ee_noise_clip_sigma,
+                mask_gripper=self.mask_gripper_residual,
+                joint_limits_deg=self._get_joint_limits_deg(),
+                damping=self.ee_ik_damping,
+                max_joint_delta_deg=self.ee_ik_max_joint_delta_deg,
+                max_iters=8,
+            )
+            return act
+
         act = self.infer_agent.act(obs, eval_mode=False, stddev=stddev, cpu=True)
         if self.algo_cfg.progressive_clipping_steps > 0:
             factor = min(1.0, self.learner_online_steps / self.algo_cfg.progressive_clipping_steps)

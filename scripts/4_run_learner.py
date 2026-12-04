@@ -25,7 +25,7 @@ import torch
 
 from cover_real.config_loader import build_rl_configs, load_yaml_config
 from cover_real.lane import resolve_e2c_weights_dir
-from cover_real.rl.config import VALID_PROGRESSIVE_GRANULARITIES, VALID_WARMUP_MODES
+from cover_real.rl.config import VALID_ACTION_NOISE_SPACES, VALID_PROGRESSIVE_GRANULARITIES, VALID_WARMUP_MODES
 from cover_real.runtime import (
     EpisodeServer,
     LearnerEngine,
@@ -128,6 +128,11 @@ def main():
     parser.add_argument("--warmup-mode", type=str, default=None, choices=list(VALID_WARMUP_MODES))
     parser.add_argument("--warmup-pure-base-episodes", type=int, default=None)
     parser.add_argument("--noise-scale", type=float, default=None)
+    parser.add_argument("--action-noise-space", type=str, default=None, choices=list(VALID_ACTION_NOISE_SPACES))
+    parser.add_argument("--ee-warmup-pos-noise-m", type=float, default=None)
+    parser.add_argument("--ee-warmup-rot-noise-deg", type=float, default=None)
+    parser.add_argument("--ee-rl-pos-noise-std-m", type=float, default=None)
+    parser.add_argument("--ee-rl-rot-noise-std-deg", type=float, default=None)
     parser.add_argument("--learning-starts", type=int, default=None)
     parser.add_argument(
         "--progressive-exploration",
@@ -193,6 +198,16 @@ def main():
         algo_cfg.warmup_pure_base_episodes = args.warmup_pure_base_episodes
     if args.noise_scale is not None:
         algo_cfg.random_action_noise_scale = args.noise_scale
+    if args.action_noise_space is not None:
+        algo_cfg.action_noise_space = str(args.action_noise_space)
+    if args.ee_warmup_pos_noise_m is not None:
+        algo_cfg.ee_warmup_pos_noise_m = max(0.0, float(args.ee_warmup_pos_noise_m))
+    if args.ee_warmup_rot_noise_deg is not None:
+        algo_cfg.ee_warmup_rot_noise_deg = max(0.0, float(args.ee_warmup_rot_noise_deg))
+    if args.ee_rl_pos_noise_std_m is not None:
+        algo_cfg.ee_rl_pos_noise_std_m = max(0.0, float(args.ee_rl_pos_noise_std_m))
+    if args.ee_rl_rot_noise_std_deg is not None:
+        algo_cfg.ee_rl_rot_noise_std_deg = max(0.0, float(args.ee_rl_rot_noise_std_deg))
     if args.learning_starts is not None:
         algo_cfg.learning_starts = args.learning_starts
     if args.progressive_exploration is not None:
@@ -233,6 +248,16 @@ def main():
         else:
             print(f"[Learner] Using pretrained E2C weights from {resolved_e2c_dir} (mode={algo_cfg.e2c_mode})", flush=True)
 
+    ws_cfg = cfg.get("safety", {}).get("workspace_bounds", {})
+    tip_offset_z = float(ws_cfg.get("tip_offset_z", 0.1358))
+    j_lo = cfg.get("joint_limits_min_deg")
+    j_hi = cfg.get("joint_limits_max_deg")
+    joint_limits_deg = (
+        (np.asarray(j_lo, dtype=np.float32), np.asarray(j_hi, dtype=np.float32))
+        if (j_lo is not None and j_hi is not None)
+        else None
+    )
+
     learner = LearnerEngine(
         dataset_dir=dataset_dir,
         bc_ckpt_path=bc_ckpt,
@@ -244,6 +269,8 @@ def main():
         ddim_steps=cfg.get("bc", {}).get("ddim_steps"),
         resume=args.resume,
         run_meta_extra={"config_path": str(args.config), "wandb_name": args.wandb_name},
+        tip_offset_z=tip_offset_z,
+        joint_limits_deg=joint_limits_deg,
     )
 
     wb_default_name = (
@@ -262,6 +289,11 @@ def main():
             "e2c_dir": str(e2c_dir),
             "work_dir": str(work_dir),
             "warmup_mode": algo_cfg.warmup_mode,
+            "action_noise_space": algo_cfg.action_noise_space,
+            "ee_warmup_pos_noise_m": algo_cfg.ee_warmup_pos_noise_m,
+            "ee_warmup_rot_noise_deg": algo_cfg.ee_warmup_rot_noise_deg,
+            "ee_rl_pos_noise_std_m": algo_cfg.ee_rl_pos_noise_std_m,
+            "ee_rl_rot_noise_std_deg": algo_cfg.ee_rl_rot_noise_std_deg,
             "progressive_exploration_enable": algo_cfg.progressive_exploration_enable,
             "progressive_exploration_start_steps": algo_cfg.progressive_exploration_start_steps,
             "progressive_exploration_end_steps": algo_cfg.progressive_exploration_end_steps,

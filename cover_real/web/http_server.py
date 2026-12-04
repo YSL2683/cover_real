@@ -10,6 +10,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+import torch
+
 from cover_real.web.compute_manager import ComputeJobManager
 from cover_real.web.dataset_viewer import DatasetViewerService
 from cover_real.web.robot_manager import RobotSessionManager
@@ -33,6 +35,124 @@ def _resolve_safe_bc_ckpt(repo_root: Path, rel_path: str) -> tuple[int, Path | N
     if not resolved.is_file():
         return 404, None, f"Checkpoint not found: {raw_str}"
     return 200, resolved, None
+
+
+def _normalize_recorded_rel_path(repo_root: Path, raw: Any) -> str:
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    p = Path(s)
+    if p.is_absolute():
+        try:
+            return p.resolve().relative_to(repo_root.resolve()).as_posix()
+        except ValueError:
+            if s.startswith("/workspace/"):
+                return s[len("/workspace/") :]
+    return s.replace("\\", "/")
+
+
+def _resolve_safe_rl_ckpt(repo_root: Path, rel_path: str) -> tuple[int, Path | None, str | None]:
+    raw_str = (rel_path or "").strip()
+    if not raw_str:
+        return 400, None, "Missing 'path' parameter"
+    raw_p = Path(raw_str)
+    if raw_p.is_absolute():
+        return 403, None, "Absolute checkpoint paths are forbidden"
+    out_root = (repo_root / "outputs").resolve()
+    resolved = (repo_root / raw_p).resolve()
+    if out_root not in resolved.parents:
+        return 403, None, "RL checkpoint path must reside under outputs/"
+    rel_parts = resolved.relative_to(out_root).parts
+    if ".offline_rb_cache" in rel_parts or any(part.startswith(".") for part in rel_parts):
+        return 403, None, "Access to internal cache directory is forbidden"
+    if resolved.suffix != ".pt" or ".tmp" in resolved.name:
+        return 400, None, "Invalid RL checkpoint file"
+    if not resolved.is_file():
+        return 404, None, f"RL checkpoint not found: {raw_str}"
+    return 200, resolved, None
+
+
+def _extract_rl_ckpt_meta(repo_root: Path, resolved: Path) -> dict[str, Any]:
+    st = resolved.stat()
+    rel_str = resolved.relative_to(repo_root.resolve()).as_posix()
+    run_dir = resolved.parent.parent if resolved.parent.name == "checkpoints" else resolved.parent
+    run_meta: dict[str, Any] = {}
+    meta_file = run_dir / "run_meta.json"
+    if meta_file.is_file():
+        try:
+            loaded = json.loads(meta_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                run_meta = loaded
+        except Exception:
+            pass
+
+    bc_ckpt = _normalize_recorded_rel_path(repo_root, run_meta.get("bc_ckpt")) or None
+    dataset_dir = _normalize_recorded_rel_path(repo_root, run_meta.get("dataset_dir")) or None
+    ddim_steps = run_meta.get("ddim_steps")
+    action_scale = run_meta.get("action_scale")
+    mask_gripper_residual = run_meta.get("mask_gripper_residual")
+    agent_cfg = None
+    dataset_stats = None
+    online_steps = None
+    grad_steps = None
+    best_ma_sr = None
+
+    if dataset_dir:
+        ds_p = Path(dataset_dir)
+        ds_abs = ds_p if ds_p.is_absolute() else (repo_root / ds_p)
+        ds_meta_p = ds_abs / "meta.json"
+        if ds_meta_p.is_file():
+            try:
+                ds_meta = json.loads(ds_meta_p.read_text(encoding="utf-8"))
+                if isinstance(ds_meta, dict) and isinstance(ds_meta.get("stats"), dict):
+                    dataset_stats = ds_meta["stats"]
+            except Exception:
+                pass
+
+    if dataset_stats is None or int(st.st_size) <= 40 * 1024 * 1024:
+        try:
+            payload = torch.load(resolved, map_location="cpu", weights_only=False)
+            if isinstance(payload, dict):
+                if payload.get("online_steps") is not None:
+                    online_steps = int(payload["online_steps"])
+                if payload.get("grad_steps") is not None:
+                    grad_steps = int(payload["grad_steps"])
+                if payload.get("best_ma_sr") is not None:
+                    best_ma_sr = float(payload["best_ma_sr"])
+                em = payload.get("eval_meta")
+                if isinstance(em, dict):
+                    if isinstance(em.get("dataset_stats"), dict):
+                        dataset_stats = em["dataset_stats"]
+                    if em.get("bc_ckpt"):
+                        bc_ckpt = _normalize_recorded_rel_path(repo_root, em["bc_ckpt"]) or bc_ckpt
+                    if em.get("ddim_steps") is not None:
+                        ddim_steps = int(em["ddim_steps"])
+                    if em.get("action_scale") is not None:
+                        action_scale = float(em["action_scale"])
+                    if em.get("mask_gripper_residual") is not None:
+                        mask_gripper_residual = bool(em["mask_gripper_residual"])
+                    if isinstance(em.get("agent_cfg"), dict):
+                        agent_cfg = em["agent_cfg"]
+        except Exception:
+            pass
+
+    return {
+        "ok": True,
+        "rel_path": rel_str,
+        "size": int(st.st_size),
+        "mtime_ns": int(st.st_mtime_ns),
+        "run_name": str(run_meta.get("run_name") or run_dir.name),
+        "bc_ckpt": bc_ckpt,
+        "dataset_dir": dataset_dir,
+        "dataset_stats": dataset_stats,
+        "ddim_steps": ddim_steps,
+        "action_scale": action_scale,
+        "mask_gripper_residual": mask_gripper_residual,
+        "agent_cfg": agent_cfg,
+        "online_steps": online_steps,
+        "grad_steps": grad_steps,
+        "best_ma_sr": best_ma_sr,
+    }
 
 
 class WebGuiServer:
@@ -168,8 +288,25 @@ class WebGuiServer:
                 self.send_response(200)
                 self.send_header("Content-Type", f"{ctype or 'application/octet-stream'}; charset=utf-8")
                 self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 self.wfile.write(raw)
+
+            def _serve_ckpt_download(self, resolved: Path) -> None:
+                st = resolved.stat()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(int(st.st_size)))
+                self.send_header("X-File-Size", str(int(st.st_size)))
+                self.send_header("X-File-Mtime-Ns", str(int(st.st_mtime_ns)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                with open(resolved, "rb") as fp:
+                    while True:
+                        chunk = fp.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
 
             def _serve_mjpeg(self, cam_name: str) -> None:
                 if gui.robot_manager is None:
@@ -213,8 +350,9 @@ class WebGuiServer:
                 if path == "/api/state":
                     qs = parse_qs(parsed.query)
                     base_eval_ckpt = (qs.get("base_eval_ckpt") or [""])[0].strip() or None
+                    rl_eval_ckpt = (qs.get("rl_eval_ckpt") or [""])[0].strip() or None
                     robot_st = (
-                        gui.robot_manager.get_state(base_eval_ckpt=base_eval_ckpt)
+                        gui.robot_manager.get_state(base_eval_ckpt=base_eval_ckpt, rl_eval_ckpt=rl_eval_ckpt)
                         if gui.robot_manager is not None
                         else None
                     )
@@ -261,6 +399,14 @@ class WebGuiServer:
                     ckpt_path = (qs.get("ckpt_path") or qs.get("base_eval_ckpt") or [""])[0].strip() or None
                     self._send_json(200, gui.robot_manager.get_base_eval_history(ckpt_path))
                     return
+                if path == "/api/robot/rl_eval_history":
+                    if gui.robot_manager is None:
+                        self._send_json(404, {"ok": False, "error": "Robot manager unavailable"})
+                        return
+                    qs = parse_qs(parsed.query)
+                    ckpt_path = (qs.get("ckpt_path") or qs.get("rl_eval_ckpt") or [""])[0].strip() or None
+                    self._send_json(200, gui.robot_manager.get_rl_eval_history(ckpt_path))
+                    return
                 if path == "/api/compute/state":
                     if gui.compute_manager is None:
                         self._send_json(404, {"ok": False, "error": "Compute manager unavailable"})
@@ -294,20 +440,31 @@ class WebGuiServer:
                     if code != 200 or resolved is None:
                         self._send_json(code, {"ok": False, "error": err or "Invalid checkpoint path"})
                         return
-                    st = resolved.stat()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/octet-stream")
-                    self.send_header("Content-Length", str(int(st.st_size)))
-                    self.send_header("X-File-Size", str(int(st.st_size)))
-                    self.send_header("X-File-Mtime-Ns", str(int(st.st_mtime_ns)))
-                    self.send_header("Cache-Control", "no-store")
-                    self.end_headers()
-                    with open(resolved, "rb") as fp:
-                        while True:
-                            chunk = fp.read(1024 * 1024)
-                            if not chunk:
-                                break
-                            self.wfile.write(chunk)
+                    self._serve_ckpt_download(resolved)
+                    return
+                if path == "/api/compute/rl_ckpt_meta":
+                    if gui.compute_manager is None:
+                        self._send_json(404, {"ok": False, "error": "Compute manager unavailable"})
+                        return
+                    qs = parse_qs(parsed.query)
+                    req_path = (qs.get("path") or [""])[0]
+                    code, resolved, err = _resolve_safe_rl_ckpt(gui.compute_manager.repo_root, req_path)
+                    if code != 200 or resolved is None:
+                        self._send_json(code, {"ok": False, "error": err or "Invalid RL checkpoint path"})
+                        return
+                    self._send_json(200, _extract_rl_ckpt_meta(gui.compute_manager.repo_root, resolved))
+                    return
+                if path == "/api/compute/download_rl_ckpt":
+                    if gui.compute_manager is None:
+                        self._send_json(404, {"ok": False, "error": "Compute manager unavailable"})
+                        return
+                    qs = parse_qs(parsed.query)
+                    req_path = (qs.get("path") or [""])[0]
+                    code, resolved, err = _resolve_safe_rl_ckpt(gui.compute_manager.repo_root, req_path)
+                    if code != 200 or resolved is None:
+                        self._send_json(code, {"ok": False, "error": err or "Invalid RL checkpoint path"})
+                        return
+                    self._serve_ckpt_download(resolved)
                     return
                 if path in ("/api/video/main", "/api/video/wrist"):
                     self._serve_mjpeg(path.rsplit("/", 1)[-1])
@@ -422,11 +579,34 @@ class WebGuiServer:
                     elif action == "rl_connect_learner":
                         res = rm.rl_connect_learner(host=data.get("host"), port=data.get("port"))
                     elif action == "rl_start_episode":
-                        res = rm.rl_start_episode(rollout_kind=data.get("rollout_kind", "train"))
+                        res = rm.rl_start_episode(
+                            rollout_kind=data.get("rollout_kind", "train"),
+                            record_video=data.get("record_video"),
+                        )
                     elif action == "rl_stop_to_judge":
                         res = rm.rl_stop_to_judge()
                     elif action == "rl_judge":
                         res = rm.rl_judge(data.get("outcome", ""))
+                    elif action == "rl_eval_load":
+                        res = rm.rl_eval_load(
+                            rl_ckpt_path=data.get("rl_ckpt_path", ""),
+                            bc_ckpt_path=data.get("bc_ckpt_path"),
+                            dataset_dir=data.get("dataset_dir"),
+                            ddim_steps=int(data["ddim_steps"]) if data.get("ddim_steps") is not None else None,
+                            max_steps=int(data["max_steps"]) if data.get("max_steps") is not None else None,
+                            fp16=data.get("fp16"),
+                        )
+                    elif action == "rl_eval_unload":
+                        res = rm.rl_eval_unload()
+                    elif action == "rl_eval_start":
+                        res = rm.rl_eval_start(
+                            max_steps=int(data["max_steps"]) if data.get("max_steps") is not None else None,
+                            record_video=data.get("record_video"),
+                        )
+                    elif action == "rl_eval_stop_to_judge":
+                        res = rm.rl_eval_stop_to_judge()
+                    elif action == "rl_eval_judge":
+                        res = rm.rl_eval_judge(data.get("outcome", ""))
                     elif action == "base_eval_load":
                         res = rm.base_eval_load(
                             ckpt_path=data.get("ckpt_path", ""),
@@ -451,6 +631,19 @@ class WebGuiServer:
                         res = rm.estop()
                     elif action == "clear_estop":
                         res = rm.clear_estop()
+                    elif action == "pose_guide_set":
+                        res = rm.set_pose_guide(
+                            enabled=data.get("enabled"),
+                            cx=float(data["cx"]) if data.get("cx") is not None else None,
+                            cy=float(data["cy"]) if data.get("cy") is not None else None,
+                            length=float(data["length"]) if data.get("length") is not None else None,
+                            width=float(data["width"]) if data.get("width") is not None else None,
+                            angle_deg=float(data["angle_deg"]) if data.get("angle_deg") is not None else None,
+                            alpha=float(data["alpha"]) if data.get("alpha") is not None else None,
+                            auto_randomize=data.get("auto_randomize"),
+                        )
+                    elif action == "pose_guide_randomize":
+                        res = rm.randomize_pose_guide()
                     else:
                         self._send_json(404, {"ok": False, "error": f"Unknown robot action: {action}"})
                         return
@@ -523,10 +716,31 @@ class WebGuiServer:
                             warmup_mode=data.get("warmup_mode", "noisy_base"),
                             warmup_pure_base_episodes=int(data.get("warmup_pure_base_episodes", 3)),
                             noise_scale=float(data.get("random_action_noise_scale", 0.04)),
+                            action_noise_space=data.get("action_noise_space"),
+                            ee_warmup_pos_noise_m=(
+                                float(data["ee_warmup_pos_noise_m"])
+                                if data.get("ee_warmup_pos_noise_m") is not None
+                                else None
+                            ),
+                            ee_warmup_rot_noise_deg=(
+                                float(data["ee_warmup_rot_noise_deg"])
+                                if data.get("ee_warmup_rot_noise_deg") is not None
+                                else None
+                            ),
+                            ee_rl_pos_noise_std_m=(
+                                float(data["ee_rl_pos_noise_std_m"])
+                                if data.get("ee_rl_pos_noise_std_m") is not None
+                                else None
+                            ),
+                            ee_rl_rot_noise_std_deg=(
+                                float(data["ee_rl_rot_noise_std_deg"])
+                                if data.get("ee_rl_rot_noise_std_deg") is not None
+                                else None
+                            ),
                             learning_starts=int(data.get("learning_starts", 3000)),
                             target_utd=float(data.get("target_utd", 4.0)),
                             e2c_mode=data.get("e2c_mode", "decoupled"),
-                            moving_avg_window=int(data.get("moving_avg_window", 10)),
+                            moving_avg_window=int(data.get("moving_avg_window", 50)),
                             progressive_exploration_enable=data.get("progressive_exploration_enable"),
                             progressive_exploration_start_steps=(
                                 int(data["progressive_exploration_start_steps"])
@@ -556,6 +770,11 @@ class WebGuiServer:
                             warmup_mode=data.get("warmup_mode"),
                             warmup_pure_base_episodes=data.get("warmup_pure_base_episodes"),
                             random_action_noise_scale=data.get("random_action_noise_scale"),
+                            action_noise_space=data.get("action_noise_space"),
+                            ee_warmup_pos_noise_m=data.get("ee_warmup_pos_noise_m"),
+                            ee_warmup_rot_noise_deg=data.get("ee_warmup_rot_noise_deg"),
+                            ee_rl_pos_noise_std_m=data.get("ee_rl_pos_noise_std_m"),
+                            ee_rl_rot_noise_std_deg=data.get("ee_rl_rot_noise_std_deg"),
                             progressive_exploration_enable=data.get("progressive_exploration_enable"),
                             progressive_exploration_start_steps=data.get("progressive_exploration_start_steps"),
                             progressive_exploration_end_steps=data.get("progressive_exploration_end_steps"),

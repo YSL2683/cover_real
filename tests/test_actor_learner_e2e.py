@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import time
 import numpy as np
+import pytest
 import torch
 
 from cover_real.cameras.mock_camera import MockCamera
@@ -241,95 +242,6 @@ def test_episodic_async_e2e_boundary_sync_warmup_modes_moving_avg_best_and_resum
         real_env.close()
         server.stop()
 
-
-def test_nested_run_dir_uses_shared_outputs_cache_and_warns_on_resume_mismatch(tmp_path, monkeypatch):
-    import json
-    import shutil
-    import cover_real.runtime.learner_engine as le_mod
-    from cover_real.lane.reward_shaper import LaNERewardShaper
-
-    demo_dir, bc_ckpt = _build_demo_and_diffusion(tmp_path)
-    bc_step60k = tmp_path / "bc_policy_step_60000.pt"
-    shutil.copy2(bc_ckpt, bc_step60k)
-
-    outputs_root = tmp_path / "outputs"
-    run_1 = allocate_run_work_dir(outputs_root, "demos", run_label="cw10k grip0")
-    assert run_1.parent == outputs_root / "demos" / "runs"
-    assert run_1.name.endswith("_cw10k_grip0")
-
-    agent_cfg, algo_cfg = _small_cfgs()
-    s1 = EpisodeServer(host="127.0.0.1", port=0, broadcast_port=0)
-    l1 = LearnerEngine(
-        dataset_dir=demo_dir,
-        bc_ckpt_path=bc_ckpt,
-        agent_cfg=agent_cfg,
-        algo_cfg=algo_cfg,
-        server=s1,
-        work_dir=run_1,
-        embed_fn=_mock_dino_embed,
-        use_offline_cache=True,
-    )
-    try:
-        assert l1.offline_cache_hit is False
-        assert l1.offline_cache_path is not None
-        assert l1.offline_cache_path.parent == outputs_root / ".offline_rb_cache"
-        meta = json.loads((run_1 / "run_meta.json").read_text(encoding="utf-8"))
-        assert meta["bc_ckpt_name"] == "bc_policy.pt"
-        assert meta["dataset_name"] == "demos"
-        assert meta["mask_gripper_residual"] is True
-        cache_path_1 = l1.offline_cache_path
-    finally:
-        s1.stop()
-
-    # Second nested run directory must hit outputs/.offline_rb_cache without rebuilding
-    run_2 = allocate_run_work_dir(outputs_root, "demos", run_label="cw10k grip0")
-    assert run_2 != run_1
-    assert run_2.parent == outputs_root / "demos" / "runs"
-
-    def _fail_rebuild(*args, **kwargs):
-        raise AssertionError("Nested run directory must reuse outputs/.offline_rb_cache")
-
-    monkeypatch.setattr(le_mod, "populate_offline_buffer", _fail_rebuild)
-    monkeypatch.setattr(LaNERewardShaper, "precompute_buffer_dino", _fail_rebuild)
-    s2 = EpisodeServer(host="127.0.0.1", port=0, broadcast_port=0)
-    l2 = LearnerEngine(
-        dataset_dir=demo_dir,
-        bc_ckpt_path=bc_step60k,
-        agent_cfg=agent_cfg,
-        algo_cfg=algo_cfg,
-        server=s2,
-        work_dir=run_2,
-        embed_fn=_mock_dino_embed,
-        use_offline_cache=True,
-    )
-    try:
-        assert l2.offline_cache_hit is True
-        assert l2.offline_cache_path == cache_path_1
-    finally:
-        s2.stop()
-
-    # Resuming run_1 with a mismatched bc_ckpt records a clear warning
-    s_res = EpisodeServer(host="127.0.0.1", port=0, broadcast_port=0)
-    l_res = LearnerEngine(
-        dataset_dir=demo_dir,
-        bc_ckpt_path=bc_step60k,
-        agent_cfg=agent_cfg,
-        algo_cfg=algo_cfg,
-        server=s_res,
-        work_dir=run_1,
-        resume=True,
-        embed_fn=_mock_dino_embed,
-        use_offline_cache=True,
-    )
-    try:
-        assert len(l_res.resume_warnings) == 1
-        assert "bc_ckpt mismatch" in l_res.resume_warnings[0]
-        status = l_res.get_status_dict()
-        assert status["work_dir"] == str(run_1)
-        assert status["resume_warnings"] == l_res.resume_warnings
-    finally:
-        s_res.stop()
-
     # 7) Crash Recovery (--resume): restart LearnerEngine on same work_dir and verify full restoration!
     server2 = EpisodeServer(host="127.0.0.1", port=0, broadcast_port=0)
     learner2 = LearnerEngine(
@@ -388,6 +300,7 @@ def test_warmup_modes_w2_w3_and_force_finish_rpc(tmp_path):
         st_before = learner.get_status_dict()
         assert st_before["critic_warmup_progress"] == 0
         assert st_before["actor_lr_warmup_steps"] == algo_cfg.actor_lr_warmup_steps
+        assert st_before["bc_ckpt_name"] == "bc_policy.pt"
 
         # W3 (pure_base): episode mode is warmup_pure
         r3 = actor.run_episode(key_poll=_ScriptedKeys(2, "s").poll, max_steps=10, move_to_init=False)
@@ -843,3 +756,141 @@ def test_nested_run_dir_uses_shared_outputs_cache_and_warns_on_resume_mismatch(t
         assert status["resume_warnings"] == l_res.resume_warnings
     finally:
         s_res.stop()
+
+
+def test_ee_ik_action_noise_syncs_and_perturbs_in_cartesian_space(tmp_path):
+    from cover_real.robots.kinematics import PiperKinematics
+
+    # Build a small well-conditioned pick-and-place dataset around an interior arm pose
+    demo_dir = tmp_path / "demos_ee"
+    base_pose = np.array([10.0, 70.0, -60.0, 5.0, 40.0, -10.0, 60.0], dtype=np.float32)
+    rec = EpisodeRecorder(demo_dir, robot_type="piper", fps=20, state_dim=PIPER_ACTION_DIM, action_dim=PIPER_ACTION_DIM)
+    for _ in range(2):
+        for t in range(5):
+            st = base_pose + np.array([t * 2.0, t * 2.0, -t * 1.5, t * 1.0, t * 1.5, t * 2.0, 0.0], dtype=np.float32)
+            rec.add_step(
+                state=st,
+                main_img=np.full((3, *IMAGE_SIZE), 40 + t * 10, dtype=np.uint8),
+                wrist_img=np.full((3, *IMAGE_SIZE), 80 + t * 10, dtype=np.uint8),
+                action=st + np.array([1.0, 1.0, -0.5, 0.5, 0.5, 1.0, 0.0], dtype=np.float32),
+            )
+        rec.save_episode()
+
+    ds = EpisodeDataset(demo_dir, n_obs_steps=2, action_horizon=8, squeeze_single_obs=False)
+    bc_cfg = DiffusionConfig(
+        state_dim=PIPER_ACTION_DIM,
+        action_dim=PIPER_ACTION_DIM,
+        n_obs_steps=2,
+        horizon=8,
+        n_action_steps=4,
+        down_dims=(32, 64),
+        diffusion_step_embed_dim=32,
+        spatial_softmax_num_keypoints=8,
+        num_train_timesteps=10,
+        num_inference_steps=2,
+        noise_scheduler_type="DDIM",
+        pretrained_backbone_weights=None,
+    )
+    bc_ckpt = tmp_path / "bc_policy_ee.pt"
+    save_policy(DiffusionPolicy(bc_cfg, ds.stats), bc_ckpt)
+
+    agent_cfg, algo_cfg = _small_cfgs(
+        warmup_mode="noisy_base",
+        learning_starts=4,
+        critic_warmup_steps=1,
+        action_noise_space="joint",
+        ee_warmup_pos_noise_m=0.015,
+        ee_warmup_rot_noise_deg=4.0,
+        ee_rl_pos_noise_std_m=0.006,
+        ee_rl_rot_noise_std_deg=2.0,
+        stddev_max=0.02,
+        stddev_min=0.02,
+    )
+    server = EpisodeServer(host="127.0.0.1", port=0, broadcast_port=0)
+    learner = LearnerEngine(
+        dataset_dir=demo_dir,
+        bc_ckpt_path=bc_ckpt,
+        agent_cfg=agent_cfg,
+        algo_cfg=algo_cfg,
+        server=server,
+        work_dir=tmp_path / "ee_work",
+        embed_fn=_mock_dino_embed,
+        tip_offset_z=0.18,
+    )
+    server.start()
+    host, port = server.address
+    kin = PiperKinematics(tip_offset_z=0.18)
+    real_env = RealRobotEnv(
+        robot=MockRobot(action_dim=PIPER_ACTION_DIM),
+        cameras={"main": MockCamera(320, 240, 60), "wrist": MockCamera(320, 240, 90)},
+        control_freq=200.0,
+        kinematics=kin,
+    )
+    real_env.connect()
+    actor = ActorRunner.from_remote_learner(
+        real_env=real_env, host=host, port=port, agent_cfg=agent_cfg, algo_cfg=algo_cfg, device="cpu"
+    )
+    rpc_client = EpisodeClient(host=host, port=port)
+
+    try:
+        # 1) Live switch to ee_ik via set_warmup RPC and sync on Actor
+        resp = rpc_client.request(
+            {
+                "type": "set_warmup",
+                "action_noise_space": "ee_ik",
+                "ee_warmup_pos_noise_m": 0.012,
+                "ee_warmup_rot_noise_deg": 3.0,
+            }
+        )
+        assert resp["action_noise_space"] == "ee_ik"
+        assert resp["ee_warmup_pos_noise_m"] == 0.012
+        actor.sync_weights()
+        assert actor.action_noise_space == "ee_ik"
+        assert actor.ee_warmup_pos_noise_m == 0.012
+
+        # Verify invalid space is cleanly rejected
+        with pytest.raises(RuntimeError, match="Invalid action_noise_space"):
+            rpc_client.request({"type": "set_warmup", "action_noise_space": "invalid_space"})
+
+        # 2) Direct warmup_noisy & eval residual checks on a sample observation
+        obs, _ = actor.env.reset(move_to_init=False)
+        res_warmup = actor._select_residual_action(obs, episode_mode="warmup_noisy")
+        assert float(res_warmup[-1]) == 0.0
+        assert float(res_warmup[:-1].abs().max()) > 0.0
+        nom_deg = actor.env.action_scaler.unscale(obs["observation.base_action"]).numpy()
+        noisy_deg = actor.env.action_scaler.unscale(obs["observation.base_action"] + res_warmup).numpy()
+        p_nom, _, _ = kin.forward_kinematics_and_jacobian(nom_deg)
+        p_noisy, _, _ = kin.forward_kinematics_and_jacobian(noisy_deg)
+        assert 0.0 < float(np.linalg.norm(p_noisy - p_nom)) < 0.04
+
+        res_eval1 = actor._select_residual_action(obs, episode_mode="eval")
+        res_eval2 = actor._select_residual_action(obs, episode_mode="eval")
+        assert torch.allclose(res_eval1, res_eval2)
+
+        # 3) Run 2 warmup episodes -> Learner completes critic warmup + training steps with ee_ik TD3 smoothing
+        for _ in range(2):
+            r = actor.run_episode(key_poll=_ScriptedKeys(2, "s").poll, max_steps=6, move_to_init=False)
+            assert r["episode_mode"] == "warmup_noisy"
+
+        deadline = time.time() + 2.0
+        while learner.online_episodes < 2 and time.time() < deadline:
+            learner.drain_incoming()
+            time.sleep(0.02)
+        assert learner.online_episodes == 2
+        assert learner.online_steps >= 4
+        m = learner.step_training()
+        assert m is not None
+        assert learner.critic_warmed_up is True
+        assert learner.is_warmup_done is True
+
+        # 4) Sync weights -> Actor enters RL phase with ee_ik truncated normal noise & gripper still masked
+        actor.sync_weights()
+        assert actor.warmup_done is True
+        res_rl = actor._select_residual_action(obs, episode_mode="rl")
+        assert float(res_rl[-1]) == 0.0
+        assert float(res_rl[:-1].abs().max()) > 0.0
+    finally:
+        rpc_client.close()
+        actor.client.close()
+        real_env.disconnect()
+        server.stop()

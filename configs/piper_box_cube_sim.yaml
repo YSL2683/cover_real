@@ -98,9 +98,17 @@ algo:
   warmup_mode: noisy_base          # "hybrid" (W1) | "noisy_base" (W2) | "pure_base" (W3)
   warmup_pure_base_episodes: 2
   random_action_noise_scale: 0.04
+  action_noise_space: joint        # "joint" | "ee_ik"
+  ee_warmup_pos_noise_m: 0.015
+  ee_warmup_rot_noise_deg: 5.0
+  ee_rl_pos_noise_std_m: 0.005
+  ee_rl_rot_noise_std_deg: 2.0
+  ee_noise_clip_sigma: 3.0
+  ee_ik_damping: 0.05
+  ee_ik_max_joint_delta_deg: 12.0
   stddev_max: 0.05
   stddev_min: 0.05
-  moving_avg_window: 10
+  moving_avg_window: 50
   reward_type: reward_pbrs_no_mask_nstep_weighted_time
   p_reward: 0.1
   reward_beta: 1.0

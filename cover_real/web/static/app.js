@@ -5,7 +5,11 @@ let _pollInFlight = false;
 let _pollTimer = null;
 let _baseEvalHistSeq = 0;
 let _lastAppliedHistSeq = 0;
+let _rlEvalHistSeq = 0;
+let _lastAppliedRlHistSeq = 0;
 let _availableRuns = [];
+let _availableRlCkpts = [];
+let _poseGuideInitialized = false;
 
 function scheduleNextPoll(delayMs = 600) {
   if (_pollTimer) clearTimeout(_pollTimer);
@@ -24,6 +28,8 @@ document.querySelectorAll(".tab").forEach((btn) => {
       dvPause();
       if (btn.dataset.tab === "tab-base-eval") {
         refreshBaseEvalHistory();
+      } else if (btn.dataset.tab === "tab-rl-eval") {
+        refreshRlEvalHistory();
       }
     }
   });
@@ -363,12 +369,29 @@ function onRlDatasetChange() {
   updateNewRunPreview();
 }
 
+function onNoiseSpaceChange() {
+  const spaceEl = document.getElementById("rl-noise-space");
+  const isEe = Boolean(spaceEl && spaceEl.value === "ee_ik");
+  document.querySelectorAll(".ee-noise-field").forEach((el) => el.classList.toggle("hidden", !isEe));
+}
+
 function applyConfigFieldsToForm(cfgObj) {
   if (!cfgObj) return;
   const algo = cfgObj.algo || {};
   if (algo.warmup_mode) document.getElementById("rl-warmup-mode").value = algo.warmup_mode;
   if (algo.warmup_pure_base_episodes !== undefined) document.getElementById("rl-pure-eps").value = algo.warmup_pure_base_episodes;
   if (algo.random_action_noise_scale !== undefined) document.getElementById("rl-noise-scale").value = algo.random_action_noise_scale;
+  const nsEl = document.getElementById("rl-noise-space");
+  if (nsEl && algo.action_noise_space) nsEl.value = algo.action_noise_space;
+  const eeWpEl = document.getElementById("rl-ee-warmup-pos");
+  if (eeWpEl && algo.ee_warmup_pos_noise_m !== undefined) eeWpEl.value = algo.ee_warmup_pos_noise_m;
+  const eeWrEl = document.getElementById("rl-ee-warmup-rot");
+  if (eeWrEl && algo.ee_warmup_rot_noise_deg !== undefined) eeWrEl.value = algo.ee_warmup_rot_noise_deg;
+  const eeRpEl = document.getElementById("rl-ee-rl-pos");
+  if (eeRpEl && algo.ee_rl_pos_noise_std_m !== undefined) eeRpEl.value = algo.ee_rl_pos_noise_std_m;
+  const eeRrEl = document.getElementById("rl-ee-rl-rot");
+  if (eeRrEl && algo.ee_rl_rot_noise_std_deg !== undefined) eeRrEl.value = algo.ee_rl_rot_noise_std_deg;
+  onNoiseSpaceChange();
   if (algo.learning_starts !== undefined) document.getElementById("rl-learning-starts").value = algo.learning_starts;
   if (algo.target_utd !== undefined) document.getElementById("rl-utd").value = algo.target_utd;
   if (algo.e2c_mode) document.getElementById("rl-e2c-mode").value = algo.e2c_mode;
@@ -394,6 +417,8 @@ function applyConfigFieldsToForm(cfgObj) {
   if (bc.batch_size !== undefined) document.getElementById("bc-batch").value = bc.batch_size;
   const beDdimEl = document.getElementById("base-eval-ddim");
   if (beDdimEl && bc.ddim_steps !== undefined) beDdimEl.value = bc.ddim_steps;
+  const rlDdimEl = document.getElementById("rl-eval-ddim");
+  if (rlDdimEl && bc.ddim_steps !== undefined) rlDdimEl.value = bc.ddim_steps;
   const wb = cfgObj.wandb || {};
   const laneWbEl = document.getElementById("lane-wandb-project");
   if (laneWbEl) laneWbEl.value = wb.e2c_project || "real_rl_e2c";
@@ -488,6 +513,11 @@ async function startLearner() {
     warmup_mode: document.getElementById("rl-warmup-mode").value,
     warmup_pure_base_episodes: Number(document.getElementById("rl-pure-eps").value),
     random_action_noise_scale: Number(document.getElementById("rl-noise-scale").value),
+    action_noise_space: document.getElementById("rl-noise-space")?.value || "joint",
+    ee_warmup_pos_noise_m: Number(document.getElementById("rl-ee-warmup-pos")?.value || 0.015),
+    ee_warmup_rot_noise_deg: Number(document.getElementById("rl-ee-warmup-rot")?.value || 5.0),
+    ee_rl_pos_noise_std_m: Number(document.getElementById("rl-ee-rl-pos")?.value || 0.005),
+    ee_rl_rot_noise_std_deg: Number(document.getElementById("rl-ee-rl-rot")?.value || 2.0),
     learning_starts: Number(document.getElementById("rl-learning-starts").value),
     target_utd: Number(document.getElementById("rl-utd").value),
     e2c_mode: document.getElementById("rl-e2c-mode").value,
@@ -513,6 +543,11 @@ function applyLiveWarmup(forceFinish) {
     warmup_mode: document.getElementById("rl-warmup-mode").value,
     warmup_pure_base_episodes: Number(document.getElementById("rl-pure-eps").value),
     random_action_noise_scale: Number(document.getElementById("rl-noise-scale").value),
+    action_noise_space: document.getElementById("rl-noise-space")?.value || "joint",
+    ee_warmup_pos_noise_m: Number(document.getElementById("rl-ee-warmup-pos")?.value || 0.015),
+    ee_warmup_rot_noise_deg: Number(document.getElementById("rl-ee-warmup-rot")?.value || 5.0),
+    ee_rl_pos_noise_std_m: Number(document.getElementById("rl-ee-rl-pos")?.value || 0.005),
+    ee_rl_rot_noise_std_deg: Number(document.getElementById("rl-ee-rl-rot")?.value || 2.0),
     progressive_exploration_enable: document.getElementById("rl-prog-enable").value === "true",
     progressive_exploration_start_steps: Number(document.getElementById("rl-prog-start").value),
     progressive_exploration_end_steps: Number(document.getElementById("rl-prog-end").value),
@@ -696,16 +731,359 @@ function onBaseEvalHistoryCkptChange() {
 
 function judgeBaseEval(outcome) { apiPost("/api/robot/base_eval_judge", { outcome }); }
 
+function rlEvalIsActive() {
+  const panel = document.getElementById("tab-rl-eval");
+  return Boolean(panel && panel.classList.contains("active"));
+}
+
+function _rlCkptDirKey(p) {
+  const raw = String(p || "").trim();
+  if (!raw) return "";
+  if (!raw.includes("/") && !raw.includes("\\")) {
+    const stem = raw.endsWith(".pt") ? raw.slice(0, -3).trim() : raw;
+    return stem.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^[._]+|[._]+$/g, "");
+  }
+  const parts = raw.replace(/\\/g, "/").split("/").filter(Boolean);
+  const file = parts.pop() || "";
+  const stem = file.replace(/\.[^.]+$/, "").trim();
+  const parent = parts.pop() || "";
+  const grand = parts.pop() || "";
+  let label = stem;
+  if (parent === "checkpoints" && grand) label = `${grand}__${stem}`;
+  else if (parent) label = `${parent}__${stem}`;
+  return label.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^[._]+|[._]+$/g, "");
+}
+
+function _syncAutoOptionalSelect(id, items, autoLabel) {
+  const sel = document.getElementById(id);
+  if (!sel) return;
+  const options = [{ value: "", label: autoLabel }];
+  const seen = new Set([""]);
+  (items || []).forEach((item) => {
+    const val = typeof item === "string" ? item : item.path;
+    if (!val || seen.has(val)) return;
+    seen.add(val);
+    const label =
+      typeof item === "string"
+        ? val
+        : `${val} (${item.num_episodes ?? 0} eps · ${item.total_frames ?? 0} frames)`;
+    options.push({ value: val, label });
+  });
+  const pinnedVal = sel.dataset.pinnedValue || "";
+  if (pinnedVal && !seen.has(pinnedVal)) {
+    options.push({ value: pinnedVal, label: pinnedVal });
+    seen.add(pinnedVal);
+  }
+  options.push({ value: _CUSTOM_PATH_SENTINEL, label: "직접 입력..." });
+  const sig = JSON.stringify(options);
+  if (sel.dataset.optionsSig === sig) return;
+  const prev = sel.value;
+  sel.dataset.optionsSig = sig;
+  sel.innerHTML = options
+    .map((o) => `<option value="${_escHtml(o.value)}">${_escHtml(o.label)}</option>`)
+    .join("");
+  if (prev && (seen.has(prev) || prev === _CUSTOM_PATH_SENTINEL)) {
+    sel.value = prev;
+  } else {
+    sel.value = "";
+  }
+  onPathSelectChange(id);
+}
+
+function _syncRlEvalCkptSelect(serverCkpts, localCkpts, defaultPath) {
+  const sel = document.getElementById("rl-eval-ckpt");
+  if (!sel) return;
+  const merged = new Map();
+  (serverCkpts || []).forEach((c) => {
+    if (c && c.path && !merged.has(c.path)) merged.set(c.path, c);
+  });
+  (localCkpts || []).forEach((c) => {
+    if (c && c.path && !merged.has(c.path)) merged.set(c.path, c);
+  });
+  _availableRlCkpts = Array.from(merged.values());
+
+  const options = _availableRlCkpts.map((c) => {
+    const stepsPart = c.online_steps != null ? `${Number(c.online_steps).toLocaleString()} steps` : "";
+    const srPart = c.best_ma_sr != null ? `best ${Math.round(Number(c.best_ma_sr) * 100)}%` : "";
+    const metaParts = [stepsPart, srPart].filter(Boolean).join(" · ");
+    const prefix = c.task_name && c.run_name ? `${c.task_name}/${c.run_name}/${c.ckpt_name || ""}` : c.path;
+    const label = metaParts ? `${prefix} (${metaParts})` : prefix;
+    return { value: c.path, label };
+  });
+  const seen = new Set(options.map((o) => o.value));
+  const pinnedVal = sel.dataset.pinnedValue || "";
+  if (pinnedVal && !seen.has(pinnedVal)) {
+    options.unshift({ value: pinnedVal, label: pinnedVal });
+    seen.add(pinnedVal);
+  }
+  if (defaultPath && !seen.has(defaultPath)) {
+    options.unshift({ value: defaultPath, label: `${defaultPath} (기본값)` });
+    seen.add(defaultPath);
+  }
+  options.push({ value: _CUSTOM_PATH_SENTINEL, label: "직접 입력..." });
+
+  const sig = JSON.stringify(options);
+  if (sel.dataset.optionsSig === sig) return;
+  const prev = sel.value;
+  sel.dataset.optionsSig = sig;
+  sel.innerHTML = options
+    .map((o) => `<option value="${_escHtml(o.value)}">${_escHtml(o.label)}</option>`)
+    .join("");
+  if (prev && (seen.has(prev) || prev === _CUSTOM_PATH_SENTINEL)) {
+    sel.value = prev;
+  } else if (defaultPath && seen.has(defaultPath)) {
+    sel.value = defaultPath;
+  } else if (options.length > 1) {
+    sel.value = options[0].value;
+  }
+  onPathSelectChange("rl-eval-ckpt");
+  if (!sel.dataset.rlAutoSynced && sel.value && sel.value !== _CUSTOM_PATH_SENTINEL) {
+    sel.dataset.rlAutoSynced = "1";
+    onRlEvalCkptChange(false);
+  }
+}
+
+function onRlEvalCkptChange(userTriggered = true) {
+  onPathSelectChange("rl-eval-ckpt");
+  const ckptPath = getSelectedPath("rl-eval-ckpt");
+  if (!ckptPath) return;
+  const meta = (_availableRlCkpts || []).find((c) => c && c.path === ckptPath);
+  const bcSel = document.getElementById("rl-eval-bc-ckpt");
+  const dsSel = document.getElementById("rl-eval-dataset-dir");
+  if (meta) {
+    if (bcSel && meta.bc_ckpt && (userTriggered || !bcSel.value)) {
+      setSelectOrInsert("rl-eval-bc-ckpt", meta.bc_ckpt);
+    } else if (bcSel && !meta.bc_ckpt && userTriggered) {
+      delete bcSel.dataset.pinnedValue;
+      bcSel.value = "";
+      onPathSelectChange("rl-eval-bc-ckpt");
+    }
+    if (dsSel && meta.dataset_dir && (userTriggered || !dsSel.value)) {
+      setSelectOrInsert("rl-eval-dataset-dir", meta.dataset_dir);
+    } else if (dsSel && !meta.dataset_dir && userTriggered) {
+      delete dsSel.dataset.pinnedValue;
+      dsSel.value = "";
+      onPathSelectChange("rl-eval-dataset-dir");
+    }
+  }
+}
+
+function _syncRlEvalHistorySelect(evalVideoCkpts, allCkptObjs, loadedCkpt) {
+  const sel = document.getElementById("rl-eval-history-ckpt");
+  if (!sel) return;
+  const keyToEntry = new Map();
+  (allCkptObjs || []).forEach((c) => {
+    const p = typeof c === "string" ? c : c && c.path;
+    if (!p) return;
+    const key = _rlCkptDirKey(p);
+    if (!key || keyToEntry.has(key)) return;
+    const labelBase = typeof c === "object" && c.run_name && c.ckpt_name ? `${c.run_name}/${c.ckpt_name}` : p;
+    keyToEntry.set(key, { key, value: p, labelBase });
+  });
+  const vidSet = new Set((evalVideoCkpts || []).map((v) => String(v || "").trim()).filter(Boolean));
+  vidSet.forEach((dirName) => {
+    if (!keyToEntry.has(dirName)) {
+      keyToEntry.set(dirName, { key: dirName, value: dirName, labelBase: dirName });
+    }
+  });
+
+  const entries = Array.from(keyToEntry.values()).map((e) => ({
+    ...e,
+    hasVideo: vidSet.has(e.key),
+  }));
+  entries.sort((a, b) => {
+    if (a.hasVideo !== b.hasVideo) return a.hasVideo ? -1 : 1;
+    return a.key.localeCompare(b.key);
+  });
+
+  const options = entries.length > 0
+    ? entries.map((e) => ({
+        value: e.value,
+        key: e.key,
+        hasVideo: e.hasVideo,
+        label: e.hasVideo ? `${e.labelBase} [영상 있음]` : e.labelBase,
+      }))
+    : [{ value: "", key: "", hasVideo: false, label: "(RL 체크포인트 없음)" }];
+
+  const sig = JSON.stringify(options.map((o) => [o.value, o.label]));
+  if (sel.dataset.optionsSig === sig) return;
+  const prev = sel.value;
+  sel.dataset.optionsSig = sig;
+  sel.innerHTML = options
+    .map((o) => `<option value="${_escHtml(o.value)}">${_escHtml(o.label)}</option>`)
+    .join("");
+  const validValues = new Set(options.map((o) => o.value));
+  const loadedKey = _rlCkptDirKey(loadedCkpt);
+  const loadedMatch = loadedKey ? options.find((o) => o.key === loadedKey) : null;
+  const firstVideoMatch = options.find((o) => o.hasVideo);
+  if (prev && validValues.has(prev)) {
+    sel.value = prev;
+  } else if (loadedMatch) {
+    sel.value = loadedMatch.value;
+  } else if (firstVideoMatch) {
+    sel.value = firstVideoMatch.value;
+  } else {
+    sel.value = options[0].value;
+  }
+}
+
+function renderRlEvalHistory(re) {
+  if (!re) return;
+  const srEl = document.getElementById("rl-eval-sr");
+  if (srEl) srEl.textContent = `${Math.round((re.success_rate || 0) * 100)}%`;
+  const trEl = document.getElementById("rl-eval-trials");
+  if (trEl) trEl.textContent = `${re.num_successes || 0} / ${re.num_episodes || 0}`;
+  const dirEl = document.getElementById("rl-eval-history-dir");
+  if (dirEl) {
+    dirEl.textContent = re.history_dir ? `기준 폴더: ${re.history_dir}` : "체크포인트 미지정";
+  }
+  const vidEl = document.getElementById("rl-eval-last-video");
+  if (vidEl) {
+    vidEl.textContent = re.last_video_path ? `최근 저장 영상: ${re.last_video_path}` : "최근 저장 영상: 없음";
+  }
+  const bodyEl = document.getElementById("rl-eval-history-body");
+  if (bodyEl) {
+    bodyEl.innerHTML = (re.history || [])
+      .slice()
+      .reverse()
+      .map(
+        (item) =>
+          `<tr><td>${item.trial ?? "-"}</td><td>${_escHtml(item.ckpt || "-")}</td><td>${item.ddim_steps ?? "-"}</td>` +
+          `<td>${_escHtml(item.outcome || "-")}</td><td>${item.steps ?? "-"}</td>` +
+          `<td>${item.avg_infer_ms != null ? Number(item.avg_infer_ms).toFixed(1) : "-"}</td>` +
+          `<td>${item.avg_res_ms != null ? Number(item.avg_res_ms).toFixed(1) : "-"}</td>` +
+          `<td>${item.avg_chunk_ms != null ? Number(item.avg_chunk_ms).toFixed(1) : "-"}</td>` +
+          `<td>${_escHtml(item.video_path ? item.video_path.split("/").pop() : "-")}</td></tr>`
+      )
+      .join("");
+  }
+}
+
+async function refreshRlEvalHistory() {
+  const sel = document.getElementById("rl-eval-history-ckpt");
+  const ckptPath = (sel ? sel.value : "") || "";
+  const mySeq = ++_rlEvalHistSeq;
+  try {
+    const url = ckptPath
+      ? `/api/robot/rl_eval_history?ckpt_path=${encodeURIComponent(ckptPath)}`
+      : "/api/robot/rl_eval_history";
+    const resp = await fetch(url);
+    if (!resp.ok || mySeq < _lastAppliedRlHistSeq) return;
+    const res = await resp.json();
+    if (mySeq < _lastAppliedRlHistSeq || !res || res.ok === false) return;
+    _lastAppliedRlHistSeq = mySeq;
+    renderRlEvalHistory(res);
+  } catch (_) {
+    // ignore transient fetch errors
+  }
+}
+
+function onRlEvalHistoryCkptChange() {
+  refreshRlEvalHistory();
+}
+
+async function loadRlEval() {
+  const rlCkptPath = getSelectedPath("rl-eval-ckpt");
+  if (!rlCkptPath) {
+    setAlert("불러올 RL 체크포인트 경로를 선택하거나 입력하세요.", true);
+    return;
+  }
+  const ddimRaw = Number(document.getElementById("rl-eval-ddim").value);
+  const maxRaw = Number(document.getElementById("rl-eval-max-steps").value);
+  const res = await apiPost("/api/robot/rl_eval_load", {
+    rl_ckpt_path: rlCkptPath,
+    bc_ckpt_path: getSelectedPath("rl-eval-bc-ckpt") || undefined,
+    dataset_dir: getSelectedPath("rl-eval-dataset-dir") || undefined,
+    ddim_steps: ddimRaw > 0 ? ddimRaw : undefined,
+    max_steps: maxRaw > 0 ? maxRaw : undefined,
+    fp16: document.getElementById("rl-eval-fp16").checked,
+  });
+  if (res && res.ok) {
+    const hSel = document.getElementById("rl-eval-history-ckpt");
+    if (hSel) {
+      const targetKey = _rlCkptDirKey(rlCkptPath);
+      let opt = Array.from(hSel.options).find(
+        (o) => o.value === rlCkptPath || (targetKey && _rlCkptDirKey(o.value) === targetKey)
+      );
+      if (!opt) {
+        opt = document.createElement("option");
+        opt.value = rlCkptPath;
+        opt.textContent = targetKey || rlCkptPath;
+        hSel.appendChild(opt);
+      }
+      hSel.value = opt.value;
+    }
+    refreshRlEvalHistory();
+  }
+}
+
+function unloadRlEval() { apiPost("/api/robot/rl_eval_unload"); }
+
+function startRlEval() {
+  const maxRaw = Number(document.getElementById("rl-eval-max-steps").value);
+  const recEl = document.getElementById("rl-eval-record-video");
+  apiPost("/api/robot/rl_eval_start", {
+    max_steps: maxRaw > 0 ? maxRaw : undefined,
+    record_video: recEl ? recEl.checked : true,
+  });
+}
+
+function judgeRlEval(outcome) { apiPost("/api/robot/rl_eval_judge", { outcome }); }
+
 function connectActorToLearner() {
   apiPost("/api/robot/rl_connect_learner", {
     host: document.getElementById("rl-learner-host").value.trim() || undefined,
   });
 }
 
-function startRollout(kind) { apiPost("/api/robot/rl_start_episode", { rollout_kind: kind }); }
+function startRollout(kind) {
+  const body = { rollout_kind: kind };
+  if (kind === "eval") {
+    const recEl = document.getElementById("rl-mid-eval-record-video");
+    body.record_video = recEl ? recEl.checked : true;
+  }
+  apiPost("/api/robot/rl_start_episode", body);
+}
 function judgeEpisode(outcome) { apiPost("/api/robot/rl_judge", { outcome }); }
 
-function drawSuccessChart(history) {
+function _ckptStemKey(ckptPath) {
+  const raw = String(ckptPath || "").trim();
+  if (!raw) return "";
+  const base = raw.split(/[\\/]/).pop() || "";
+  const stem = base.replace(/\.[^.]+$/, "").trim();
+  return stem.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^[._]+|[._]+$/g, "");
+}
+
+function _resolveCheckpointBaseEval(lr, r) {
+  const summaries = (r && r.base_eval && r.base_eval.summaries_by_ckpt) || {};
+  const targetCkpt = (lr && lr.connected && (lr.bc_ckpt_name || lr.bc_ckpt))
+    ? (lr.bc_ckpt_name || lr.bc_ckpt)
+    : (getSelectedPath("rl-bc-ckpt") || (lr && (lr.bc_ckpt_name || lr.bc_ckpt)) || "");
+  const key = _ckptStemKey(targetCkpt);
+  if (!key) return null;
+  const rec = summaries[key];
+  if (rec && Number(rec.num_episodes || 0) > 0) return rec;
+  return null;
+}
+
+function drawSuccessChart(history, refBaselineSr = null, currentOnlineSteps = 0, evalRounds = []) {
+  const metaEl = document.getElementById("sr-chart-meta");
+  const curSteps = Number(currentOnlineSteps || 0);
+  const nEvalRounds = Array.isArray(evalRounds) ? evalRounds.length : 0;
+  if (metaEl) {
+    const evalTag = nEvalRounds > 0 ? ` · RL Eval ${nEvalRounds}라운드 (◆)` : "";
+    if (history && history.length > 0) {
+      const firstStep = Number(history[0].online_steps || 0);
+      const lastStep = Number(history[history.length - 1].online_steps || 0);
+      const shownSteps = Math.max(curSteps, lastStep);
+      metaEl.textContent =
+        `Online Steps: ${shownSteps.toLocaleString()} · ` +
+        `표시 구간: ${firstStep.toLocaleString()} → ${lastStep.toLocaleString()} steps (${history.length} eps)${evalTag}`;
+    } else {
+      metaEl.textContent = `Online Steps: ${curSteps.toLocaleString()}${evalTag}`;
+    }
+  }
+
   const canvas = document.getElementById("sr-chart");
   if (!canvas) return;
   const ctx = canvas.getContext("2d");
@@ -713,12 +1091,14 @@ function drawSuccessChart(history) {
   const H = canvas.height;
   ctx.clearRect(0, 0, W, H);
 
-  const padL = 36, padR = 12, padT = 14, padB = 22;
+  const padL = 36, padR = 12, padT = 14, padB = 34;
   const plotW = W - padL - padR;
   const plotH = H - padT - padB;
+  const yFor = (v) => padT + plotH * (1 - Math.max(0, Math.min(1, v)));
 
   ctx.strokeStyle = "#1e293b";
   ctx.lineWidth = 1;
+  ctx.textAlign = "left";
   [0, 0.25, 0.5, 0.75, 1.0].forEach((yVal) => {
     const y = padT + plotH * (1 - yVal);
     ctx.beginPath();
@@ -730,6 +1110,24 @@ function drawSuccessChart(history) {
     ctx.fillText(`${Math.round(yVal * 100)}%`, 4, y + 3);
   });
 
+  if (refBaselineSr != null && Number.isFinite(Number(refBaselineSr))) {
+    const refVal = Number(refBaselineSr);
+    const refY = yFor(refVal);
+    ctx.save();
+    ctx.strokeStyle = "#94a3b8";
+    ctx.lineWidth = 2;
+    ctx.setLineDash([4, 4]);
+    ctx.beginPath();
+    ctx.moveTo(padL, refY);
+    ctx.lineTo(W - padR, refY);
+    ctx.stroke();
+    ctx.fillStyle = "#cbd5e1";
+    ctx.font = "10px sans-serif";
+    const label = `Base ${Math.round(refVal * 100)}%`;
+    ctx.fillText(label, W - padR - 54, Math.max(padT + 10, refY - 4));
+    ctx.restore();
+  }
+
   if (!history || history.length === 0) {
     ctx.fillStyle = "#64748b";
     ctx.font = "12px sans-serif";
@@ -739,7 +1137,39 @@ function drawSuccessChart(history) {
 
   const n = history.length;
   const xFor = (i) => (n === 1 ? padL + plotW / 2 : padL + (i / (n - 1)) * plotW);
-  const yFor = (v) => padT + plotH * (1 - Math.max(0, Math.min(1, v)));
+
+  const axisY = padT + plotH;
+  const tickIndices = [];
+  if (n <= 5) {
+    for (let i = 0; i < n; i += 1) tickIndices.push(i);
+  } else {
+    for (let k = 0; k < 5; k += 1) {
+      const idx = Math.round((k * (n - 1)) / 4);
+      if (tickIndices[tickIndices.length - 1] !== idx) tickIndices.push(idx);
+    }
+  }
+  ctx.save();
+  ctx.strokeStyle = "#334155";
+  ctx.fillStyle = "#94a3b8";
+  ctx.font = "10px sans-serif";
+  ctx.lineWidth = 1;
+  tickIndices.forEach((idx, pos) => {
+    const x = xFor(idx);
+    const val = Number(history[idx].online_steps || 0);
+    const lbl = val >= 10000 ? `${(val / 1000).toFixed(1)}k` : val.toLocaleString();
+    ctx.beginPath();
+    ctx.moveTo(x, axisY);
+    ctx.lineTo(x, axisY + 4);
+    ctx.stroke();
+    if (n > 1 && pos === 0) ctx.textAlign = "left";
+    else if (n > 1 && pos === tickIndices.length - 1) ctx.textAlign = "right";
+    else ctx.textAlign = "center";
+    ctx.fillText(lbl, x, axisY + 14);
+  });
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#64748b";
+  ctx.fillText("Online Steps", padL + plotW / 2, H - 4);
+  ctx.restore();
 
   const drawLine = (key, color, dashed = false) => {
     ctx.save();
@@ -757,16 +1187,110 @@ function drawSuccessChart(history) {
     ctx.restore();
   };
 
-  drawLine("baseline_sr", "#94a3b8", true);
-  drawLine("moving_avg_20_sr", "#f59e0b", false);
+  if (refBaselineSr == null && history.some((ep) => Number(ep.baseline_sr || 0) > 0)) {
+    drawLine("baseline_sr", "#94a3b8", true);
+  }
   drawLine("moving_avg_sr", "#10b981", false);
 
-  history.forEach((ep, i) => {
-    ctx.fillStyle = ep.success ? "#34d399" : "#f87171";
+  const firstEvalIdx = history.findIndex((ep) => ep.mode === "eval");
+  if (firstEvalIdx >= 0) {
+    ctx.save();
+    ctx.strokeStyle = "#38bdf8";
+    ctx.lineWidth = 2;
+    ctx.setLineDash([5, 3]);
     ctx.beginPath();
-    ctx.arc(xFor(i), yFor(ep.success ? 1 : 0), 3, 0, Math.PI * 2);
-    ctx.fill();
+    for (let i = firstEvalIdx; i < history.length; i += 1) {
+      const x = xFor(i);
+      const y = yFor(Number(history[i].eval_sr || 0));
+      if (i === firstEvalIdx) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+    const lastEvVal = Number(history[history.length - 1].eval_sr || 0);
+    ctx.fillStyle = "#38bdf8";
+    ctx.font = "10px sans-serif";
+    ctx.textAlign = "right";
+    ctx.fillText(`Eval ${Math.round(lastEvVal * 100)}%`, W - padR, Math.max(padT + 10, yFor(lastEvVal) - 4));
+    ctx.restore();
+  }
+
+  history.forEach((ep, i) => {
+    const x = xFor(i);
+    const y = yFor(ep.success ? 1 : 0);
+    if (ep.mode === "eval") {
+      const rDia = 4.5;
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(x, y - rDia);
+      ctx.lineTo(x + rDia, y);
+      ctx.lineTo(x, y + rDia);
+      ctx.lineTo(x - rDia, y);
+      ctx.closePath();
+      ctx.fillStyle = ep.success ? "#38bdf8" : "#f87171";
+      ctx.fill();
+      ctx.strokeStyle = "#e0f2fe";
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.restore();
+    } else if (ep.mode === "base_eval") {
+      ctx.fillStyle = ep.success ? "#cbd5e1" : "#f87171";
+      ctx.fillRect(x - 3, y - 3, 6, 6);
+    } else {
+      ctx.fillStyle = ep.success ? "#34d399" : "#f87171";
+      ctx.beginPath();
+      ctx.arc(x, y, 3, 0, Math.PI * 2);
+      ctx.fill();
+    }
   });
+}
+
+function syncPoseGuideUi(pg, forceFields = false) {
+  if (!pg) return;
+  const angEl = document.getElementById("pose-guide-angle");
+  if (angEl && pg.angle_deg != null) {
+    angEl.textContent = Number(pg.angle_deg).toFixed(0);
+  }
+  const activeId = document.activeElement ? document.activeElement.id : "";
+  const shouldSet = (id) => forceFields || !_poseGuideInitialized || activeId !== id;
+
+  const enEl = document.getElementById("pg-enabled");
+  if (enEl && pg.enabled !== undefined && shouldSet("pg-enabled")) {
+    enEl.checked = Boolean(pg.enabled);
+  }
+  const cxEl = document.getElementById("pg-cx");
+  if (cxEl && pg.cx !== undefined && shouldSet("pg-cx")) cxEl.value = pg.cx;
+  const cyEl = document.getElementById("pg-cy");
+  if (cyEl && pg.cy !== undefined && shouldSet("pg-cy")) cyEl.value = pg.cy;
+  const lenEl = document.getElementById("pg-length");
+  if (lenEl && pg.length !== undefined && shouldSet("pg-length")) lenEl.value = pg.length;
+  const widEl = document.getElementById("pg-width");
+  if (widEl && pg.width !== undefined && shouldSet("pg-width")) widEl.value = pg.width;
+  _poseGuideInitialized = true;
+}
+
+async function updatePoseGuide() {
+  const enEl = document.getElementById("pg-enabled");
+  const cxEl = document.getElementById("pg-cx");
+  const cyEl = document.getElementById("pg-cy");
+  const lenEl = document.getElementById("pg-length");
+  const widEl = document.getElementById("pg-width");
+  const res = await apiPost("/api/robot/pose_guide_set", {
+    enabled: enEl ? Boolean(enEl.checked) : true,
+    cx: cxEl ? Number(cxEl.value) : 100,
+    cy: cyEl ? Number(cyEl.value) : 100,
+    length: lenEl ? Number(lenEl.value) : 20,
+    width: widEl ? Number(widEl.value) : 10,
+  });
+  if (res && res.ok && res.pose_guide) {
+    syncPoseGuideUi(res.pose_guide, true);
+  }
+}
+
+async function randomizePoseGuide() {
+  const res = await apiPost("/api/robot/pose_guide_randomize", {});
+  if (res && res.ok && res.pose_guide) {
+    syncPoseGuideUi(res.pose_guide, true);
+  }
 }
 
 async function pollState({ force = false } = {}) {
@@ -774,12 +1298,17 @@ async function pollState({ force = false } = {}) {
   _pollInFlight = true;
   const myPollSeq = ++_pollStateSeq;
   const histSeqBefore = _baseEvalHistSeq;
+  const rlHistSeqBefore = _rlEvalHistSeq;
   try {
     const histSel = document.getElementById("base-eval-history-ckpt");
     const selectedHistCkpt = (histSel ? histSel.value : "").trim();
-    const stateUrl = selectedHistCkpt
-      ? `/api/state?base_eval_ckpt=${encodeURIComponent(selectedHistCkpt)}`
-      : "/api/state";
+    const rlHistSel = document.getElementById("rl-eval-history-ckpt");
+    const selectedRlHistCkpt = (rlHistSel ? rlHistSel.value : "").trim();
+    const params = new URLSearchParams();
+    if (selectedHistCkpt) params.set("base_eval_ckpt", selectedHistCkpt);
+    if (selectedRlHistCkpt) params.set("rl_eval_ckpt", selectedRlHistCkpt);
+    const qsStr = params.toString();
+    const stateUrl = qsStr ? `/api/state?${qsStr}` : "/api/state";
     const resp = await fetch(stateUrl);
     if (!resp.ok) return;
     const data = await resp.json();
@@ -801,6 +1330,10 @@ async function pollState({ force = false } = {}) {
         const beMaxEl = document.getElementById("base-eval-max-steps");
         if (beMaxEl) beMaxEl.value = data.robot.base_eval.max_steps;
       }
+      if (data.robot && data.robot.rl_eval && data.robot.rl_eval.max_steps) {
+        const reMaxEl = document.getElementById("rl-eval-max-steps");
+        if (reMaxEl) reMaxEl.value = data.robot.rl_eval.max_steps;
+      }
       if (data.robot && data.robot.cameras_config) {
         const mc = data.robot.cameras_config.main || {};
         const wc = data.robot.cameras_config.wrist || {};
@@ -818,7 +1351,7 @@ async function pollState({ force = false } = {}) {
       sb.className = "pill pill-state " + (
         r.state === "ESTOP" ? "danger" :
         r.state === "AWAITING_JUDGMENT" || r.state === "RESETTING" ? "warn" :
-        r.state === "IDLE_READY" || r.state === "RL_RUNNING" || r.state === "BASE_EVAL_RUNNING" || r.state === "DEMO_RECORDING" ? "ok" : ""
+        r.state === "IDLE_READY" || r.state === "RL_RUNNING" || r.state === "BASE_EVAL_RUNNING" || r.state === "RL_EVAL_RUNNING" || r.state === "DEMO_RECORDING" ? "ok" : ""
       );
       document.getElementById("btn-clear-estop").classList.toggle("hidden", r.state !== "ESTOP");
 
@@ -849,6 +1382,7 @@ async function pollState({ force = false } = {}) {
 
       document.getElementById("main-cam-meta").textContent = mCam && mCam.frame_age_ms != null ? `${mCam.frame_age_ms}ms` : "-";
       document.getElementById("wrist-cam-meta").textContent = wCam && wCam.frame_age_ms != null ? `${wCam.frame_age_ms}ms` : "-";
+      if (r.pose_guide) syncPoseGuideUi(r.pose_guide);
       document.getElementById("vr-clutch-badge").textContent =
         r.health.teleop && r.health.teleop.clutch_engaged ? "VR Clutch: ENGAGED" : "VR Clutch: OFF";
 
@@ -857,8 +1391,17 @@ async function pollState({ force = false } = {}) {
         .map((v, i) => `<div class="joint-box"><span>${labels[i] || `D${i}`}</span><strong>${v.toFixed(1)}°</strong></div>`)
         .join("");
 
-      document.getElementById("mini-mode").textContent = r.rollout ? r.rollout.episode_mode : "-";
-      document.getElementById("mini-step").textContent = r.rollout ? `${r.rollout.step} / ${r.rollout.max_steps}` : "0 / 0";
+      let miniMode = r.rollout ? r.rollout.episode_mode : "-";
+      let miniStep = r.rollout ? `${r.rollout.step} / ${r.rollout.max_steps}` : "0 / 0";
+      if (r.state === "BASE_EVAL_RUNNING" && r.base_eval) {
+        miniMode = "base_eval";
+        miniStep = `${r.base_eval.step || 0} / ${r.base_eval.max_steps || 450}`;
+      } else if (r.state === "RL_EVAL_RUNNING" && r.rl_eval) {
+        miniMode = "rl_eval";
+        miniStep = `${r.rl_eval.step || 0} / ${r.rl_eval.max_steps || 450}`;
+      }
+      document.getElementById("mini-mode").textContent = miniMode;
+      document.getElementById("mini-step").textContent = miniStep;
       document.getElementById("mini-demos").textContent = r.demo ? r.demo.num_saved_episodes : 0;
       document.getElementById("mini-wseq").textContent = r.actor ? r.actor.weight_seq : 0;
 
@@ -989,6 +1532,18 @@ async function pollState({ force = false } = {}) {
       const allHistCkpts = loadedCkptPath ? [...mergedBeCkpts, loadedCkptPath] : mergedBeCkpts;
       _syncBaseEvalHistorySelect(evalVidCkpts, allHistCkpts, loadedCkptPath);
 
+      const avRlCkpts = c.artifacts.available_rl_ckpts || [];
+      const localRlCkpts = (r && r.rl_eval && r.rl_eval.available_local_ckpts) || [];
+      const rlVidCkpts = (r && r.rl_eval && r.rl_eval.available_eval_video_ckpts) || [];
+      const loadedRlCkptPath = (r && r.rl_eval && r.rl_eval.meta && r.rl_eval.meta.rl_ckpt_path) || "";
+      _syncRlEvalCkptSelect(avRlCkpts, localRlCkpts, def.rl_ckpt || "");
+      _syncAutoOptionalSelect("rl-eval-bc-ckpt", mergedBeCkpts, "자동 (체크포인트 메타데이터 우선)");
+      _syncAutoOptionalSelect("rl-eval-dataset-dir", avDs, "자동 (체크포인트 메타데이터 우선)");
+      const allRlHistObjs = loadedRlCkptPath
+        ? [..._availableRlCkpts, { path: loadedRlCkptPath }]
+        : _availableRlCkpts;
+      _syncRlEvalHistorySelect(rlVidCkpts, allRlHistObjs, loadedRlCkptPath);
+
       const laneSaveSel = document.getElementById("lane-save-dir");
       if (laneSaveSel && !laneSaveSel.dataset.pinnedValue && getSelectedPath("lane-dataset-dir")) {
         syncSavePathFromDataset("lane-dataset-dir", "lane-save-dir", "e2c");
@@ -1018,11 +1573,27 @@ async function pollState({ force = false } = {}) {
       const loadedCkptPath = (r && r.base_eval && r.base_eval.meta && r.base_eval.meta.ckpt_path) || "";
       const allHistCkpts = loadedCkptPath ? [...localBeCkpts, loadedCkptPath] : localBeCkpts;
       _syncBaseEvalHistorySelect(evalVidCkpts, allHistCkpts, loadedCkptPath);
+
+      const localRlCkpts = (r && r.rl_eval && r.rl_eval.available_local_ckpts) || [];
+      const rlVidCkpts = (r && r.rl_eval && r.rl_eval.available_eval_video_ckpts) || [];
+      const loadedRlCkptPath = (r && r.rl_eval && r.rl_eval.meta && r.rl_eval.meta.rl_ckpt_path) || "";
+      _syncRlEvalCkptSelect([], localRlCkpts, localRlCkpts[0] ? localRlCkpts[0].path : "");
+      _syncAutoOptionalSelect("rl-eval-bc-ckpt", localBeCkpts, "자동 (체크포인트 메타데이터 우선)");
+      const localDs = (r && r.demo && r.demo.available_datasets) || [];
+      _syncAutoOptionalSelect("rl-eval-dataset-dir", localDs, "자동 (체크포인트 메타데이터 우선)");
+      const allRlHistObjs = loadedRlCkptPath
+        ? [..._availableRlCkpts, { path: loadedRlCkptPath }]
+        : _availableRlCkpts;
+      _syncRlEvalHistorySelect(rlVidCkpts, allRlHistObjs, loadedRlCkptPath);
     }
 
     const syncedHistCkpt = (document.getElementById("base-eval-history-ckpt")?.value || "").trim();
     if (syncedHistCkpt && syncedHistCkpt !== selectedHistCkpt) {
       refreshBaseEvalHistory();
+    }
+    const syncedRlHistCkpt = (document.getElementById("rl-eval-history-ckpt")?.value || "").trim();
+    if (syncedRlHistCkpt && syncedRlHistCkpt !== selectedRlHistCkpt) {
+      refreshRlEvalHistory();
     }
 
     if (r && r.base_eval) {
@@ -1051,6 +1622,39 @@ async function pollState({ force = false } = {}) {
       }
     }
 
+    if (r && r.rl_eval) {
+      const re = r.rl_eval;
+      const metaEl = document.getElementById("rl-eval-loaded-meta");
+      if (metaEl) {
+        if (re.loaded && re.meta) {
+          const dlTags = [];
+          if (re.meta.rl_downloaded) dlTags.push("RL다운로드");
+          if (re.meta.bc_downloaded) dlTags.push("BC다운로드");
+          const stepInfo = re.meta.online_steps != null ? ` · online=${Number(re.meta.online_steps).toLocaleString()}` : "";
+          const srInfo = re.meta.best_ma_sr != null ? ` · best=${Math.round(Number(re.meta.best_ma_sr) * 100)}%` : "";
+          metaEl.textContent =
+            `로드 완료: ${re.meta.rl_ckpt_path}\n` +
+            `Base: ${re.meta.bc_ckpt_path} | DDIM=${re.meta.ddim_steps} · scale=${re.meta.action_scale}` +
+            `${stepInfo}${srInfo} · device=${re.meta.device}${re.meta.fp16 ? " (FP16)" : ""}` +
+            (dlTags.length ? ` · [${dlTags.join("+")}]` : " · [로컬]");
+        } else {
+          metaEl.textContent = "로드된 RL Policy 없음";
+        }
+      }
+      const reStepEl = document.getElementById("rl-eval-step");
+      if (reStepEl) reStepEl.textContent = `${re.step || 0} / ${re.max_steps || 450}`;
+      const reLatEl = document.getElementById("rl-eval-latency");
+      if (reLatEl) {
+        const avgT = re.avg_infer_ms != null ? re.avg_infer_ms.toFixed(1) : "-";
+        const avgR = re.avg_res_ms != null ? re.avg_res_ms.toFixed(1) : "-";
+        const chkS = re.avg_chunk_ms != null ? re.avg_chunk_ms.toFixed(1) : "-";
+        reLatEl.textContent = `${avgT} / ${avgR} / ${chkS} ms`;
+      }
+      if (rlHistSeqBefore === _rlEvalHistSeq && syncedRlHistCkpt === selectedRlHistCkpt) {
+        renderRlEvalHistory(re);
+      }
+    }
+
     const job = c.active_job || c.last_job;
     if (job) {
       document.getElementById("job-progress-text").textContent =
@@ -1070,10 +1674,68 @@ async function pollState({ force = false } = {}) {
       }
     }
 
+    const maWinEl = document.getElementById("rl-ma-window");
+    const maWindow = Number(lr.moving_avg_window || (maWinEl ? maWinEl.value : 50) || 50);
+    const maWLabelEl = document.getElementById("kpi-ma-w-label");
+    if (maWLabelEl) maWLabelEl.textContent = `이동평균 성공률 (MA-${maWindow})`;
     document.getElementById("kpi-ma-w").textContent = `${Math.round((lr.moving_avg_sr || 0) * 100)}%`;
-    document.getElementById("kpi-ma-20").textContent = `${Math.round((lr.moving_avg_20_sr || 0) * 100)}%`;
-    document.getElementById("kpi-base-sr").textContent = `${Math.round((lr.baseline_sr || 0) * 100)}%`;
-    document.getElementById("kpi-eval-sr").textContent = `${Math.round((lr.eval_sr || 0) * 100)}%`;
+
+    let refBaselineSr = null;
+    const ckptBaseEval = _resolveCheckpointBaseEval(lr, r);
+    const baseSrLabelEl = document.getElementById("kpi-base-sr-label");
+    const baseSrEl = document.getElementById("kpi-base-sr");
+    if (ckptBaseEval) {
+      refBaselineSr = Number(ckptBaseEval.success_rate || 0);
+      if (baseSrLabelEl) baseSrLabelEl.textContent = `Base Policy 기준 (${ckptBaseEval.ckpt_dir_name})`;
+      if (baseSrEl) {
+        baseSrEl.textContent = `${Math.round(refBaselineSr * 100)}% (${ckptBaseEval.num_successes}/${ckptBaseEval.num_episodes})`;
+        baseSrEl.title = `저장된 Base Policy Eval 기록: ${ckptBaseEval.history_dir || ""}`;
+      }
+    } else if (lr.connected && ((lr.base_eval_episodes || 0) > 0 || (lr.baseline_sr || 0) > 0)) {
+      refBaselineSr = Number(lr.baseline_sr || 0);
+      if (baseSrLabelEl) baseSrLabelEl.textContent = "Base Policy 기준 성공률";
+      if (baseSrEl) {
+        baseSrEl.textContent = `${Math.round(refBaselineSr * 100)}%`;
+        baseSrEl.title = "";
+      }
+    } else {
+      if (baseSrLabelEl) baseSrLabelEl.textContent = "Base Policy 기준 성공률";
+      if (baseSrEl) {
+        baseSrEl.textContent = "-";
+        baseSrEl.title = "Base Policy Eval 탭에서 체크포인트를 평가하면 자동 표시됩니다.";
+      }
+    }
+    const evalSrLabelEl = document.getElementById("kpi-eval-sr-label");
+    const evalSrEl = document.getElementById("kpi-eval-sr");
+    const evalEps = Number(lr.eval_episodes || 0);
+    const evalSucc = Number(lr.eval_successes || 0);
+    const evalRounds = Array.isArray(lr.eval_rounds) ? lr.eval_rounds : [];
+    const latestRound = lr.latest_eval_round || (evalRounds.length > 0 ? evalRounds[evalRounds.length - 1] : null);
+    if (evalEps > 0) {
+      if (latestRound) {
+        if (evalSrLabelEl) {
+          evalSrLabelEl.textContent = evalRounds.length > 1 ? `최근 RL Eval (R${latestRound.round_index})` : "RL Eval 성공률";
+        }
+        if (evalSrEl) {
+          evalSrEl.textContent =
+            `${Math.round((latestRound.success_rate || 0) * 100)}% (${latestRound.num_successes}/${latestRound.num_episodes})`;
+          evalSrEl.title =
+            `누적 RL Eval: ${Math.round((lr.eval_sr || 0) * 100)}% (${evalSucc}/${evalEps}) · 총 ${evalRounds.length}라운드`;
+        }
+      } else {
+        if (evalSrLabelEl) evalSrLabelEl.textContent = "RL Eval 성공률";
+        if (evalSrEl) {
+          evalSrEl.textContent = `${Math.round((lr.eval_sr || 0) * 100)}% (${evalSucc}/${evalEps})`;
+          evalSrEl.title = "";
+        }
+      }
+    } else {
+      if (evalSrLabelEl) evalSrLabelEl.textContent = "Eval 성공률";
+      if (evalSrEl) {
+        evalSrEl.textContent = "-";
+        evalSrEl.title = "RL Eval 시작 버튼으로 무노이즈 평가를 실행하면 표시됩니다.";
+      }
+    }
     document.getElementById("kpi-best-sr").textContent = `${Math.round((lr.best_ma_sr || 0) * 100)}%`;
     document.getElementById("kpi-steps").textContent = `${lr.online_steps || 0} / ${lr.grad_steps || 0}`;
     const lm = lr.latest_metrics || {};
@@ -1118,7 +1780,9 @@ async function pollState({ force = false } = {}) {
       const epMode = r && r.rollout && r.rollout.episode_mode ? String(r.rollout.episode_mode) : "";
       const actorSuffix = actorConnected
         ? (epMode && robotState && robotState !== "IDLE_READY"
-            ? `Actor 실행 (${epMode})`
+            ? (epMode === "eval"
+                ? "Actor Eval 실행 (무노이즈 · 버퍼 미반영)"
+                : `Actor 실행 (${epMode})`)
             : "Actor 연결됨")
         : "Actor 미연결";
 
@@ -1139,12 +1803,13 @@ async function pollState({ force = false } = {}) {
         const onlineSteps = Number(lr.online_steps || 0);
         const learningStarts = Math.max(0, Number(lr.learning_starts || 0));
         const warmupDone = Boolean(lr.warmup_done);
+        const isEeIk = lr.action_noise_space === "ee_ik";
 
         if (lState === "warmup_collect" || (!warmupDone && lState !== "critic_warmup" && onlineSteps < learningStarts)) {
           const pct = learningStarts > 0 ? Math.min(100, Math.round((onlineSteps / learningStarts) * 100)) : 0;
           phaseClass = "phase-warmup";
           title = "Phase 1 · Online Buffer Warmup";
-          detail = `${onlineSteps}/${learningStarts} steps (${pct}%) · mode=${lr.warmup_mode || "noisy_base"} · ${actorSuffix}`;
+          detail = `${onlineSteps}/${learningStarts} steps (${pct}%) · mode=${lr.warmup_mode || "noisy_base"}${isEeIk ? " · EE-IK" : ""} · ${actorSuffix}`;
         } else if (lState === "critic_warmup" || !warmupDone) {
           const prog = Number(lr.critic_warmup_progress || 0);
           const total = Math.max(0, Number(lr.critic_warmup_steps || 0));
@@ -1168,6 +1833,7 @@ async function pollState({ force = false } = {}) {
             const parts = [];
             if (actorLrWarmupSteps > 0) parts.push(`Actor LR ${lrPct}%`);
             if (progEnable) parts.push(`ε=${progEps.toFixed(2)}`);
+            if (isEeIk) parts.push("EE-IK");
             parts.push(stateText);
             parts.push(actorSuffix);
             detail = parts.join(" · ");
@@ -1176,6 +1842,7 @@ async function pollState({ force = false } = {}) {
             title = "Phase 4 · Residual RL (Full)";
             const parts = [`grad ${Number(lr.grad_steps || 0)}`, "Actor LR 100%"];
             if (progEnable) parts.push(`ε=${progEps.toFixed(2)}`);
+            if (isEeIk) parts.push("EE-IK");
             parts.push(stateText);
             parts.push(actorSuffix);
             detail = parts.join(" · ");
@@ -1234,13 +1901,13 @@ async function pollState({ force = false } = {}) {
     }
 
     const hist = lr.episode_history || [];
-    drawSuccessChart(hist);
+    drawSuccessChart(hist, refBaselineSr, Number(lr.online_steps || 0), evalRounds);
     document.getElementById("ep-history-body").innerHTML = hist
       .slice(-20)
       .reverse()
       .map(
         (ep) =>
-          `<tr><td>${ep.ep_index}</td><td>${ep.mode}</td><td>${ep.outcome}</td><td>${ep.steps}</td>` +
+          `<tr class="${ep.mode === "eval" ? "ep-row-eval" : ""}"><td>${ep.ep_index}</td><td>${ep.mode === "eval" ? "EVAL" : ep.mode}</td><td>${ep.outcome}</td><td>${ep.steps}</td>` +
           `<td>${Math.round((ep.moving_avg_sr || 0) * 100)}%</td><td>${ep.grad_steps}</td></tr>`
       )
       .join("");
@@ -2173,6 +2840,12 @@ document.addEventListener("keydown", (e) => {
     if (keyLower === "s") judgeBaseEval("success");
     else if (keyLower === "f") judgeBaseEval("failed");
     else if (keyLower === "x") judgeBaseEval("discarded");
+    return;
+  }
+  if (rlEvalIsActive()) {
+    if (keyLower === "s") judgeRlEval("success");
+    else if (keyLower === "f") judgeRlEval("failed");
+    else if (keyLower === "x") judgeRlEval("discarded");
     return;
   }
   if (keyLower === "s") judgeEpisode("success");

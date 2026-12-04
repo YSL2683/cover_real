@@ -13,13 +13,35 @@ from typing import Any
 from cover_real.config_loader import load_yaml_config
 from cover_real.data.hf_hub import download_dataset_from_hub, upload_dataset_to_hub, upload_online_buffer_to_hub
 from cover_real.lane import resolve_e2c_weights_dir
-from cover_real.rl.config import VALID_PROGRESSIVE_GRANULARITIES, VALID_WARMUP_MODES
+from cover_real.rl.config import VALID_ACTION_NOISE_SPACES, VALID_PROGRESSIVE_GRANULARITIES, VALID_WARMUP_MODES
 from cover_real.runtime.ipc import EpisodeClient
-from cover_real.runtime.learner_engine import allocate_run_work_dir, find_latest_run_work_dir, has_rl_run_artifacts
+from cover_real.runtime.learner_engine import (
+    allocate_run_work_dir,
+    compute_eval_rounds,
+    find_latest_run_work_dir,
+    has_rl_run_artifacts,
+)
 from cover_real.runtime.wandb_utils import resolve_wandb_settings
 
 _BC_LOG_RE = re.compile(r"\[BC\]\s+step=(\d+)/(\d+)\s+loss=([0-9eE.+\-]+)")
 _E2C_LOG_RE = re.compile(r"\[E2C\]\s+epoch=(\d+)/(\d+)\s+mode=(\w+)\s+mse=([0-9eE.+\-]+)")
+_AGENT_GRAD_RE = re.compile(r"^agent_grad_(\d+)\.pt$")
+
+
+def _sort_rl_ckpt_key(p: Path) -> tuple[int, int, str]:
+    name = p.name
+    if name == "best_actor.pt":
+        return (0, 0, name)
+    if name == "agent_latest.pt":
+        return (1, 0, name)
+    if name == "agent_final.pt":
+        return (2, 0, name)
+    if name == "best_agent.pt":
+        return (3, 0, name)
+    m = _AGENT_GRAD_RE.match(name)
+    if m:
+        return (4, -int(m.group(1)), name)
+    return (5, 0, name)
 
 
 class ComputeJobManager:
@@ -272,6 +294,7 @@ class ComputeJobManager:
 
         work_dirs: list[str] = []
         available_runs: list[dict[str, Any]] = []
+        available_rl_ckpts: list[dict[str, Any]] = []
         out_root = self.repo_root / "outputs"
         if out_root.exists():
             for child in sorted(out_root.iterdir()):
@@ -293,6 +316,37 @@ class ComputeJobManager:
                 elif not runs_dir.is_dir() and not (child / "eval_videos").is_dir():
                     work_dirs.append(self._rel_path(child))
 
+        for run_info in available_runs:
+            ckpt_dir = self.repo_root / run_info["path"] / "checkpoints"
+            if not ckpt_dir.is_dir():
+                continue
+            pts = sorted(
+                [
+                    pt
+                    for pt in ckpt_dir.iterdir()
+                    if pt.is_file() and pt.suffix == ".pt" and not pt.name.startswith(".") and ".tmp" not in pt.name
+                ],
+                key=_sort_rl_ckpt_key,
+            )
+            for pt in pts:
+                available_rl_ckpts.append(
+                    {
+                        "path": self._rel_path(pt),
+                        "ckpt_name": pt.name,
+                        "run_name": run_info["name"],
+                        "task_name": run_info["task_name"],
+                        "is_legacy": run_info["is_legacy"],
+                        "bc_ckpt": run_info["bc_ckpt"],
+                        "bc_ckpt_name": run_info["bc_ckpt_name"],
+                        "dataset_dir": run_info["dataset_dir"],
+                        "dataset_name": run_info["dataset_name"],
+                        "online_episodes": run_info["online_episodes"],
+                        "online_steps": run_info["online_steps"],
+                        "grad_steps": run_info["grad_steps"],
+                        "best_ma_sr": run_info["best_ma_sr"],
+                    }
+                )
+
         base_ckpt = self.checkpoints_dir / "base" / "bc_policy.pt"
         legacy_ckpt = self.checkpoints_dir / "bc_policy.pt"
         default_bc_ckpt = legacy_ckpt if (not base_ckpt.exists() and legacy_ckpt.exists()) else base_ckpt
@@ -305,6 +359,7 @@ class ComputeJobManager:
             "available_e2c_dirs": sorted(e2c_dirs),
             "available_work_dirs": work_dirs,
             "available_runs": available_runs,
+            "available_rl_ckpts": available_rl_ckpts,
             "defaults": {
                 "config_path": self._rel_path(self.config_path),
                 "dataset_dir": self._rel_path(self.dataset_dir),
@@ -313,6 +368,7 @@ class ComputeJobManager:
                 "bc_ckpt": self._rel_path(default_bc_ckpt),
                 "work_dir": self._rel_path(self.work_dir),
                 "runs_root": self._rel_path(self.work_dir / "runs"),
+                "rl_ckpt": available_rl_ckpts[0]["path"] if available_rl_ckpts else "",
             },
         }
 
@@ -666,10 +722,15 @@ class ComputeJobManager:
         warmup_mode: str = "noisy_base",
         warmup_pure_base_episodes: int = 3,
         noise_scale: float = 0.04,
+        action_noise_space: str | None = None,
+        ee_warmup_pos_noise_m: float | None = None,
+        ee_warmup_rot_noise_deg: float | None = None,
+        ee_rl_pos_noise_std_m: float | None = None,
+        ee_rl_rot_noise_std_deg: float | None = None,
         learning_starts: int = 3000,
         target_utd: float = 4.0,
         e2c_mode: str = "decoupled",
-        moving_avg_window: int = 10,
+        moving_avg_window: int = 50,
         progressive_exploration_enable: bool | None = None,
         progressive_exploration_start_steps: int | None = None,
         progressive_exploration_end_steps: int | None = None,
@@ -696,6 +757,8 @@ class ComputeJobManager:
                 "ok": False,
                 "error": f"Invalid progressive_exploration_granularity {progressive_exploration_granularity!r}",
             }
+        if action_noise_space is not None and action_noise_space not in VALID_ACTION_NOISE_SPACES:
+            return {"ok": False, "error": f"Invalid action_noise_space {action_noise_space!r}"}
         cfg_path = self._resolve_config_path(config_path)
         if not cfg_path.is_file():
             return {"ok": False, "error": f"Config file not found at {cfg_path}"}
@@ -831,6 +894,16 @@ class ComputeJobManager:
                 cmd.extend(["--progressive-end-steps", str(max(0, int(progressive_exploration_end_steps)))])
             if progressive_exploration_granularity is not None:
                 cmd.extend(["--progressive-granularity", str(progressive_exploration_granularity)])
+            if action_noise_space is not None:
+                cmd.extend(["--action-noise-space", str(action_noise_space)])
+            if ee_warmup_pos_noise_m is not None:
+                cmd.extend(["--ee-warmup-pos-noise-m", str(max(0.0, float(ee_warmup_pos_noise_m)))])
+            if ee_warmup_rot_noise_deg is not None:
+                cmd.extend(["--ee-warmup-rot-noise-deg", str(max(0.0, float(ee_warmup_rot_noise_deg)))])
+            if ee_rl_pos_noise_std_m is not None:
+                cmd.extend(["--ee-rl-pos-noise-std-m", str(max(0.0, float(ee_rl_pos_noise_std_m)))])
+            if ee_rl_rot_noise_std_deg is not None:
+                cmd.extend(["--ee-rl-rot-noise-std-deg", str(max(0.0, float(ee_rl_rot_noise_std_deg)))])
             proc = subprocess.Popen(
                 cmd,
                 cwd=str(self.repo_root),
@@ -870,6 +943,11 @@ class ComputeJobManager:
         warmup_mode: str | None = None,
         warmup_pure_base_episodes: int | None = None,
         random_action_noise_scale: float | None = None,
+        action_noise_space: str | None = None,
+        ee_warmup_pos_noise_m: float | None = None,
+        ee_warmup_rot_noise_deg: float | None = None,
+        ee_rl_pos_noise_std_m: float | None = None,
+        ee_rl_rot_noise_std_deg: float | None = None,
         progressive_exploration_enable: bool | None = None,
         progressive_exploration_start_steps: int | None = None,
         progressive_exploration_end_steps: int | None = None,
@@ -885,6 +963,11 @@ class ComputeJobManager:
                     "warmup_mode": warmup_mode,
                     "warmup_pure_base_episodes": warmup_pure_base_episodes,
                     "random_action_noise_scale": random_action_noise_scale,
+                    "action_noise_space": action_noise_space,
+                    "ee_warmup_pos_noise_m": ee_warmup_pos_noise_m,
+                    "ee_warmup_rot_noise_deg": ee_warmup_rot_noise_deg,
+                    "ee_rl_pos_noise_std_m": ee_rl_pos_noise_std_m,
+                    "ee_rl_rot_noise_std_deg": ee_rl_rot_noise_std_deg,
                     "progressive_exploration_enable": progressive_exploration_enable,
                     "progressive_exploration_start_steps": progressive_exploration_start_steps,
                     "progressive_exploration_end_steps": progressive_exploration_end_steps,
@@ -897,18 +980,24 @@ class ComputeJobManager:
         except Exception as e:
             return {"ok": False, "error": str(e)}
 
-    def _read_disk_history_tail(self, limit: int = 50) -> list[dict[str, Any]]:
+    def _read_disk_history(self) -> list[dict[str, Any]]:
         hist_path = self._active_work_dir / "metrics_history.jsonl"
         if not hist_path.exists():
             return []
-        lines = hist_path.read_text(encoding="utf-8").splitlines()[-limit:]
+        lines = hist_path.read_text(encoding="utf-8").splitlines()
         out: list[dict[str, Any]] = []
         for line in lines:
+            s = line.strip()
+            if not s:
+                continue
             try:
-                out.append(json.loads(line))
+                out.append(json.loads(s))
             except Exception:
                 pass
         return out
+
+    def _read_disk_history_tail(self, limit: int = 50) -> list[dict[str, Any]]:
+        return self._read_disk_history()[-limit:]
 
     def get_learner_telemetry(self, learner_host: str = "127.0.0.1") -> dict[str, Any]:
         client = self._get_zmq_client(host=learner_host, port=self._ipc_port)
@@ -923,16 +1012,35 @@ class ComputeJobManager:
             resp["work_dir"] = self._rel_path(Path(resp["work_dir"])) if resp.get("work_dir") else self._rel_path(self._active_work_dir)
             return resp
         except Exception as e:
-            hist = self._read_disk_history_tail(50)
-            last = hist[-1] if hist else {}
+            full_hist = self._read_disk_history()
+            hist = full_hist[-50:]
+            last = full_hist[-1] if full_hist else {}
+            eval_rounds = compute_eval_rounds(full_hist)
+            eval_eps = sum(1 for item in full_hist if item.get("mode") == "eval")
+            eval_succs = sum(1 for item in full_hist if item.get("mode") == "eval" and item.get("success"))
+            rmeta: dict[str, Any] = {}
+            meta_file = self._active_work_dir / "run_meta.json"
+            if meta_file.is_file():
+                try:
+                    loaded = json.loads(meta_file.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        rmeta = loaded
+                except Exception:
+                    pass
             return {
                 "ok": False,
                 "connected": False,
                 "process_running": proc_running,
                 "work_dir": self._rel_path(self._active_work_dir),
+                "bc_ckpt": rmeta.get("bc_ckpt"),
+                "bc_ckpt_name": rmeta.get("bc_ckpt_name"),
                 "error": str(e),
                 "logs": logs,
                 "episode_history": hist,
+                "eval_rounds": eval_rounds,
+                "latest_eval_round": eval_rounds[-1] if eval_rounds else None,
+                "eval_episodes": eval_eps,
+                "eval_successes": eval_succs,
                 "moving_avg_sr": last.get("moving_avg_sr", 0.0),
                 "moving_avg_20_sr": last.get("moving_avg_20_sr", 0.0),
                 "baseline_sr": last.get("baseline_sr", 0.0),

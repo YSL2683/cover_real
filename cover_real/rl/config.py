@@ -77,6 +77,7 @@ class QAgentConfig:
 
 VALID_WARMUP_MODES = ("hybrid", "noisy_base", "pure_base")
 VALID_PROGRESSIVE_GRANULARITIES = ("step", "episode")
+VALID_ACTION_NOISE_SPACES = ("joint", "ee_ik")
 
 
 def compute_progressive_epsilon(online_steps: int, start_steps: int, end_steps: int) -> float:
@@ -104,6 +105,14 @@ class RLAlgoConfig:
     warmup_mode: str = "noisy_base"  # "hybrid" (W1) | "noisy_base" (W2) | "pure_base" (W3)
     warmup_pure_base_episodes: int = 3
     random_action_noise_scale: float = 0.04
+    action_noise_space: str = "joint"  # "joint" | "ee_ik"
+    ee_warmup_pos_noise_m: float = 0.015
+    ee_warmup_rot_noise_deg: float = 5.0
+    ee_rl_pos_noise_std_m: float = 0.005
+    ee_rl_rot_noise_std_deg: float = 2.0
+    ee_noise_clip_sigma: float = 3.0
+    ee_ik_damping: float = 0.05
+    ee_ik_max_joint_delta_deg: float = 12.0
     stddev_max: float = 0.01
     stddev_min: float = 0.01
     stddev_step: int = 100_000
@@ -112,7 +121,7 @@ class RLAlgoConfig:
     progressive_exploration_start_steps: int = 3_000
     progressive_exploration_end_steps: int = 20_000
     progressive_exploration_granularity: str = "episode"  # "step" | "episode"
-    moving_avg_window: int = 10
+    moving_avg_window: int = 50
 
     reward_type: str = "reward_pbrs_no_mask_nstep_weighted_time"
     p_reward: float = 0.1
@@ -136,4 +145,8 @@ class RLAlgoConfig:
             raise ValueError(
                 f"progressive_exploration_granularity must be one of {VALID_PROGRESSIVE_GRANULARITIES}, "
                 f"got {self.progressive_exploration_granularity!r}"
+            )
+        if self.action_noise_space not in VALID_ACTION_NOISE_SPACES:
+            raise ValueError(
+                f"action_noise_space must be one of {VALID_ACTION_NOISE_SPACES}, got {self.action_noise_space!r}"
             )

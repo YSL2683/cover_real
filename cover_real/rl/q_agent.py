@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
 from typing import Any
 import torchvision.transforms.functional as TF
 import torch
@@ -9,9 +10,54 @@ from torch import nn
 from cover_real.constants import BASE_ACTION_KEY, RL_VIT_IMAGE_SIZE, STATE_KEY
 from cover_real.rl import utils
 from cover_real.rl.actor import Actor
-from cover_real.rl.config import QAgentConfig
+from cover_real.rl.config import ActorConfig, CriticConfig, CriticLossCfg, QAgentConfig, VitEncoderConfig
 from cover_real.rl.critic import Critic
 from cover_real.rl.min_vit import VitEncoder
+from cover_real.robots.kinematics import perturb_naction_ee_ik
+
+
+def _filter_dataclass_kwargs(cls: type, raw: dict[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {}
+    valid = {f.name for f in dataclasses.fields(cls)}
+    return {k: v for k, v in raw.items() if k in valid}
+
+
+def build_agent_cfg_from_dict(raw: dict[str, Any], *, device: str) -> QAgentConfig:
+    """Reconstruct a QAgentConfig safely from serialized checkpoint/metadata dicts."""
+    raw_d = dict(raw) if isinstance(raw, dict) else {}
+    vit_cfg = VitEncoderConfig(**_filter_dataclass_kwargs(VitEncoderConfig, raw_d.get("vit")))
+    critic_raw = dict(raw_d.get("critic") or {}) if isinstance(raw_d.get("critic"), dict) else {}
+    loss_cfg = CriticLossCfg(**_filter_dataclass_kwargs(CriticLossCfg, critic_raw.get("loss")))
+    critic_kwargs = _filter_dataclass_kwargs(CriticConfig, critic_raw)
+    critic_kwargs["loss"] = loss_cfg
+    critic_cfg = CriticConfig(**critic_kwargs)
+    actor_cfg = ActorConfig(**_filter_dataclass_kwargs(ActorConfig, raw_d.get("actor")))
+    agent_kwargs = _filter_dataclass_kwargs(QAgentConfig, raw_d)
+    agent_kwargs["device"] = str(device)
+    agent_kwargs["vit"] = vit_cfg
+    agent_kwargs["critic"] = critic_cfg
+    agent_kwargs["actor"] = actor_cfg
+    return QAgentConfig(**agent_kwargs)
+
+
+def extract_actor_state_from_checkpoint(ckpt: dict[str, Any]) -> dict[str, dict[str, torch.Tensor]]:
+    """Extract encoder and actor state_dicts from best_actor.pt or agent_*.pt checkpoints."""
+    if not isinstance(ckpt, dict):
+        raise ValueError(f"Expected checkpoint dict, got {type(ckpt).__name__}")
+    actor_state = ckpt.get("actor_state")
+    if isinstance(actor_state, dict):
+        encoders = actor_state.get("encoders")
+        actor = actor_state.get("actor")
+        if isinstance(encoders, dict) and len(encoders) > 0 and isinstance(actor, dict) and len(actor) > 0:
+            return {"encoders": dict(encoders), "actor": dict(actor)}
+    agent_sd = ckpt.get("agent")
+    if isinstance(agent_sd, dict):
+        encoders = {k[len("encoders.") :]: v for k, v in agent_sd.items() if k.startswith("encoders.")}
+        actor = {k[len("actor.") :]: v for k, v in agent_sd.items() if k.startswith("actor.")}
+        if len(encoders) > 0 and len(actor) > 0:
+            return {"encoders": encoders, "actor": actor}
+    raise ValueError("Checkpoint contains neither 'actor_state' nor valid 'agent' encoder/actor weights.")
 
 
 def _build_encoders(obs_shape: tuple[int, int, int], rl_cameras: list[str], cfg: QAgentConfig) -> nn.ModuleList:
@@ -155,7 +201,14 @@ class QAgent(nn.Module):
         dist = net(obs, stddev)
         return dist.mean if eval_mode else dist.sample(clip=clip)
 
-    def update(self, batch, stddev: float, update_actor: bool) -> dict[str, Any]:
+    def update(
+        self,
+        batch,
+        stddev: float,
+        update_actor: bool,
+        *,
+        ee_noise_ctx: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         obs = {k: v for k, v in batch["obs"].items()}
         next_obs = {k: v for k, v in batch["next", "obs"].items()}
         action = batch["action"]
@@ -165,18 +218,54 @@ class QAgent(nn.Module):
         obs["feat"] = _encode_cameras(self.encoders, self.rl_cameras, obs, aug=self.aug)
         with torch.no_grad():
             next_obs["feat"] = _encode_cameras(self.encoders, self.rl_cameras, next_obs, aug=self.aug)
-            next_res = self._act_internal(
-                next_obs,
-                eval_mode=not self.cfg.target_action_noise,
-                stddev=stddev,
-                clip=self.cfg.stddev_clip,
-                use_target=True,
+            use_ee_ik = (
+                self.cfg.target_action_noise
+                and stddev > 0.0
+                and ee_noise_ctx is not None
+                and ee_noise_ctx.get("action_noise_space") == "ee_ik"
+                and self.residual_actor
+                and action.shape[-1] >= 6
             )
-            next_act = (
-                torch.clamp(next_obs[BASE_ACTION_KEY] + next_res, -1.0, 1.0)
-                if self.residual_actor
-                else next_res
-            )
+            if use_ee_ik:
+                next_res = self._act_internal(
+                    next_obs,
+                    eval_mode=True,
+                    stddev=0.0,
+                    clip=None,
+                    use_target=True,
+                )
+                std_max = float(ee_noise_ctx.get("stddev_max", 0.0))
+                decay = (float(stddev) / std_max) if std_max > 0.0 else 1.0
+                next_act, _ = perturb_naction_ee_ik(
+                    base_naction=next_obs[BASE_ACTION_KEY],
+                    residual_naction=next_res,
+                    action_scaler=ee_noise_ctx["action_scaler"],
+                    kinematics=ee_noise_ctx["kinematics"],
+                    pos_noise_m=float(ee_noise_ctx.get("ee_rl_pos_noise_std_m", 0.005)) * decay,
+                    rot_noise_deg=float(ee_noise_ctx.get("ee_rl_rot_noise_std_deg", 2.0)) * decay,
+                    distribution="truncated_normal",
+                    clip_sigma=float(ee_noise_ctx.get("ee_noise_clip_sigma", 3.0)),
+                    mask_gripper=bool(
+                        ee_noise_ctx.get("mask_gripper_residual", self.cfg.actor.mask_gripper_residual)
+                    ),
+                    joint_limits_deg=ee_noise_ctx.get("joint_limits_deg"),
+                    damping=float(ee_noise_ctx.get("ee_ik_damping", 0.05)),
+                    max_joint_delta_deg=float(ee_noise_ctx.get("ee_ik_max_joint_delta_deg", 12.0)),
+                    max_iters=4,
+                )
+            else:
+                next_res = self._act_internal(
+                    next_obs,
+                    eval_mode=not self.cfg.target_action_noise,
+                    stddev=stddev,
+                    clip=self.cfg.stddev_clip,
+                    use_target=True,
+                )
+                next_act = (
+                    torch.clamp(next_obs[BASE_ACTION_KEY] + next_res, -1.0, 1.0)
+                    if self.residual_actor
+                    else next_res
+                )
             target_q_min = self.critic_target.q_value(next_obs["feat"], next_obs[STATE_KEY], next_act).squeeze(-1)
             target_q = (reward + discount * target_q_min).detach()
             if self.cfg.clip_q_target_to_reward_range:
