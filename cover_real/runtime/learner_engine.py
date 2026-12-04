@@ -384,6 +384,7 @@ class LearnerEngine:
         self.grad_steps = 0
         self.actor_updates = 0
         self.critic_warmed_up = algo_cfg.critic_warmup_steps <= 0
+        self.critic_warmup_progress: int = 0
         self._forced_warmup_done = False
         self.actor_is_running = False
         self.stddev_schedule = f"linear({algo_cfg.stddev_max},{algo_cfg.stddev_min},{algo_cfg.stddev_step})"
@@ -617,6 +618,9 @@ class LearnerEngine:
             self.grad_steps = int(ckpt.get("grad_steps", self.grad_steps))
             self.actor_updates = int(ckpt.get("actor_updates", self.actor_updates))
             self.critic_warmed_up = bool(ckpt.get("critic_warmed_up", self.critic_warmed_up))
+            self.critic_warmup_progress = (
+                max(0, int(self.algo_cfg.critic_warmup_steps)) if self.critic_warmed_up else 0
+            )
             self._forced_warmup_done = bool(ckpt.get("forced_warmup_done", self._forced_warmup_done))
             self.best_ma_sr = float(ckpt.get("best_ma_sr", self.best_ma_sr))
 
@@ -723,6 +727,8 @@ class LearnerEngine:
             "weight_publish_interval": int(self.algo_cfg.weight_publish_interval),
             "actor_updates": self.actor_updates,
             "critic_warmed_up": self.critic_warmed_up,
+            "critic_warmup_progress": int(self.critic_warmup_progress),
+            "actor_lr_warmup_steps": int(self.algo_cfg.actor_lr_warmup_steps),
             "forced_warmup_done": self._forced_warmup_done,
             "warmup_done": self.is_warmup_done,
             "warmup_mode": self.algo_cfg.warmup_mode,
@@ -997,14 +1003,17 @@ class LearnerEngine:
     def _run_critic_warmup(self) -> None:
         total = int(self.algo_cfg.critic_warmup_steps)
         if total <= 0:
+            self.critic_warmup_progress = max(0, total)
             self.critic_warmed_up = True
             return
+        self.critic_warmup_progress = 0
         log_every = max(1, min(500, total // 10))
         print(f"[Learner] Running critic warmup ({total} critic-only steps)...", flush=True)
         for step_idx in range(1, total + 1):
             batch = self._sample_mixed_batch()
             self.lane_shaper.shape_reward(batch, step=0)
             metrics = self.agent.update(batch, stddev=0.0, update_actor=False)
+            self.critic_warmup_progress = step_idx
             if step_idx == 1 or step_idx == total or step_idx % log_every == 0:
                 print(
                     f"[Learner] Critic warmup {step_idx}/{total} | "

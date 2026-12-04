@@ -850,6 +850,9 @@ def test_compute_manager_shared_config_and_dataset_derived_checkpoint_dirs(tmp_p
             "train-config-badge",
             "rl-config-badge",
             "rl-prog-enable",
+            "rl-phase-banner",
+            "rl-phase-title",
+            "rl-phase-detail",
             "base-eval-ckpt",
             "lane-wandb-project",
             "bc-wandb-project",
@@ -1207,7 +1210,13 @@ def test_web_gui_standalone_base_policy_eval_and_2pc_ckpt_download(tmp_path: Pat
         assert "refreshBaseEvalHistory" in js_src
         assert "scheduleNextPoll" in js_src
         assert "_lastAppliedPollSeq" in js_src
+        assert "updateRlPhaseBanner" in js_src
         assert "setInterval(pollState" not in js_src
+        _, css_bytes = _http_bytes(f"{rob_url}/static/styles.css")
+        css_src = css_bytes.decode("utf-8")
+        assert ".rl-phase-banner" in css_src
+        assert ".phase-critic" in css_src
+        assert ".phase-rl-ramp" in css_src
 
         # Simulated Web GUI restart: fresh RobotSessionManager recovers full disk history & success rate
         rm2 = RobotSessionManager(repo_root=rob_root, cfg=cfg, mock=True, device="cpu")

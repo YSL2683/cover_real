@@ -1089,13 +1089,107 @@ async function pollState({ force = false } = {}) {
       ? `DONE${epsStr}`
       : `${wp}% (${lr.warmup_mode || "-"}${epsStr})`;
 
-    const stateLabels = {
+    const RL_LEARNER_STATE_LABELS = {
       warmup_collect: "Warmup 수집 중 (Grad 정지)",
       critic_warmup: "Critic Warmup 실행 중",
       training: "비동기 학습 중",
       idle_utd_cap: "UTD 상한 도달 · 새 에피소드 대기",
       paused_during_ep: "에피소드 중 업데이트 일시정지",
     };
+    const RL_PHASE_CLASSES = [
+      "phase-idle",
+      "phase-init",
+      "phase-warmup",
+      "phase-critic",
+      "phase-rl-ramp",
+      "phase-rl-full",
+    ];
+
+    function updateRlPhaseBanner(lr, r) {
+      const bannerEl = document.getElementById("rl-phase-banner");
+      const titleEl = document.getElementById("rl-phase-title");
+      const detailEl = document.getElementById("rl-phase-detail");
+      if (!bannerEl || !titleEl || !detailEl) return;
+
+      const connected = Boolean(lr && lr.connected);
+      const processRunning = Boolean(lr && lr.process_running);
+      const actorConnected = Boolean(r && r.actor && r.actor.connected);
+      const robotState = r && r.state ? String(r.state) : "";
+      const epMode = r && r.rollout && r.rollout.episode_mode ? String(r.rollout.episode_mode) : "";
+      const actorSuffix = actorConnected
+        ? (epMode && robotState && robotState !== "IDLE_READY"
+            ? `Actor 실행 (${epMode})`
+            : "Actor 연결됨")
+        : "Actor 미연결";
+
+      let phaseClass = "phase-idle";
+      let title = "미연결 · Learner 대기";
+      let detail = actorConnected
+        ? `${actorSuffix} · Learner 응답 대기`
+        : "Learner를 시작하고 Actor를 연결하세요";
+
+      if (!connected) {
+        if (processRunning) {
+          phaseClass = "phase-init";
+          title = "Learner 초기화 중";
+          detail = `Offline Buffer / DINOv2 로딩 중 · ${actorSuffix}`;
+        }
+      } else {
+        const lState = lr.learner_state || "";
+        const onlineSteps = Number(lr.online_steps || 0);
+        const learningStarts = Math.max(0, Number(lr.learning_starts || 0));
+        const warmupDone = Boolean(lr.warmup_done);
+
+        if (lState === "warmup_collect" || (!warmupDone && lState !== "critic_warmup" && onlineSteps < learningStarts)) {
+          const pct = learningStarts > 0 ? Math.min(100, Math.round((onlineSteps / learningStarts) * 100)) : 0;
+          phaseClass = "phase-warmup";
+          title = "Phase 1 · Online Buffer Warmup";
+          detail = `${onlineSteps}/${learningStarts} steps (${pct}%) · mode=${lr.warmup_mode || "mixed"} · ${actorSuffix}`;
+        } else if (lState === "critic_warmup" || !warmupDone) {
+          const prog = Number(lr.critic_warmup_progress || 0);
+          const total = Math.max(0, Number(lr.critic_warmup_steps || 0));
+          const pct = total > 0 ? Math.min(100, Math.round((prog / total) * 100)) : 0;
+          phaseClass = "phase-critic";
+          title = "Phase 2 · Critic Warmup";
+          detail = `${prog}/${total} steps (${pct}%) · Actor 동결 · ${actorSuffix}`;
+        } else {
+          const actorUpdates = Number(lr.actor_updates || 0);
+          const actorLrWarmupSteps = Math.max(0, Number(lr.actor_lr_warmup_steps || 0));
+          const progEnable = Boolean(lr.progressive_exploration_enable);
+          const progEps = lr.progressive_epsilon != null ? Number(lr.progressive_epsilon) : 1.0;
+          const lrRamping = actorLrWarmupSteps > 0 && actorUpdates < actorLrWarmupSteps;
+          const epsRamping = progEnable && progEps < 1.0;
+          const stateText = RL_LEARNER_STATE_LABELS[lState] || lState || "연결됨";
+
+          if (lrRamping || epsRamping) {
+            const lrPct = actorLrWarmupSteps > 0 ? Math.min(100, Math.round((actorUpdates / actorLrWarmupSteps) * 100)) : 100;
+            phaseClass = "phase-rl-ramp";
+            title = "Phase 3 · Residual RL (점진 개방)";
+            const parts = [];
+            if (actorLrWarmupSteps > 0) parts.push(`Actor LR ${lrPct}%`);
+            if (progEnable) parts.push(`ε=${progEps.toFixed(2)}`);
+            parts.push(stateText);
+            parts.push(actorSuffix);
+            detail = parts.join(" · ");
+          } else {
+            phaseClass = "phase-rl-full";
+            title = "Phase 4 · Residual RL (Full)";
+            const parts = [`grad ${Number(lr.grad_steps || 0)}`, "Actor LR 100%"];
+            if (progEnable) parts.push(`ε=${progEps.toFixed(2)}`);
+            parts.push(stateText);
+            parts.push(actorSuffix);
+            detail = parts.join(" · ");
+          }
+        }
+      }
+
+      bannerEl.classList.remove(...RL_PHASE_CLASSES);
+      bannerEl.classList.add(phaseClass);
+      titleEl.textContent = title;
+      detailEl.textContent = detail;
+    }
+
+    const stateLabels = RL_LEARNER_STATE_LABELS;
     const lrBadgeEl = document.getElementById("rl-learner-state-badge");
     const utdBarEl = document.getElementById("rl-utd-bar");
     const utdTextEl = document.getElementById("rl-utd-text");
@@ -1112,6 +1206,7 @@ async function pollState({ force = false } = {}) {
         ? (stateLabels[lr.learner_state] || lr.learner_state || "연결됨")
         : "Learner 미연결";
     }
+    updateRlPhaseBanner(lr, r);
     if (utdBarEl) utdBarEl.style.width = `${utdPct}%`;
     if (utdTextEl) {
       const pubInt = lr.weight_publish_interval || 50;

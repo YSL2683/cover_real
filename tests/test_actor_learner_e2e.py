@@ -385,6 +385,9 @@ def test_warmup_modes_w2_w3_and_force_finish_rpc(tmp_path):
         # Force finish with empty buffer must cleanly fail (without crashing)
         res_err = learner.force_finish_warmup()
         assert res_err["ok"] is False
+        st_before = learner.get_status_dict()
+        assert st_before["critic_warmup_progress"] == 0
+        assert st_before["actor_lr_warmup_steps"] == algo_cfg.actor_lr_warmup_steps
 
         # W3 (pure_base): episode mode is warmup_pure
         r3 = actor.run_episode(key_poll=_ScriptedKeys(2, "s").poll, max_steps=10, move_to_init=False)
@@ -406,6 +409,9 @@ def test_warmup_modes_w2_w3_and_force_finish_rpc(tmp_path):
         resp2 = rpc_client.request({"type": "set_warmup", "force_finish_warmup": True})
         assert resp2["warmup_done"] is True
         assert learner.is_warmup_done is True
+        st_after = learner.get_status_dict()
+        assert st_after["critic_warmup_progress"] == algo_cfg.critic_warmup_steps
+        assert st_after["actor_lr_warmup_steps"] == algo_cfg.actor_lr_warmup_steps
 
         actor.sync_weights()
         assert actor.warmup_done is True
