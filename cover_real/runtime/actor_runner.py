@@ -17,6 +17,7 @@ from cover_real.rl.config import (
     VALID_PROGRESSIVE_GRANULARITIES,
     QAgentConfig,
     RLAlgoConfig,
+    compute_ee_noise_magnitudes,
     compute_progressive_epsilon,
 )
 from cover_real.rl.normalization import ActionScaler, StateStandardizer
@@ -71,10 +72,9 @@ class ActorRunner:
         self.warmup_pure_base_episodes: int = int(self.algo_cfg.warmup_pure_base_episodes)
         self.random_action_noise_scale: float = float(self.algo_cfg.random_action_noise_scale)
         self.action_noise_space: str = str(self.algo_cfg.action_noise_space)
-        self.ee_warmup_pos_noise_m: float = float(self.algo_cfg.ee_warmup_pos_noise_m)
-        self.ee_warmup_rot_noise_deg: float = float(self.algo_cfg.ee_warmup_rot_noise_deg)
-        self.ee_rl_pos_noise_std_m: float = float(self.algo_cfg.ee_rl_pos_noise_std_m)
-        self.ee_rl_rot_noise_std_deg: float = float(self.algo_cfg.ee_rl_rot_noise_std_deg)
+        self.ee_pos_scale_m: float = float(self.algo_cfg.ee_pos_scale_m)
+        self.ee_rot_scale_deg: float = float(self.algo_cfg.ee_rot_scale_deg)
+        self.ee_noise_include_rotation: bool = bool(self.algo_cfg.ee_noise_include_rotation)
         self.ee_noise_clip_sigma: float = float(self.algo_cfg.ee_noise_clip_sigma)
         self.ee_ik_damping: float = float(self.algo_cfg.ee_ik_damping)
         self.ee_ik_max_joint_delta_deg: float = float(self.algo_cfg.ee_ik_max_joint_delta_deg)
@@ -191,10 +191,11 @@ class ActorRunner:
         space = payload.get("action_noise_space", self.action_noise_space)
         if space in VALID_ACTION_NOISE_SPACES:
             self.action_noise_space = str(space)
-        self.ee_warmup_pos_noise_m = float(payload.get("ee_warmup_pos_noise_m", self.ee_warmup_pos_noise_m))
-        self.ee_warmup_rot_noise_deg = float(payload.get("ee_warmup_rot_noise_deg", self.ee_warmup_rot_noise_deg))
-        self.ee_rl_pos_noise_std_m = float(payload.get("ee_rl_pos_noise_std_m", self.ee_rl_pos_noise_std_m))
-        self.ee_rl_rot_noise_std_deg = float(payload.get("ee_rl_rot_noise_std_deg", self.ee_rl_rot_noise_std_deg))
+        self.ee_pos_scale_m = float(payload.get("ee_pos_scale_m", self.ee_pos_scale_m))
+        self.ee_rot_scale_deg = float(payload.get("ee_rot_scale_deg", self.ee_rot_scale_deg))
+        self.ee_noise_include_rotation = bool(
+            payload.get("ee_noise_include_rotation", self.ee_noise_include_rotation)
+        )
         self.ee_noise_clip_sigma = float(payload.get("ee_noise_clip_sigma", self.ee_noise_clip_sigma))
         self.ee_ik_damping = float(payload.get("ee_ik_damping", self.ee_ik_damping))
         self.ee_ik_max_joint_delta_deg = float(
@@ -295,13 +296,19 @@ class ActorRunner:
             return self.infer_agent.act(obs, eval_mode=True, stddev=0.0, cpu=True)
         if episode_mode == "warmup_noisy":
             if self.action_noise_space == "ee_ik" and self.action_dim >= 6:
+                w_pos_m, w_rot_deg = compute_ee_noise_magnitudes(
+                    self.random_action_noise_scale,
+                    pos_scale_m=self.ee_pos_scale_m,
+                    rot_scale_deg=self.ee_rot_scale_deg,
+                    include_rotation=self.ee_noise_include_rotation,
+                )
                 _, act = perturb_naction_ee_ik(
                     base_naction=obs[BASE_ACTION_KEY],
                     residual_naction=torch.zeros(self.action_dim, dtype=torch.float32),
                     action_scaler=self.env.action_scaler,
                     kinematics=self._get_kinematics(),
-                    pos_noise_m=self.ee_warmup_pos_noise_m,
-                    rot_noise_deg=self.ee_warmup_rot_noise_deg,
+                    pos_noise_m=w_pos_m,
+                    rot_noise_deg=w_rot_deg,
                     distribution="uniform",
                     mask_gripper=self.mask_gripper_residual,
                     joint_limits_deg=self._get_joint_limits_deg(),
@@ -332,14 +339,19 @@ class ActorRunner:
                 mu_res = mu_res * factor
             if stddev <= 0.0:
                 return mu_res
-            decay = (float(stddev) / self.stddev_max) if self.stddev_max > 0.0 else 1.0
+            rl_pos_m, rl_rot_deg = compute_ee_noise_magnitudes(
+                float(stddev),
+                pos_scale_m=self.ee_pos_scale_m,
+                rot_scale_deg=self.ee_rot_scale_deg,
+                include_rotation=self.ee_noise_include_rotation,
+            )
             _, act = perturb_naction_ee_ik(
                 base_naction=obs[BASE_ACTION_KEY],
                 residual_naction=mu_res,
                 action_scaler=self.env.action_scaler,
                 kinematics=self._get_kinematics(),
-                pos_noise_m=self.ee_rl_pos_noise_std_m * decay,
-                rot_noise_deg=self.ee_rl_rot_noise_std_deg * decay,
+                pos_noise_m=rl_pos_m,
+                rot_noise_deg=rl_rot_deg,
                 distribution="truncated_normal",
                 clip_sigma=self.ee_noise_clip_sigma,
                 mask_gripper=self.mask_gripper_residual,

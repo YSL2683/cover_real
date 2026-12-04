@@ -99,10 +99,9 @@ algo:
   warmup_pure_base_episodes: 2
   random_action_noise_scale: 0.04
   action_noise_space: joint        # "joint" | "ee_ik"
-  ee_warmup_pos_noise_m: 0.015
-  ee_warmup_rot_noise_deg: 5.0
-  ee_rl_pos_noise_std_m: 0.005
-  ee_rl_rot_noise_std_deg: 2.0
+  ee_pos_scale_m: 0.05
+  ee_rot_scale_deg: 28.6479
+  ee_noise_include_rotation: true
   ee_noise_clip_sigma: 3.0
   ee_ik_damping: 0.05
   ee_ik_max_joint_delta_deg: 12.0

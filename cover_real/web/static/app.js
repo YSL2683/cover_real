@@ -369,10 +369,35 @@ function onRlDatasetChange() {
   updateNewRunPreview();
 }
 
+let eeNoiseScales = { posM: 0.05, rotDeg: 28.6479 };
+
+function updateEeNoisePreview() {
+  const el = document.getElementById("rl-ee-preview");
+  if (!el) return;
+  const warm = Math.max(0, Number(document.getElementById("rl-noise-scale")?.value || 0));
+  const std = Math.max(0, Number(document.getElementById("rl-stddev")?.value || 0));
+  const incRot = Boolean(document.getElementById("rl-ee-include-rot")?.checked);
+  const fmt = (s) => {
+    const pos = (s * eeNoiseScales.posM * 1000).toFixed(1);
+    const rot = incRot ? `${(s * eeNoiseScales.rotDeg).toFixed(2)}°` : "없음";
+    return `위치 ${pos} mm / 회전 ${rot}`;
+  };
+  el.textContent = `Warmup(균등 ±): ${fmt(warm)} | RL/TD3(가우시안 σ): ${fmt(std)}`;
+}
+
+function applyCoverEeNoisePreset() {
+  const w = document.getElementById("rl-noise-scale");
+  const s = document.getElementById("rl-stddev");
+  if (w) w.value = 0.2;
+  if (s) s.value = 0.05;
+  updateEeNoisePreview();
+}
+
 function onNoiseSpaceChange() {
   const spaceEl = document.getElementById("rl-noise-space");
   const isEe = Boolean(spaceEl && spaceEl.value === "ee_ik");
   document.querySelectorAll(".ee-noise-field").forEach((el) => el.classList.toggle("hidden", !isEe));
+  updateEeNoisePreview();
 }
 
 function applyConfigFieldsToForm(cfgObj) {
@@ -383,14 +408,12 @@ function applyConfigFieldsToForm(cfgObj) {
   if (algo.random_action_noise_scale !== undefined) document.getElementById("rl-noise-scale").value = algo.random_action_noise_scale;
   const nsEl = document.getElementById("rl-noise-space");
   if (nsEl && algo.action_noise_space) nsEl.value = algo.action_noise_space;
-  const eeWpEl = document.getElementById("rl-ee-warmup-pos");
-  if (eeWpEl && algo.ee_warmup_pos_noise_m !== undefined) eeWpEl.value = algo.ee_warmup_pos_noise_m;
-  const eeWrEl = document.getElementById("rl-ee-warmup-rot");
-  if (eeWrEl && algo.ee_warmup_rot_noise_deg !== undefined) eeWrEl.value = algo.ee_warmup_rot_noise_deg;
-  const eeRpEl = document.getElementById("rl-ee-rl-pos");
-  if (eeRpEl && algo.ee_rl_pos_noise_std_m !== undefined) eeRpEl.value = algo.ee_rl_pos_noise_std_m;
-  const eeRrEl = document.getElementById("rl-ee-rl-rot");
-  if (eeRrEl && algo.ee_rl_rot_noise_std_deg !== undefined) eeRrEl.value = algo.ee_rl_rot_noise_std_deg;
+  const stdEl = document.getElementById("rl-stddev");
+  if (stdEl && algo.stddev_max !== undefined) stdEl.value = algo.stddev_max;
+  const incRotEl = document.getElementById("rl-ee-include-rot");
+  if (incRotEl && algo.ee_noise_include_rotation !== undefined) incRotEl.checked = Boolean(algo.ee_noise_include_rotation);
+  if (algo.ee_pos_scale_m !== undefined) eeNoiseScales.posM = Number(algo.ee_pos_scale_m);
+  if (algo.ee_rot_scale_deg !== undefined) eeNoiseScales.rotDeg = Number(algo.ee_rot_scale_deg);
   onNoiseSpaceChange();
   if (algo.learning_starts !== undefined) document.getElementById("rl-learning-starts").value = algo.learning_starts;
   if (algo.target_utd !== undefined) document.getElementById("rl-utd").value = algo.target_utd;
@@ -514,10 +537,8 @@ async function startLearner() {
     warmup_pure_base_episodes: Number(document.getElementById("rl-pure-eps").value),
     random_action_noise_scale: Number(document.getElementById("rl-noise-scale").value),
     action_noise_space: document.getElementById("rl-noise-space")?.value || "joint",
-    ee_warmup_pos_noise_m: Number(document.getElementById("rl-ee-warmup-pos")?.value || 0.015),
-    ee_warmup_rot_noise_deg: Number(document.getElementById("rl-ee-warmup-rot")?.value || 5.0),
-    ee_rl_pos_noise_std_m: Number(document.getElementById("rl-ee-rl-pos")?.value || 0.005),
-    ee_rl_rot_noise_std_deg: Number(document.getElementById("rl-ee-rl-rot")?.value || 2.0),
+    stddev: Number(document.getElementById("rl-stddev")?.value || 0.01),
+    ee_noise_include_rotation: Boolean(document.getElementById("rl-ee-include-rot")?.checked),
     learning_starts: Number(document.getElementById("rl-learning-starts").value),
     target_utd: Number(document.getElementById("rl-utd").value),
     e2c_mode: document.getElementById("rl-e2c-mode").value,
@@ -544,10 +565,8 @@ function applyLiveWarmup(forceFinish) {
     warmup_pure_base_episodes: Number(document.getElementById("rl-pure-eps").value),
     random_action_noise_scale: Number(document.getElementById("rl-noise-scale").value),
     action_noise_space: document.getElementById("rl-noise-space")?.value || "joint",
-    ee_warmup_pos_noise_m: Number(document.getElementById("rl-ee-warmup-pos")?.value || 0.015),
-    ee_warmup_rot_noise_deg: Number(document.getElementById("rl-ee-warmup-rot")?.value || 5.0),
-    ee_rl_pos_noise_std_m: Number(document.getElementById("rl-ee-rl-pos")?.value || 0.005),
-    ee_rl_rot_noise_std_deg: Number(document.getElementById("rl-ee-rl-rot")?.value || 2.0),
+    stddev: Number(document.getElementById("rl-stddev")?.value || 0.01),
+    ee_noise_include_rotation: Boolean(document.getElementById("rl-ee-include-rot")?.checked),
     progressive_exploration_enable: document.getElementById("rl-prog-enable").value === "true",
     progressive_exploration_start_steps: Number(document.getElementById("rl-prog-start").value),
     progressive_exploration_end_steps: Number(document.getElementById("rl-prog-end").value),

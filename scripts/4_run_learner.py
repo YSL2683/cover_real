@@ -129,10 +129,18 @@ def main():
     parser.add_argument("--warmup-pure-base-episodes", type=int, default=None)
     parser.add_argument("--noise-scale", type=float, default=None)
     parser.add_argument("--action-noise-space", type=str, default=None, choices=list(VALID_ACTION_NOISE_SPACES))
-    parser.add_argument("--ee-warmup-pos-noise-m", type=float, default=None)
-    parser.add_argument("--ee-warmup-rot-noise-deg", type=float, default=None)
-    parser.add_argument("--ee-rl-pos-noise-std-m", type=float, default=None)
-    parser.add_argument("--ee-rl-rot-noise-std-deg", type=float, default=None)
+    parser.add_argument(
+        "--stddev",
+        type=float,
+        default=None,
+        help="Constant RL exploration / TD3 smoothing stddev (sets stddev_max=stddev_min).",
+    )
+    parser.add_argument(
+        "--ee-noise-include-rotation",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Include 3D rotation in ee_ik noise (default from config).",
+    )
     parser.add_argument("--learning-starts", type=int, default=None)
     parser.add_argument(
         "--progressive-exploration",
@@ -200,14 +208,11 @@ def main():
         algo_cfg.random_action_noise_scale = args.noise_scale
     if args.action_noise_space is not None:
         algo_cfg.action_noise_space = str(args.action_noise_space)
-    if args.ee_warmup_pos_noise_m is not None:
-        algo_cfg.ee_warmup_pos_noise_m = max(0.0, float(args.ee_warmup_pos_noise_m))
-    if args.ee_warmup_rot_noise_deg is not None:
-        algo_cfg.ee_warmup_rot_noise_deg = max(0.0, float(args.ee_warmup_rot_noise_deg))
-    if args.ee_rl_pos_noise_std_m is not None:
-        algo_cfg.ee_rl_pos_noise_std_m = max(0.0, float(args.ee_rl_pos_noise_std_m))
-    if args.ee_rl_rot_noise_std_deg is not None:
-        algo_cfg.ee_rl_rot_noise_std_deg = max(0.0, float(args.ee_rl_rot_noise_std_deg))
+    if args.stddev is not None:
+        algo_cfg.stddev_max = max(0.0, float(args.stddev))
+        algo_cfg.stddev_min = algo_cfg.stddev_max
+    if args.ee_noise_include_rotation is not None:
+        algo_cfg.ee_noise_include_rotation = bool(args.ee_noise_include_rotation)
     if args.learning_starts is not None:
         algo_cfg.learning_starts = args.learning_starts
     if args.progressive_exploration is not None:
@@ -290,10 +295,12 @@ def main():
             "work_dir": str(work_dir),
             "warmup_mode": algo_cfg.warmup_mode,
             "action_noise_space": algo_cfg.action_noise_space,
-            "ee_warmup_pos_noise_m": algo_cfg.ee_warmup_pos_noise_m,
-            "ee_warmup_rot_noise_deg": algo_cfg.ee_warmup_rot_noise_deg,
-            "ee_rl_pos_noise_std_m": algo_cfg.ee_rl_pos_noise_std_m,
-            "ee_rl_rot_noise_std_deg": algo_cfg.ee_rl_rot_noise_std_deg,
+            "random_action_noise_scale": algo_cfg.random_action_noise_scale,
+            "stddev_max": algo_cfg.stddev_max,
+            "stddev_min": algo_cfg.stddev_min,
+            "ee_pos_scale_m": algo_cfg.ee_pos_scale_m,
+            "ee_rot_scale_deg": algo_cfg.ee_rot_scale_deg,
+            "ee_noise_include_rotation": algo_cfg.ee_noise_include_rotation,
             "progressive_exploration_enable": algo_cfg.progressive_exploration_enable,
             "progressive_exploration_start_steps": algo_cfg.progressive_exploration_start_steps,
             "progressive_exploration_end_steps": algo_cfg.progressive_exploration_end_steps,

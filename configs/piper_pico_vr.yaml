@@ -125,10 +125,9 @@ algo:
   warmup_pure_base_episodes: 3
   random_action_noise_scale: 0.04
   action_noise_space: joint        # "joint" | "ee_ik" (apply noise in 6D EE space via URDF DLS IK)
-  ee_warmup_pos_noise_m: 0.015     # Uniform +/- position noise (m) during warmup_noisy
-  ee_warmup_rot_noise_deg: 5.0     # Uniform +/- orientation noise (deg) during warmup_noisy
-  ee_rl_pos_noise_std_m: 0.005     # Gaussian std position noise (m) for RL explore & TD3 smoothing
-  ee_rl_rot_noise_std_deg: 2.0     # Gaussian std orientation noise (deg) for RL explore & TD3 smoothing
+  ee_pos_scale_m: 0.05             # Unified ~/cover OSC_POSE scale: noise_scale/stddev * 0.05 m
+  ee_rot_scale_deg: 28.6479        # Unified ~/cover OSC_POSE scale: noise_scale/stddev * 0.5 rad
+  ee_noise_include_rotation: true  # Whether EE noise includes 3D rotation (pos-only when false)
   ee_noise_clip_sigma: 3.0
   ee_ik_damping: 0.05
   ee_ik_max_joint_delta_deg: 12.0

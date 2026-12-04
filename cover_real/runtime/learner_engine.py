@@ -757,10 +757,9 @@ class LearnerEngine:
     def _noise_meta_dict(self) -> dict[str, Any]:
         return {
             "action_noise_space": self.algo_cfg.action_noise_space,
-            "ee_warmup_pos_noise_m": float(self.algo_cfg.ee_warmup_pos_noise_m),
-            "ee_warmup_rot_noise_deg": float(self.algo_cfg.ee_warmup_rot_noise_deg),
-            "ee_rl_pos_noise_std_m": float(self.algo_cfg.ee_rl_pos_noise_std_m),
-            "ee_rl_rot_noise_std_deg": float(self.algo_cfg.ee_rl_rot_noise_std_deg),
+            "ee_pos_scale_m": float(self.algo_cfg.ee_pos_scale_m),
+            "ee_rot_scale_deg": float(self.algo_cfg.ee_rot_scale_deg),
+            "ee_noise_include_rotation": bool(self.algo_cfg.ee_noise_include_rotation),
             "ee_noise_clip_sigma": float(self.algo_cfg.ee_noise_clip_sigma),
             "ee_ik_damping": float(self.algo_cfg.ee_ik_damping),
             "ee_ik_max_joint_delta_deg": float(self.algo_cfg.ee_ik_max_joint_delta_deg),
@@ -935,14 +934,15 @@ class LearnerEngine:
             if space not in VALID_ACTION_NOISE_SPACES:
                 return {"ok": False, "error": f"Invalid action_noise_space {space!r}; expected {VALID_ACTION_NOISE_SPACES}"}
             self.algo_cfg.action_noise_space = space
-        if "ee_warmup_pos_noise_m" in req and req["ee_warmup_pos_noise_m"] is not None:
-            self.algo_cfg.ee_warmup_pos_noise_m = max(0.0, float(req["ee_warmup_pos_noise_m"]))
-        if "ee_warmup_rot_noise_deg" in req and req["ee_warmup_rot_noise_deg"] is not None:
-            self.algo_cfg.ee_warmup_rot_noise_deg = max(0.0, float(req["ee_warmup_rot_noise_deg"]))
-        if "ee_rl_pos_noise_std_m" in req and req["ee_rl_pos_noise_std_m"] is not None:
-            self.algo_cfg.ee_rl_pos_noise_std_m = max(0.0, float(req["ee_rl_pos_noise_std_m"]))
-        if "ee_rl_rot_noise_std_deg" in req and req["ee_rl_rot_noise_std_deg"] is not None:
-            self.algo_cfg.ee_rl_rot_noise_std_deg = max(0.0, float(req["ee_rl_rot_noise_std_deg"]))
+        if "stddev" in req and req["stddev"] is not None:
+            std_val = max(0.0, float(req["stddev"]))
+            self.algo_cfg.stddev_max = std_val
+            self.algo_cfg.stddev_min = std_val
+            self.stddev_schedule = (
+                f"linear({self.algo_cfg.stddev_max},{self.algo_cfg.stddev_min},{self.algo_cfg.stddev_step})"
+            )
+        if "ee_noise_include_rotation" in req and req["ee_noise_include_rotation"] is not None:
+            self.algo_cfg.ee_noise_include_rotation = bool(req["ee_noise_include_rotation"])
         if "ee_noise_clip_sigma" in req and req["ee_noise_clip_sigma"] is not None:
             self.algo_cfg.ee_noise_clip_sigma = max(0.0, float(req["ee_noise_clip_sigma"]))
         if "ee_ik_damping" in req and req["ee_ik_damping"] is not None:

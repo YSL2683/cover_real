@@ -10,7 +10,14 @@ from torch import nn
 from cover_real.constants import BASE_ACTION_KEY, RL_VIT_IMAGE_SIZE, STATE_KEY
 from cover_real.rl import utils
 from cover_real.rl.actor import Actor
-from cover_real.rl.config import ActorConfig, CriticConfig, CriticLossCfg, QAgentConfig, VitEncoderConfig
+from cover_real.rl.config import (
+    ActorConfig,
+    CriticConfig,
+    CriticLossCfg,
+    QAgentConfig,
+    VitEncoderConfig,
+    compute_ee_noise_magnitudes,
+)
 from cover_real.rl.critic import Critic
 from cover_real.rl.min_vit import VitEncoder
 from cover_real.robots.kinematics import perturb_naction_ee_ik
@@ -234,15 +241,19 @@ class QAgent(nn.Module):
                     clip=None,
                     use_target=True,
                 )
-                std_max = float(ee_noise_ctx.get("stddev_max", 0.0))
-                decay = (float(stddev) / std_max) if std_max > 0.0 else 1.0
+                t_pos_m, t_rot_deg = compute_ee_noise_magnitudes(
+                    float(stddev),
+                    pos_scale_m=float(ee_noise_ctx.get("ee_pos_scale_m", 0.05)),
+                    rot_scale_deg=float(ee_noise_ctx.get("ee_rot_scale_deg", 28.6479)),
+                    include_rotation=bool(ee_noise_ctx.get("ee_noise_include_rotation", True)),
+                )
                 next_act, _ = perturb_naction_ee_ik(
                     base_naction=next_obs[BASE_ACTION_KEY],
                     residual_naction=next_res,
                     action_scaler=ee_noise_ctx["action_scaler"],
                     kinematics=ee_noise_ctx["kinematics"],
-                    pos_noise_m=float(ee_noise_ctx.get("ee_rl_pos_noise_std_m", 0.005)) * decay,
-                    rot_noise_deg=float(ee_noise_ctx.get("ee_rl_rot_noise_std_deg", 2.0)) * decay,
+                    pos_noise_m=t_pos_m,
+                    rot_noise_deg=t_rot_deg,
                     distribution="truncated_normal",
                     clip_sigma=float(ee_noise_ctx.get("ee_noise_clip_sigma", 3.0)),
                     mask_gripper=bool(

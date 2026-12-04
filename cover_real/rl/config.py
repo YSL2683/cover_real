@@ -106,10 +106,11 @@ class RLAlgoConfig:
     warmup_pure_base_episodes: int = 3
     random_action_noise_scale: float = 0.04
     action_noise_space: str = "joint"  # "joint" | "ee_ik"
-    ee_warmup_pos_noise_m: float = 0.015
-    ee_warmup_rot_noise_deg: float = 5.0
-    ee_rl_pos_noise_std_m: float = 0.005
-    ee_rl_rot_noise_std_deg: float = 2.0
+    # Unified ~/cover OSC_POSE EE scales (1.0 == 0.05 m translation, 0.5 rad == 28.6479 deg rotation)
+    # Warmup noise uses random_action_noise_scale * scale; RL explore & TD3 smoothing use stddev * scale.
+    ee_pos_scale_m: float = 0.05
+    ee_rot_scale_deg: float = 28.6479
+    ee_noise_include_rotation: bool = True
     ee_noise_clip_sigma: float = 3.0
     ee_ik_damping: float = 0.05
     ee_ik_max_joint_delta_deg: float = 12.0
@@ -150,3 +151,20 @@ class RLAlgoConfig:
             raise ValueError(
                 f"action_noise_space must be one of {VALID_ACTION_NOISE_SPACES}, got {self.action_noise_space!r}"
             )
+        if self.ee_pos_scale_m < 0.0 or self.ee_rot_scale_deg < 0.0:
+            raise ValueError("ee_pos_scale_m and ee_rot_scale_deg must be non-negative")
+        self.ee_noise_include_rotation = bool(self.ee_noise_include_rotation)
+
+
+def compute_ee_noise_magnitudes(
+    scale: float,
+    *,
+    pos_scale_m: float = 0.05,
+    rot_scale_deg: float = 28.6479,
+    include_rotation: bool = True,
+) -> tuple[float, float]:
+    """Convert dimensionless noise scale (warmup noise_scale or RL stddev) to (pos_m, rot_deg)."""
+    s = max(0.0, float(scale))
+    pos_m = s * max(0.0, float(pos_scale_m))
+    rot_deg = s * max(0.0, float(rot_scale_deg)) if include_rotation else 0.0
+    return pos_m, rot_deg

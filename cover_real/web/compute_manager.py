@@ -723,10 +723,8 @@ class ComputeJobManager:
         warmup_pure_base_episodes: int = 3,
         noise_scale: float = 0.04,
         action_noise_space: str | None = None,
-        ee_warmup_pos_noise_m: float | None = None,
-        ee_warmup_rot_noise_deg: float | None = None,
-        ee_rl_pos_noise_std_m: float | None = None,
-        ee_rl_rot_noise_std_deg: float | None = None,
+        stddev: float | None = None,
+        ee_noise_include_rotation: bool | None = None,
         learning_starts: int = 3000,
         target_utd: float = 4.0,
         e2c_mode: str = "decoupled",
@@ -896,14 +894,10 @@ class ComputeJobManager:
                 cmd.extend(["--progressive-granularity", str(progressive_exploration_granularity)])
             if action_noise_space is not None:
                 cmd.extend(["--action-noise-space", str(action_noise_space)])
-            if ee_warmup_pos_noise_m is not None:
-                cmd.extend(["--ee-warmup-pos-noise-m", str(max(0.0, float(ee_warmup_pos_noise_m)))])
-            if ee_warmup_rot_noise_deg is not None:
-                cmd.extend(["--ee-warmup-rot-noise-deg", str(max(0.0, float(ee_warmup_rot_noise_deg)))])
-            if ee_rl_pos_noise_std_m is not None:
-                cmd.extend(["--ee-rl-pos-noise-std-m", str(max(0.0, float(ee_rl_pos_noise_std_m)))])
-            if ee_rl_rot_noise_std_deg is not None:
-                cmd.extend(["--ee-rl-rot-noise-std-deg", str(max(0.0, float(ee_rl_rot_noise_std_deg)))])
+            if stddev is not None:
+                cmd.extend(["--stddev", str(max(0.0, float(stddev)))])
+            if ee_noise_include_rotation is not None:
+                cmd.append("--ee-noise-include-rotation" if ee_noise_include_rotation else "--no-ee-noise-include-rotation")
             proc = subprocess.Popen(
                 cmd,
                 cwd=str(self.repo_root),
@@ -944,10 +938,8 @@ class ComputeJobManager:
         warmup_pure_base_episodes: int | None = None,
         random_action_noise_scale: float | None = None,
         action_noise_space: str | None = None,
-        ee_warmup_pos_noise_m: float | None = None,
-        ee_warmup_rot_noise_deg: float | None = None,
-        ee_rl_pos_noise_std_m: float | None = None,
-        ee_rl_rot_noise_std_deg: float | None = None,
+        stddev: float | None = None,
+        ee_noise_include_rotation: bool | None = None,
         progressive_exploration_enable: bool | None = None,
         progressive_exploration_start_steps: int | None = None,
         progressive_exploration_end_steps: int | None = None,
@@ -964,10 +956,8 @@ class ComputeJobManager:
                     "warmup_pure_base_episodes": warmup_pure_base_episodes,
                     "random_action_noise_scale": random_action_noise_scale,
                     "action_noise_space": action_noise_space,
-                    "ee_warmup_pos_noise_m": ee_warmup_pos_noise_m,
-                    "ee_warmup_rot_noise_deg": ee_warmup_rot_noise_deg,
-                    "ee_rl_pos_noise_std_m": ee_rl_pos_noise_std_m,
-                    "ee_rl_rot_noise_std_deg": ee_rl_rot_noise_std_deg,
+                    "stddev": stddev,
+                    "ee_noise_include_rotation": ee_noise_include_rotation,
                     "progressive_exploration_enable": progressive_exploration_enable,
                     "progressive_exploration_start_steps": progressive_exploration_start_steps,
                     "progressive_exploration_end_steps": progressive_exploration_end_steps,

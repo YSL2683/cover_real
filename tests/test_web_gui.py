@@ -1347,10 +1347,8 @@ def test_compute_manager_run_isolation_resume_guard_and_web_markers(tmp_path: Pa
             run_mode="new",
             run_label="cw10k grip",
             action_noise_space="ee_ik",
-            ee_warmup_pos_noise_m=0.02,
-            ee_warmup_rot_noise_deg=4.5,
-            ee_rl_pos_noise_std_m=0.006,
-            ee_rl_rot_noise_std_deg=2.5,
+            stddev=0.05,
+            ee_noise_include_rotation=False,
             dataset_dir="data/piper_pick_and_place",
             bc_ckpt="checkpoints/piper_pick_and_place/base/bc_policy.pt",
         )
@@ -1362,7 +1360,9 @@ def test_compute_manager_run_isolation_resume_guard_and_web_markers(tmp_path: Pa
         assert "--resume" not in cmd_new
         assert "--action-noise-space" in cmd_new
         assert cmd_new[cmd_new.index("--action-noise-space") + 1] == "ee_ik"
-        assert cmd_new[cmd_new.index("--ee-warmup-pos-noise-m") + 1] == "0.02"
+        assert cmd_new[cmd_new.index("--stddev") + 1] == "0.05"
+        assert "--no-ee-noise-include-rotation" in cmd_new
+        assert "--ee-warmup-pos-noise-m" not in cmd_new
         assert cmd_new[cmd_new.index("--wandb-name") + 1].endswith("_cw10k_grip")
 
         # 2) New run refuses silent overwrite of non-empty directory
@@ -1531,13 +1531,17 @@ def test_web_gui_ma50_default_no_ma20_and_checkpoint_base_eval_baseline(tmp_path
         assert "kpi-base-sr-label" in html
         assert "sr-chart-meta" in html
         assert 'id="rl-noise-space"' in html
-        assert 'id="rl-ee-warmup-pos"' in html
+        assert 'id="rl-stddev"' in html
+        assert 'id="rl-ee-include-rot"' in html
+        assert 'id="rl-ee-preview"' in html
+        assert 'id="rl-ee-warmup-pos"' not in html
 
         _, js_b = _http_bytes(f"{base}/static/app.js")
         js = js_b.decode("utf-8")
         assert "_resolveCheckpointBaseEval" in js
         assert "Online Steps" in js
         assert "onNoiseSpaceChange" in js
+        assert "applyCoverEeNoisePreset" in js
         assert "moving_avg_20_sr" not in js
     finally:
         gui.shutdown()

@@ -799,12 +799,9 @@ def test_ee_ik_action_noise_syncs_and_perturbs_in_cartesian_space(tmp_path):
         learning_starts=4,
         critic_warmup_steps=1,
         action_noise_space="joint",
-        ee_warmup_pos_noise_m=0.015,
-        ee_warmup_rot_noise_deg=4.0,
-        ee_rl_pos_noise_std_m=0.006,
-        ee_rl_rot_noise_std_deg=2.0,
-        stddev_max=0.02,
-        stddev_min=0.02,
+        random_action_noise_scale=0.2,
+        stddev_max=0.05,
+        stddev_min=0.05,
     )
     server = EpisodeServer(host="127.0.0.1", port=0, broadcast_port=0)
     learner = LearnerEngine(
@@ -838,15 +835,20 @@ def test_ee_ik_action_noise_syncs_and_perturbs_in_cartesian_space(tmp_path):
             {
                 "type": "set_warmup",
                 "action_noise_space": "ee_ik",
-                "ee_warmup_pos_noise_m": 0.012,
-                "ee_warmup_rot_noise_deg": 3.0,
+                "random_action_noise_scale": 0.2,
+                "stddev": 0.04,
+                "ee_noise_include_rotation": False,
             }
         )
         assert resp["action_noise_space"] == "ee_ik"
-        assert resp["ee_warmup_pos_noise_m"] == 0.012
+        assert learner.algo_cfg.stddev_max == 0.04 and learner.algo_cfg.stddev_min == 0.04
+        assert learner.algo_cfg.ee_noise_include_rotation is False
         actor.sync_weights()
         assert actor.action_noise_space == "ee_ik"
-        assert actor.ee_warmup_pos_noise_m == 0.012
+        assert actor.random_action_noise_scale == 0.2
+        assert actor.ee_noise_include_rotation is False
+        assert actor.ee_pos_scale_m == 0.05
+        assert actor.ee_rot_scale_deg == pytest.approx(28.6479)
 
         # Verify invalid space is cleanly rejected
         with pytest.raises(RuntimeError, match="Invalid action_noise_space"):
@@ -862,6 +864,26 @@ def test_ee_ik_action_noise_syncs_and_perturbs_in_cartesian_space(tmp_path):
         p_nom, _, _ = kin.forward_kinematics_and_jacobian(nom_deg)
         p_noisy, _, _ = kin.forward_kinematics_and_jacobian(noisy_deg)
         assert 0.0 < float(np.linalg.norm(p_noisy - p_nom)) < 0.04
+
+        # Rotation toggle: position-only noise must keep EE orientation nearly unchanged,
+        # whereas include_rotation=True perturbs orientation (warmup scale 0.2 -> up to +/-5.7 deg per axis).
+        def _rot_angle_deg(res: torch.Tensor) -> float:
+            nd = actor.env.action_scaler.unscale(obs["observation.base_action"] + res).numpy()
+            _, r_n, _ = kin.forward_kinematics_and_jacobian(nd)
+            _, r_0, _ = kin.forward_kinematics_and_jacobian(nom_deg)
+            cos = (np.trace(np.asarray(r_0).T @ np.asarray(r_n)) - 1.0) / 2.0
+            return float(np.degrees(np.arccos(np.clip(cos, -1.0, 1.0))))
+
+        pos_only_angles = [
+            _rot_angle_deg(actor._select_residual_action(obs, episode_mode="warmup_noisy")) for _ in range(5)
+        ]
+        actor.ee_noise_include_rotation = True
+        with_rot_angles = [
+            _rot_angle_deg(actor._select_residual_action(obs, episode_mode="warmup_noisy")) for _ in range(5)
+        ]
+        assert max(with_rot_angles) > 2.0 * max(pos_only_angles) or max(pos_only_angles) < 0.5
+        assert max(with_rot_angles) > 0.5
+        actor.ee_noise_include_rotation = False
 
         res_eval1 = actor._select_residual_action(obs, episode_mode="eval")
         res_eval2 = actor._select_residual_action(obs, episode_mode="eval")

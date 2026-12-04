@@ -717,26 +717,8 @@ class WebGuiServer:
                             warmup_pure_base_episodes=int(data.get("warmup_pure_base_episodes", 3)),
                             noise_scale=float(data.get("random_action_noise_scale", 0.04)),
                             action_noise_space=data.get("action_noise_space"),
-                            ee_warmup_pos_noise_m=(
-                                float(data["ee_warmup_pos_noise_m"])
-                                if data.get("ee_warmup_pos_noise_m") is not None
-                                else None
-                            ),
-                            ee_warmup_rot_noise_deg=(
-                                float(data["ee_warmup_rot_noise_deg"])
-                                if data.get("ee_warmup_rot_noise_deg") is not None
-                                else None
-                            ),
-                            ee_rl_pos_noise_std_m=(
-                                float(data["ee_rl_pos_noise_std_m"])
-                                if data.get("ee_rl_pos_noise_std_m") is not None
-                                else None
-                            ),
-                            ee_rl_rot_noise_std_deg=(
-                                float(data["ee_rl_rot_noise_std_deg"])
-                                if data.get("ee_rl_rot_noise_std_deg") is not None
-                                else None
-                            ),
+                            stddev=(float(data["stddev"]) if data.get("stddev") is not None else None),
+                            ee_noise_include_rotation=data.get("ee_noise_include_rotation"),
                             learning_starts=int(data.get("learning_starts", 3000)),
                             target_utd=float(data.get("target_utd", 4.0)),
                             e2c_mode=data.get("e2c_mode", "decoupled"),
@@ -771,10 +753,8 @@ class WebGuiServer:
                             warmup_pure_base_episodes=data.get("warmup_pure_base_episodes"),
                             random_action_noise_scale=data.get("random_action_noise_scale"),
                             action_noise_space=data.get("action_noise_space"),
-                            ee_warmup_pos_noise_m=data.get("ee_warmup_pos_noise_m"),
-                            ee_warmup_rot_noise_deg=data.get("ee_warmup_rot_noise_deg"),
-                            ee_rl_pos_noise_std_m=data.get("ee_rl_pos_noise_std_m"),
-                            ee_rl_rot_noise_std_deg=data.get("ee_rl_rot_noise_std_deg"),
+                            stddev=(float(data["stddev"]) if data.get("stddev") is not None else None),
+                            ee_noise_include_rotation=data.get("ee_noise_include_rotation"),
                             progressive_exploration_enable=data.get("progressive_exploration_enable"),
                             progressive_exploration_start_steps=data.get("progressive_exploration_start_steps"),
                             progressive_exploration_end_steps=data.get("progressive_exploration_end_steps"),
