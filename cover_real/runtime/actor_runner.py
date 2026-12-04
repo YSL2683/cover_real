@@ -75,6 +75,8 @@ class ActorRunner:
         self.moving_avg_sr: float = 0.0
         self.best_ma_sr: float = 0.0
         self.stddev_schedule = f"linear({self.algo_cfg.stddev_max},{self.algo_cfg.stddev_min},{self.algo_cfg.stddev_step})"
+        self.mask_gripper_residual: bool = bool(self.agent_cfg.actor.mask_gripper_residual)
+        self.infer_agent.actor.set_mask_gripper_residual(self.mask_gripper_residual)
         self._active_ep: dict[str, Any] | None = None
 
     @classmethod
@@ -185,6 +187,9 @@ class ActorRunner:
         std_sched = payload.get("stddev_schedule")
         if std_sched:
             self.stddev_schedule = str(std_sched)
+        if "mask_gripper_residual" in payload and payload["mask_gripper_residual"] is not None:
+            self.mask_gripper_residual = bool(payload["mask_gripper_residual"])
+            self.infer_agent.actor.set_mask_gripper_residual(self.mask_gripper_residual)
         self.moving_avg_sr = float(payload.get("moving_avg_sr", self.moving_avg_sr))
         self.best_ma_sr = float(payload.get("best_ma_sr", self.best_ma_sr))
 
@@ -248,7 +253,10 @@ class ActorRunner:
         if episode_mode == "eval":
             return self.infer_agent.act(obs, eval_mode=True, stddev=0.0, cpu=True)
         if episode_mode == "warmup_noisy":
-            return (torch.rand(self.action_dim) * 2.0 - 1.0) * self.random_action_noise_scale
+            act = (torch.rand(self.action_dim) * 2.0 - 1.0) * self.random_action_noise_scale
+            if self.mask_gripper_residual and self.action_dim > 0:
+                act[-1] = 0.0
+            return act
 
         if self.progressive_exploration_enable:
             if self.progressive_exploration_granularity == "episode":

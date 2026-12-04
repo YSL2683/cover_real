@@ -306,7 +306,7 @@
         <!-- Learner Control -->
         <div class="card">
           <h3>8–9, 12. Server PC Learner &amp; Online Buffer Warmup</h3>
-          <p class="muted" style="margin:0 0 8px;">적용 Config: <code id="rl-config-badge">-</code> (Tab 3 상단에서 변경)</p>
+          <p class="muted" style="margin:0 0 8px;">적용 Config: <code id="rl-config-badge">-</code> (Tab 3 상단에서 변경) · 활성 Work Dir: <code id="rl-active-work-dir">-</code></p>
           <div class="form-grid">
             <div>
               <label>Dataset 경로 (--dataset-dir)</label>
@@ -324,9 +324,22 @@
               <input id="rl-e2c-dir-custom" type="text" class="custom-path-input hidden" placeholder="checkpoints/piper_task/e2c" />
             </div>
             <div>
-              <label>Work / Online Buffer 경로 (--work-dir)</label>
-              <select id="rl-work-dir" onchange="onPathSelectChange('rl-work-dir')"></select>
-              <input id="rl-work-dir-custom" type="text" class="custom-path-input hidden" placeholder="outputs/piper_task" />
+              <label>실행 모드 (새 실험 / 이어하기)</label>
+              <select id="rl-run-mode" onchange="onRlRunModeChange()">
+                <option value="new">새 실험 (고유 폴더 자동 생성)</option>
+                <option value="resume">기존 실험 이어하기 (--resume)</option>
+              </select>
+            </div>
+            <div id="rl-new-run-box">
+              <label>실험 이름 / 라벨 (선택)</label>
+              <input id="rl-run-label" type="text" placeholder="예: cw10k_grip0 (비우면 타임스탬프만 사용)" oninput="updateNewRunPreview()" />
+              <div id="rl-new-run-preview" class="muted" style="font-size:12px;margin-top:4px;">생성 경로: outputs/&lt;dataset&gt;/runs/&lt;timestamp&gt;</div>
+            </div>
+            <div id="rl-resume-run-box" class="hidden">
+              <label>이어할 기존 실험 (--work-dir)</label>
+              <select id="rl-work-dir" onchange="onRlResumeRunChange({ autoSyncDeps: true })"></select>
+              <input id="rl-work-dir-custom" type="text" class="custom-path-input hidden" placeholder="outputs/piper_pick_and_place/runs/..." />
+              <div id="rl-resume-meta-box" class="muted" style="font-size:12px;margin-top:4px;">이어할 기존 실험 폴더를 선택하세요.</div>
             </div>
             <div>
               <label>Warmup 전략 (12번)</label>
@@ -376,7 +389,7 @@
             </div>
             <div>
               <label>ε 종료 Step (→ 1)</label>
-              <input id="rl-prog-end" type="number" value="10000" />
+              <input id="rl-prog-end" type="number" value="20000" />
             </div>
             <div>
               <label>W&amp;B Project (--wandb-project)</label>
@@ -387,8 +400,7 @@
               <input id="rl-wandb-name" type="text" placeholder="자동 생성" />
             </div>
           </div>
-          <label class="checkbox-inline"><input id="rl-resume" type="checkbox" checked /> 기존 Online Buffer &amp; 체크포인트 이어서 학습 (--resume)</label>
-          <div class="row">
+          <div class="row" style="margin-top:10px;">
             <button class="btn btn-primary" onclick="startLearner()">Learner 시작</button>
             <button class="btn btn-danger" onclick="apiPost('/api/compute/learner_stop')">Learner 중지</button>
             <button class="btn btn-secondary" onclick="applyLiveWarmup(false)">실행 중 Warmup 옵션 반영</button>

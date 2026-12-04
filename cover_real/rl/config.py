@@ -50,6 +50,7 @@ class ActorConfig:
     actor_intermediate_layer_init_distribution: str = "default"
     action_l2_reg_weight: float = 5e-5
     action_scale: float = 0.1
+    mask_gripper_residual: bool = True
     num_layers: int = 2
     use_layer_norm: bool = True
 
@@ -92,8 +93,8 @@ class RLAlgoConfig:
     batch_size: int = 256
     buffer_size: int = 100_000
     learning_starts: int = 900
-    critic_warmup_steps: int = 1_000
-    actor_lr_warmup_steps: int = 500
+    critic_warmup_steps: int = 10_000
+    actor_lr_warmup_steps: int = 25_000
     gamma: float = 0.99
     n_step: int = 3
     target_utd: float = 4.0
@@ -109,7 +110,7 @@ class RLAlgoConfig:
     progressive_clipping_steps: int = 0
     progressive_exploration_enable: bool = False
     progressive_exploration_start_steps: int = 1_500
-    progressive_exploration_end_steps: int = 10_000
+    progressive_exploration_end_steps: int = 20_000
     progressive_exploration_granularity: str = "episode"  # "step" | "episode"
     moving_avg_window: int = 10
 
@@ -122,7 +123,7 @@ class RLAlgoConfig:
     e2c_mode: str = "decoupled"
     z_dim: int = 8
     freeze_e2c: bool = True
-    ref_horizon: float = 30.0
+    ref_horizon: float = 60.0
 
     weight_publish_interval: int = 50
     checkpoint_interval: int = 1_000

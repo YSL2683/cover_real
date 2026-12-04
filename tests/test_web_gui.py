@@ -872,12 +872,17 @@ def test_compute_manager_shared_config_and_dataset_derived_checkpoint_dirs(tmp_p
         assert "min-height: 48px;" in css
         assert "font-size: 22px;" in css
 
-        # Artifacts check resolves timestamped E2C subdirectories automatically
+        # Artifacts check resolves timestamped E2C subdirectories and ignores dot-dirs under outputs/
         ts_e2c = tmp_path / "checkpoints" / "piper_pick_and_place" / "e2c" / "20261203131800"
         ts_e2c.mkdir(parents=True, exist_ok=True)
         (ts_e2c / "e2c_main.pt").write_bytes(b"m")
         (ts_e2c / "e2c_wrist.pt").write_bytes(b"w")
-        assert cm.get_artifacts_info()["e2c_decoupled_ready"] is True
+        (tmp_path / "outputs" / ".offline_rb_cache").mkdir(parents=True, exist_ok=True)
+        (tmp_path / "outputs" / "valid_run").mkdir(parents=True, exist_ok=True)
+        art_info = cm.get_artifacts_info()
+        assert art_info["e2c_decoupled_ready"] is True
+        assert "outputs/valid_run" in art_info["available_work_dirs"]
+        assert "outputs/.offline_rb_cache" not in art_info["available_work_dirs"]
     finally:
         gui.shutdown()
         cm.shutdown()
@@ -1223,4 +1228,153 @@ def test_web_gui_standalone_base_policy_eval_and_2pc_ckpt_download(tmp_path: Pat
         rob_gui.shutdown()
         rm.shutdown()
         srv_gui.shutdown()
+        cm.shutdown()
+
+
+def test_compute_manager_run_isolation_resume_guard_and_web_markers(tmp_path: Path, monkeypatch):
+    cfg = load_yaml_config(Path("configs/piper_pick_and_place.yaml"))
+    ds_dir = tmp_path / "data" / "piper_pick_and_place"
+    ds_dir.mkdir(parents=True)
+    (ds_dir / "meta.json").write_text(
+        json.dumps({"num_episodes": 3, "total_frames": 300, "fps": 20.0}),
+        encoding="utf-8",
+    )
+    bc_dir = tmp_path / "checkpoints" / "piper_pick_and_place" / "base"
+    bc_dir.mkdir(parents=True)
+    (bc_dir / "bc_policy.pt").write_bytes(b"bc100k")
+    (bc_dir / "bc_policy_step_60000.pt").write_bytes(b"bc60k")
+    e2c_dir = tmp_path / "checkpoints" / "piper_pick_and_place" / "e2c"
+    e2c_dir.mkdir(parents=True)
+    (e2c_dir / "e2c_main.pt").write_bytes(b"m")
+    (e2c_dir / "e2c_wrist.pt").write_bytes(b"w")
+
+    # Seed eval_videos-only folder (must NOT show up as RL run), a 2-depth run, and a 1-depth legacy run
+    eval_vid_dir = tmp_path / "outputs" / "piper_pick_and_place" / "eval_videos" / "base" / "bc_policy_step_60000"
+    eval_vid_dir.mkdir(parents=True)
+    (eval_vid_dir / "trial_001_success_10steps.mp4").write_bytes(b"mp4")
+
+    run_a = tmp_path / "outputs" / "piper_pick_and_place" / "runs" / "20261204_100000_exp_a"
+    (run_a / "online_episodes").mkdir(parents=True)
+    (run_a / "checkpoints").mkdir(parents=True)
+    (run_a / "online_episodes" / "online_ep_00000.npz").write_bytes(b"ep")
+    (run_a / "checkpoints" / "agent_latest.pt").write_bytes(b"latest")
+    (run_a / "checkpoints" / "best_actor.pt").write_bytes(b"best")
+    (run_a / "metrics_history.jsonl").write_text(
+        json.dumps({"online_steps": 250, "grad_steps": 1000, "moving_avg_sr": 0.5, "best_ma_sr": 0.5}) + "\n",
+        encoding="utf-8",
+    )
+    (run_a / "run_meta.json").write_text(
+        json.dumps(
+            {
+                "dataset_dir": "/workspace/data/piper_pick_and_place",
+                "dataset_name": "piper_pick_and_place",
+                "bc_ckpt": "/workspace/checkpoints/piper_pick_and_place/base/bc_policy_step_60000.pt",
+                "bc_ckpt_name": "bc_policy_step_60000.pt",
+                "e2c_dir": "/workspace/checkpoints/piper_pick_and_place/e2c",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    legacy_run = tmp_path / "outputs" / "piper_legacy_task"
+    (legacy_run / "checkpoints").mkdir(parents=True)
+    (legacy_run / "checkpoints" / "agent_latest.pt").write_bytes(b"legacy")
+
+    cfg_path = tmp_path / "configs" / "piper_pick_and_place.yaml"
+    cfg_path.parent.mkdir(parents=True)
+    import yaml
+
+    cfg_path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+
+    cm = ComputeJobManager(repo_root=tmp_path, config_path=cfg_path, cfg=cfg, device="cpu")
+    gui = WebGuiServer(host="127.0.0.1", port=0, role="server", cfg=cfg, compute_manager=cm)
+    gui.start()
+    host, port = gui.address
+    try:
+        base_url = f"http://{host}:{port}"
+        _, html_bytes = _http_bytes(f"{base_url}/")
+        html = html_bytes.decode("utf-8")
+        for marker in ("rl-run-mode", "rl-run-label", "rl-active-work-dir", "rl-resume-meta-box"):
+            assert marker in html
+        assert 'id="rl-resume"' not in html
+
+        info = cm.get_artifacts_info()
+        assert info["best_actor_ready"] is True
+        assert info["resume_ready"] is True
+        run_map = {r["path"]: r for r in info["available_runs"]}
+        assert "outputs/piper_pick_and_place/runs/20261204_100000_exp_a" in run_map
+        assert "outputs/piper_legacy_task" in run_map
+        assert "outputs/piper_pick_and_place" not in info["available_work_dirs"]
+        ra = run_map["outputs/piper_pick_and_place/runs/20261204_100000_exp_a"]
+        assert ra["is_legacy"] is False
+        assert ra["bc_ckpt_name"] == "bc_policy_step_60000.pt"
+        assert ra["online_episodes"] == 1
+        assert ra["online_steps"] == 250
+        assert ra["best_ma_sr"] == 0.5
+        assert run_map["outputs/piper_legacy_task"]["is_legacy"] is True
+
+        learner_cmds: list[list[str]] = []
+
+        class _DummyProc:
+            pid = 88888
+            stdout = iter([])
+
+            def poll(self):
+                return 0
+
+            def wait(self, timeout=None):
+                return 0
+
+        monkeypatch.setattr(
+            "cover_real.web.compute_manager.subprocess.Popen",
+            lambda cmd, **kw: learner_cmds.append(cmd) or _DummyProc(),
+        )
+
+        # 1) New run automatically creates isolated outputs/<ds>/runs/<timestamp>_cw10k_grip
+        res_new = cm.learner_start(
+            run_mode="new",
+            run_label="cw10k grip",
+            dataset_dir="data/piper_pick_and_place",
+            bc_ckpt="checkpoints/piper_pick_and_place/base/bc_policy.pt",
+        )
+        assert res_new["ok"] is True
+        assert res_new["resume"] is False
+        assert res_new["work_dir"].startswith("outputs/piper_pick_and_place/runs/")
+        assert res_new["work_dir"].endswith("_cw10k_grip")
+        cmd_new = learner_cmds[-1]
+        assert "--resume" not in cmd_new
+        assert cmd_new[cmd_new.index("--wandb-name") + 1].endswith("_cw10k_grip")
+
+        # 2) New run refuses silent overwrite of non-empty directory
+        res_dup = cm.learner_start(
+            run_mode="new",
+            work_dir="outputs/piper_pick_and_place/runs/20261204_100000_exp_a",
+            dataset_dir="data/piper_pick_and_place",
+            bc_ckpt="checkpoints/piper_pick_and_place/base/bc_policy_step_60000.pt",
+        )
+        assert res_dup["ok"] is False
+        assert "already contains RL run data" in res_dup["error"]
+
+        # 3) Resume refuses mismatched bc_ckpt unless force_overwrite=True
+        res_bad = cm.learner_start(
+            run_mode="resume",
+            work_dir="outputs/piper_pick_and_place/runs/20261204_100000_exp_a",
+            dataset_dir="data/piper_pick_and_place",
+            bc_ckpt="checkpoints/piper_pick_and_place/base/bc_policy.pt",
+        )
+        assert res_bad["ok"] is False
+        assert "mismatch" in res_bad["error"]
+
+        # 4) Matching resume succeeds and sets --resume
+        res_ok = cm.learner_start(
+            run_mode="resume",
+            work_dir="outputs/piper_pick_and_place/runs/20261204_100000_exp_a",
+            dataset_dir="data/piper_pick_and_place",
+            bc_ckpt="checkpoints/piper_pick_and_place/base/bc_policy_step_60000.pt",
+        )
+        assert res_ok["ok"] is True
+        assert res_ok["resume"] is True
+        assert "--resume" in learner_cmds[-1]
+    finally:
+        gui.shutdown()
         cm.shutdown()

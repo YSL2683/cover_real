@@ -187,3 +187,108 @@ def test_populate_offline_buffer_resets_diffusion_policy_per_episode(tmp_path):
     assert added == 6
     assert len(rb) == 6
     assert reset_calls == 2
+
+
+def test_actor_mask_gripper_residual_zeros_mean_noise_and_update():
+    cfg = QAgentConfig(
+        device="cpu",
+        actor_lr=1e-3,
+        critic_lr=1e-3,
+        vit=VitEncoderConfig(depth=1, embed_dim=32, num_heads=4),
+        critic=CriticConfig(hidden_dim=64, spatial_emb=64, num_q=4, num_layers=1),
+        actor=ActorConfig(
+            feature_dim=32,
+            hidden_dim=64,
+            num_layers=1,
+            action_scale=0.1,
+            actor_last_layer_init_scale=0.05,
+            mask_gripper_residual=True,
+        ),
+    )
+    assert "action_mask" not in QAgent(
+        obs_shape=(3, *IMAGE_SIZE),
+        prop_shape=(PIPER_ACTION_DIM,),
+        action_dim=PIPER_ACTION_DIM,
+        rl_cameras=[MAIN_CAM_KEY, WRIST_CAM_KEY],
+        cfg=cfg,
+        residual_actor=True,
+    ).actor.state_dict()
+
+    agent = QAgent(
+        obs_shape=(3, *IMAGE_SIZE),
+        prop_shape=(PIPER_ACTION_DIM,),
+        action_dim=PIPER_ACTION_DIM,
+        rl_cameras=[MAIN_CAM_KEY, WRIST_CAM_KEY],
+        cfg=cfg,
+        residual_actor=True,
+    )
+    single_obs = {
+        STATE_KEY: torch.randn(PIPER_ACTION_DIM),
+        BASE_ACTION_KEY: torch.zeros(PIPER_ACTION_DIM),
+        MAIN_CAM_KEY: torch.randint(0, 255, (3, *IMAGE_SIZE), dtype=torch.uint8),
+        WRIST_CAM_KEY: torch.randint(0, 255, (3, *IMAGE_SIZE), dtype=torch.uint8),
+    }
+
+    with eval_mode(agent):
+        det_act = agent.act(single_obs, eval_mode=True, cpu=True)
+        noisy_act = agent.act(single_obs, eval_mode=False, stddev=0.05, cpu=True)
+    assert float(det_act[-1].abs()) == 0.0
+    assert float(noisy_act[-1].abs()) == 0.0
+    assert float(det_act[:-1].abs().max()) > 0.0
+
+    B = 4
+    batch = TensorDict(
+        {
+            "obs": TensorDict(
+                {
+                    STATE_KEY: torch.randn(B, PIPER_ACTION_DIM),
+                    BASE_ACTION_KEY: torch.zeros(B, PIPER_ACTION_DIM),
+                    MAIN_CAM_KEY: torch.randint(0, 255, (B, 3, *IMAGE_SIZE), dtype=torch.uint8),
+                    WRIST_CAM_KEY: torch.randint(0, 255, (B, 3, *IMAGE_SIZE), dtype=torch.uint8),
+                },
+                batch_size=[B],
+            ),
+            "action": torch.randn(B, PIPER_ACTION_DIM).clamp(-1.0, 1.0),
+            "gamma": torch.full((B,), 0.99**3),
+            "nonterminal": torch.tensor([True, True, False, True]),
+            "next": TensorDict(
+                {
+                    "obs": TensorDict(
+                        {
+                            STATE_KEY: torch.randn(B, PIPER_ACTION_DIM),
+                            BASE_ACTION_KEY: torch.zeros(B, PIPER_ACTION_DIM),
+                            MAIN_CAM_KEY: torch.randint(0, 255, (B, 3, *IMAGE_SIZE), dtype=torch.uint8),
+                            WRIST_CAM_KEY: torch.randint(0, 255, (B, 3, *IMAGE_SIZE), dtype=torch.uint8),
+                        },
+                        batch_size=[B],
+                    ),
+                    "reward": torch.tensor([0.0, 0.1, 1.0, 0.0]),
+                    "done": torch.tensor([False, False, True, False]),
+                },
+                batch_size=[B],
+            ),
+        },
+        batch_size=[B],
+    )
+    metrics = agent.update(batch, stddev=0.05, update_actor=True)
+    assert torch.isfinite(torch.tensor(metrics["train/critic_loss"]))
+    assert torch.isfinite(torch.tensor(metrics["train/actor_loss_total"]))
+    assert float(metrics["_actions"][:, -1].abs().max()) == 0.0
+    assert float(metrics["_actions"][:, :-1].abs().max()) > 0.0
+
+    infer_agent = ActorInferenceAgent(
+        obs_shape=(3, *IMAGE_SIZE),
+        prop_shape=(PIPER_ACTION_DIM,),
+        action_dim=PIPER_ACTION_DIM,
+        rl_cameras=[MAIN_CAM_KEY, WRIST_CAM_KEY],
+        cfg=cfg,
+        residual_actor=True,
+    )
+    infer_agent.load_actor_state_dict(agent.actor_state_dict())
+    for eval_mode_flag, std in ((True, 0.0), (False, 0.05)):
+        a = infer_agent.act(single_obs, eval_mode=eval_mode_flag, stddev=std, cpu=True)
+        assert float(a[-1].abs()) == 0.0
+
+    infer_agent.actor.set_mask_gripper_residual(False)
+    samples = [float(infer_agent.act(single_obs, eval_mode=False, stddev=0.05, cpu=True)[-1].abs()) for _ in range(8)]
+    assert max(samples) > 0.0

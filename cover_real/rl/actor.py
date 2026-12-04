@@ -25,9 +25,12 @@ def build_fc(in_dim: int, hidden_dim: int, action_dim: int, num_layers: int, dro
 class Actor(nn.Module):
     def __init__(self, repr_dim: int, patch_repr_dim: int, prop_dim: int, action_dim: int, cfg: ActorConfig, residual_actor: bool = True):
         super().__init__()
+        self.action_dim = int(action_dim)
         self.prop_dim = prop_dim + (action_dim if residual_actor else 0)
         self.residual_actor = residual_actor
         self.cfg = cfg
+        self.register_buffer("action_mask", torch.ones(max(0, self.action_dim), dtype=torch.float32), persistent=False)
+        self.mask_gripper_residual = bool(cfg.mask_gripper_residual)
 
         layers: list[nn.Module] = [nn.Linear(repr_dim, cfg.feature_dim)]
         if cfg.use_layer_norm:
@@ -45,6 +48,14 @@ class Actor(nn.Module):
             use_layer_norm=cfg.use_layer_norm,
         )
         self._init_weights(cfg)
+        self.set_mask_gripper_residual(self.mask_gripper_residual)
+
+    def set_mask_gripper_residual(self, enabled: bool) -> None:
+        """Zero out the final (gripper) action dimension when delegating grasping to Base Policy."""
+        self.mask_gripper_residual = bool(enabled)
+        self.action_mask.fill_(1.0)
+        if self.residual_actor and self.mask_gripper_residual and self.action_dim > 0:
+            self.action_mask[-1] = 0.0
 
     def _init_weights(self, cfg: ActorConfig) -> None:
         inter_init = cfg.actor_intermediate_layer_init_distribution
@@ -72,4 +83,9 @@ class Actor(nn.Module):
             if self.residual_actor:
                 inputs.append(obs[BASE_ACTION_KEY])
         mu = self.policy(torch.cat(inputs, dim=-1)) * self.cfg.action_scale
+        if self.residual_actor and self.mask_gripper_residual and self.action_dim > 0:
+            mask = self.action_mask.to(dtype=mu.dtype, device=mu.device)
+            mu = mu * mask
+            scale = torch.full_like(mu, float(std)) * mask
+            return utils.TruncatedNormal(mu, scale)
         return utils.TruncatedNormal(mu, std)

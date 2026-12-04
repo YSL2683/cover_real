@@ -103,6 +103,7 @@ agent:
   critic_target_tau: 0.005
   actor:
     action_scale: 0.1
+    mask_gripper_residual: true
     actor_last_layer_init_scale: 0.0
     action_l2_reg_weight: 5.0e-5
   critic:
@@ -113,8 +114,8 @@ algo:
   batch_size: 256
   buffer_size: 100000
   learning_starts: 900
-  critic_warmup_steps: 1000
-  actor_lr_warmup_steps: 500
+  critic_warmup_steps: 10000
+  actor_lr_warmup_steps: 25000
   gamma: 0.99
   n_step: 3
   target_utd: 4.0
@@ -125,7 +126,7 @@ algo:
   random_action_noise_scale: 0.04
   progressive_exploration_enable: false
   progressive_exploration_start_steps: 1500
-  progressive_exploration_end_steps: 10000
+  progressive_exploration_end_steps: 20000
   progressive_exploration_granularity: episode
   stddev_max: 0.01
   stddev_min: 0.01
@@ -139,6 +140,7 @@ algo:
   e2c_mode: decoupled
   z_dim: 8
   freeze_e2c: true
+  ref_horizon: 60.0
   weight_publish_interval: 50
   checkpoint_interval: 1000
   pause_update_during_episode: false

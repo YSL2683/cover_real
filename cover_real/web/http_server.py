@@ -517,6 +517,9 @@ class WebGuiServer:
                     elif action == "learner_start":
                         res = cm.learner_start(
                             resume=bool(data.get("resume", False)),
+                            run_mode=data.get("run_mode"),
+                            run_label=data.get("run_label"),
+                            force_overwrite=bool(data.get("force_overwrite", False)),
                             warmup_mode=data.get("warmup_mode", "hybrid"),
                             warmup_pure_base_episodes=int(data.get("warmup_pure_base_episodes", 3)),
                             noise_scale=float(data.get("random_action_noise_scale", 0.04)),

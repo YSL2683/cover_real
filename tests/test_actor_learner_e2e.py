@@ -20,7 +20,7 @@ from cover_real.rl.config import (
 from cover_real.robots.mock_robot import MockRobot
 from cover_real.runtime.actor_runner import ActorRunner
 from cover_real.runtime.ipc import EpisodeClient, EpisodeServer
-from cover_real.runtime.learner_engine import LearnerEngine
+from cover_real.runtime.learner_engine import LearnerEngine, allocate_run_work_dir
 
 
 def _mock_dino_embed(main_u8: torch.Tensor, wrist_u8: torch.Tensor) -> torch.Tensor:
@@ -241,6 +241,95 @@ def test_episodic_async_e2e_boundary_sync_warmup_modes_moving_avg_best_and_resum
         real_env.close()
         server.stop()
 
+
+def test_nested_run_dir_uses_shared_outputs_cache_and_warns_on_resume_mismatch(tmp_path, monkeypatch):
+    import json
+    import shutil
+    import cover_real.runtime.learner_engine as le_mod
+    from cover_real.lane.reward_shaper import LaNERewardShaper
+
+    demo_dir, bc_ckpt = _build_demo_and_diffusion(tmp_path)
+    bc_step60k = tmp_path / "bc_policy_step_60000.pt"
+    shutil.copy2(bc_ckpt, bc_step60k)
+
+    outputs_root = tmp_path / "outputs"
+    run_1 = allocate_run_work_dir(outputs_root, "demos", run_label="cw10k grip0")
+    assert run_1.parent == outputs_root / "demos" / "runs"
+    assert run_1.name.endswith("_cw10k_grip0")
+
+    agent_cfg, algo_cfg = _small_cfgs()
+    s1 = EpisodeServer(host="127.0.0.1", port=0, broadcast_port=0)
+    l1 = LearnerEngine(
+        dataset_dir=demo_dir,
+        bc_ckpt_path=bc_ckpt,
+        agent_cfg=agent_cfg,
+        algo_cfg=algo_cfg,
+        server=s1,
+        work_dir=run_1,
+        embed_fn=_mock_dino_embed,
+        use_offline_cache=True,
+    )
+    try:
+        assert l1.offline_cache_hit is False
+        assert l1.offline_cache_path is not None
+        assert l1.offline_cache_path.parent == outputs_root / ".offline_rb_cache"
+        meta = json.loads((run_1 / "run_meta.json").read_text(encoding="utf-8"))
+        assert meta["bc_ckpt_name"] == "bc_policy.pt"
+        assert meta["dataset_name"] == "demos"
+        assert meta["mask_gripper_residual"] is True
+        cache_path_1 = l1.offline_cache_path
+    finally:
+        s1.stop()
+
+    # Second nested run directory must hit outputs/.offline_rb_cache without rebuilding
+    run_2 = allocate_run_work_dir(outputs_root, "demos", run_label="cw10k grip0")
+    assert run_2 != run_1
+    assert run_2.parent == outputs_root / "demos" / "runs"
+
+    def _fail_rebuild(*args, **kwargs):
+        raise AssertionError("Nested run directory must reuse outputs/.offline_rb_cache")
+
+    monkeypatch.setattr(le_mod, "populate_offline_buffer", _fail_rebuild)
+    monkeypatch.setattr(LaNERewardShaper, "precompute_buffer_dino", _fail_rebuild)
+    s2 = EpisodeServer(host="127.0.0.1", port=0, broadcast_port=0)
+    l2 = LearnerEngine(
+        dataset_dir=demo_dir,
+        bc_ckpt_path=bc_step60k,
+        agent_cfg=agent_cfg,
+        algo_cfg=algo_cfg,
+        server=s2,
+        work_dir=run_2,
+        embed_fn=_mock_dino_embed,
+        use_offline_cache=True,
+    )
+    try:
+        assert l2.offline_cache_hit is True
+        assert l2.offline_cache_path == cache_path_1
+    finally:
+        s2.stop()
+
+    # Resuming run_1 with a mismatched bc_ckpt records a clear warning
+    s_res = EpisodeServer(host="127.0.0.1", port=0, broadcast_port=0)
+    l_res = LearnerEngine(
+        dataset_dir=demo_dir,
+        bc_ckpt_path=bc_step60k,
+        agent_cfg=agent_cfg,
+        algo_cfg=algo_cfg,
+        server=s_res,
+        work_dir=run_1,
+        resume=True,
+        embed_fn=_mock_dino_embed,
+        use_offline_cache=True,
+    )
+    try:
+        assert len(l_res.resume_warnings) == 1
+        assert "bc_ckpt mismatch" in l_res.resume_warnings[0]
+        status = l_res.get_status_dict()
+        assert status["work_dir"] == str(run_1)
+        assert status["resume_warnings"] == l_res.resume_warnings
+    finally:
+        s_res.stop()
+
     # 7) Crash Recovery (--resume): restart LearnerEngine on same work_dir and verify full restoration!
     server2 = EpisodeServer(host="127.0.0.1", port=0, broadcast_port=0)
     learner2 = LearnerEngine(
@@ -329,9 +418,13 @@ def test_warmup_modes_w2_w3_and_force_finish_rpc(tmp_path):
 
 def test_policy_decorator_progressive_exploration_schedule_and_eval_determinism(tmp_path):
     default_algo = RLAlgoConfig()
+    assert default_algo.critic_warmup_steps == 10_000
+    assert default_algo.actor_lr_warmup_steps == 25_000
+    assert default_algo.progressive_exploration_end_steps == 20_000
     assert default_algo.progressive_exploration_granularity == "episode"
     assert default_algo.stddev_max == 0.01
     assert default_algo.stddev_min == 0.01
+    assert ActorConfig().mask_gripper_residual is True
 
     assert compute_progressive_epsilon(0, 1500, 10000) == 0.0
     assert compute_progressive_epsilon(1500, 1500, 10000) == 0.0
@@ -440,14 +533,22 @@ def test_policy_decorator_progressive_exploration_schedule_and_eval_determinism(
 
 
 def test_learner_offline_buffer_disk_cache_hit_and_invalidation(tmp_path, monkeypatch):
+    import json
+    import shutil
     import cover_real.runtime.learner_engine as le_mod
     from cover_real.lane.reward_shaper import LaNERewardShaper
 
     demo_dir, bc_ckpt = _build_demo_and_diffusion(tmp_path)
-    agent_cfg, algo_cfg = _small_cfgs()
-    work_dir = tmp_path / "cached_work"
+    bc_ckpt_alt = tmp_path / "bc_alt.pt"
+    shutil.copy2(bc_ckpt, bc_ckpt_alt)
 
-    # 1) Cold start -> builds offline_rb and writes offline_rb_cache + meta
+    agent_cfg, algo_cfg = _small_cfgs()
+    outputs_root = tmp_path / "outputs"
+    work_dir_1 = outputs_root / "cached_work_1"
+    work_dir_2 = outputs_root / "cached_work_2"
+    shared_root = outputs_root / ".offline_rb_cache"
+
+    # 1) Cold start -> builds offline_rb and writes dataset-shared cache under outputs/.offline_rb_cache
     s1 = EpisodeServer(host="127.0.0.1", port=0, broadcast_port=0)
     l1 = LearnerEngine(
         dataset_dir=demo_dir,
@@ -455,20 +556,26 @@ def test_learner_offline_buffer_disk_cache_hit_and_invalidation(tmp_path, monkey
         agent_cfg=agent_cfg,
         algo_cfg=algo_cfg,
         server=s1,
-        work_dir=work_dir,
+        work_dir=work_dir_1,
+        ddim_steps=2,
         embed_fn=_mock_dino_embed,
         use_offline_cache=True,
     )
     try:
         assert l1.offline_cache_hit is False
-        assert (work_dir / "offline_rb_cache").is_dir()
-        assert (work_dir / "offline_rb_cache_meta.json").is_file()
+        assert l1.offline_cache_path is not None and l1.offline_cache_path.parent == shared_root
+        assert l1.offline_cache_path.is_dir()
+        meta_files = list(shared_root.glob("*.meta.json"))
+        assert len(meta_files) == 1
+        saved_meta = json.loads(meta_files[0].read_text(encoding="utf-8"))
+        assert saved_meta["version"] == 2
+        assert saved_meta["built_with_bc_ckpt"] == bc_ckpt.name
         expected_len = len(l1.offline_rb)
         expected_dino = l1.offline_rb[:expected_len]["dino"].clone()
     finally:
         s1.stop()
 
-    # 2) Warm start -> cache hit must skip populate_offline_buffer & precompute_buffer_dino
+    # 2) Warm start in different work_dir, different bc_ckpt, and different ddim_steps -> MUST reuse shared cache
     def _fail_rebuild(*args, **kwargs):
         raise AssertionError("Cache hit must not rebuild offline buffer or recompute DINO embeddings")
 
@@ -478,16 +585,18 @@ def test_learner_offline_buffer_disk_cache_hit_and_invalidation(tmp_path, monkey
     s2 = EpisodeServer(host="127.0.0.1", port=0, broadcast_port=0)
     l2 = LearnerEngine(
         dataset_dir=demo_dir,
-        bc_ckpt_path=bc_ckpt,
+        bc_ckpt_path=bc_ckpt_alt,
         agent_cfg=agent_cfg,
         algo_cfg=algo_cfg,
         server=s2,
-        work_dir=work_dir,
+        work_dir=work_dir_2,
+        ddim_steps=4,
         embed_fn=_mock_dino_embed,
         use_offline_cache=True,
     )
     try:
         assert l2.offline_cache_hit is True
+        assert l2.offline_cache_path == l1.offline_cache_path
         assert len(l2.offline_rb) == expected_len
         assert torch.allclose(l2.offline_rb[:expected_len]["dino"], expected_dino)
         sample_b = l2.offline_rb.sample(2)
@@ -495,8 +604,57 @@ def test_learner_offline_buffer_disk_cache_hit_and_invalidation(tmp_path, monkey
     finally:
         s2.stop()
 
-    # 3) Cache invalidation when ddim_steps changes -> rebuilds cleanly
+    # 3) Legacy v1 per-work_dir cache fallback (ignoring v1 bc_ckpt/ddim_steps mismatches)
+    legacy_work = outputs_root / "legacy_work"
+    legacy_cache_dir = legacy_work / "offline_rb_cache"
+    legacy_cache_dir.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(l1.offline_cache_path, legacy_cache_dir)
+    v1_meta = {
+        "version": 1,
+        "dataset_dir": str(demo_dir.resolve()),
+        "num_episodes": saved_meta["num_episodes"],
+        "num_offline_episodes": saved_meta["num_offline_episodes"],
+        "episode_lengths": saved_meta["episode_lengths"],
+        "meta_size": saved_meta["meta_size"],
+        "meta_mtime_ns": 12345,
+        "bc_ckpt": "/some/other/ckpt.pt",
+        "bc_size": 999,
+        "bc_mtime_ns": 67890,
+        "ddim_steps": 99,
+        "n_step": saved_meta["n_step"],
+        "gamma": saved_meta["gamma"],
+        "action_scale": saved_meta["action_scale"],
+        "has_dino": saved_meta["has_dino"],
+        "embed_fn_name": saved_meta["embed_fn_name"],
+    }
+    (legacy_work / "offline_rb_cache_meta.json").write_text(json.dumps(v1_meta), encoding="utf-8")
+    shutil.rmtree(shared_root)
+
+    s_leg = EpisodeServer(host="127.0.0.1", port=0, broadcast_port=0)
+    l_leg = LearnerEngine(
+        dataset_dir=demo_dir,
+        bc_ckpt_path=bc_ckpt,
+        agent_cfg=agent_cfg,
+        algo_cfg=algo_cfg,
+        server=s_leg,
+        work_dir=legacy_work,
+        embed_fn=_mock_dino_embed,
+        use_offline_cache=True,
+    )
+    try:
+        assert l_leg.offline_cache_hit is True
+        assert l_leg.offline_cache_path == legacy_cache_dir
+        assert len(l_leg.offline_rb) == expected_len
+    finally:
+        s_leg.stop()
+
+    # 4) Cache invalidation when dataset changes (meta.json modified) -> rebuilds cleanly
     monkeypatch.undo()
+    meta_path = demo_dir / "meta.json"
+    meta_obj = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta_obj["dataset_rev"] = 2
+    meta_path.write_text(json.dumps(meta_obj), encoding="utf-8")
+
     s3 = EpisodeServer(host="127.0.0.1", port=0, broadcast_port=0)
     l3 = LearnerEngine(
         dataset_dir=demo_dir,
@@ -504,8 +662,7 @@ def test_learner_offline_buffer_disk_cache_hit_and_invalidation(tmp_path, monkey
         agent_cfg=agent_cfg,
         algo_cfg=algo_cfg,
         server=s3,
-        work_dir=work_dir,
-        ddim_steps=4,
+        work_dir=work_dir_1,
         embed_fn=_mock_dino_embed,
         use_offline_cache=True,
     )
@@ -514,3 +671,169 @@ def test_learner_offline_buffer_disk_cache_hit_and_invalidation(tmp_path, monkey
         assert len(l3.offline_rb) == expected_len
     finally:
         s3.stop()
+
+
+def test_gripper_residual_mask_syncs_and_delegates_to_base_policy(tmp_path):
+    demo_dir, bc_ckpt = _build_demo_and_diffusion(tmp_path)
+    agent_cfg, algo_cfg = _small_cfgs(
+        warmup_mode="noisy_base",
+        learning_starts=100,
+        critic_warmup_steps=2,
+        random_action_noise_scale=0.05,
+    )
+    assert agent_cfg.actor.mask_gripper_residual is True
+
+    server = EpisodeServer(host="127.0.0.1", port=0, broadcast_port=0)
+    learner = LearnerEngine(
+        dataset_dir=demo_dir,
+        bc_ckpt_path=bc_ckpt,
+        agent_cfg=agent_cfg,
+        algo_cfg=algo_cfg,
+        server=server,
+        work_dir=tmp_path / "grip_work",
+        embed_fn=_mock_dino_embed,
+    )
+    server.start()
+    host, port = server.address
+    real_env = RealRobotEnv(
+        robot=MockRobot(action_dim=PIPER_ACTION_DIM),
+        cameras={"main": MockCamera(320, 240, 60), "wrist": MockCamera(320, 240, 90)},
+        control_freq=200.0,
+    )
+    real_env.connect()
+    # Use a distinct ActorConfig so we verify Learner payload drives Actor's mask setting
+    actor_agent_cfg = QAgentConfig(
+        device="cpu",
+        actor_lr=1e-3,
+        critic_lr=1e-3,
+        vit=VitEncoderConfig(depth=1, embed_dim=32, num_heads=4),
+        critic=CriticConfig(hidden_dim=64, spatial_emb=64, num_q=4, num_layers=1),
+        actor=ActorConfig(
+            feature_dim=32,
+            hidden_dim=64,
+            num_layers=1,
+            action_scale=0.1,
+            actor_last_layer_init_scale=0.05,
+            mask_gripper_residual=False,
+        ),
+    )
+    actor = ActorRunner.from_remote_learner(
+        real_env=real_env, host=host, port=port, agent_cfg=actor_agent_cfg, algo_cfg=algo_cfg, device="cpu"
+    )
+    try:
+        # Learner's mask_gripper_residual=True synced during bootstrap
+        assert actor.mask_gripper_residual is True
+        assert float(actor.infer_agent.actor.action_mask[-1]) == 0.0
+
+        dummy_obs, _ = actor.env.reset(move_to_init=False)
+        for _ in range(10):
+            noisy_res = actor._select_residual_action(dummy_obs, episode_mode="warmup_noisy")
+            assert float(noisy_res[-1].abs()) == 0.0
+
+        actor.warmup_done = True
+        actor.progressive_exploration_enable = False
+        for mode in ("rl", "eval"):
+            res = actor._select_residual_action(dummy_obs, episode_mode=mode)
+            assert float(res[-1].abs()) == 0.0
+
+        # Toggling off on Learner and publishing syncs to Actor
+        learner.agent_cfg.actor.mask_gripper_residual = False
+        learner._publish_weights()
+        actor.sync_weights()
+        assert actor.mask_gripper_residual is False
+        assert float(actor.infer_agent.actor.action_mask[-1]) == 1.0
+        unmasked_noisy = [float(actor._select_residual_action(dummy_obs, episode_mode="warmup_noisy")[-1].abs()) for _ in range(10)]
+        assert max(unmasked_noisy) > 0.0
+    finally:
+        actor.close()
+        real_env.close()
+        server.stop()
+
+
+def test_nested_run_dir_uses_shared_outputs_cache_and_warns_on_resume_mismatch(tmp_path, monkeypatch):
+    import json
+    import shutil
+    import cover_real.runtime.learner_engine as le_mod
+    from cover_real.lane.reward_shaper import LaNERewardShaper
+
+    demo_dir, bc_ckpt = _build_demo_and_diffusion(tmp_path)
+    bc_step60k = tmp_path / "bc_policy_step_60000.pt"
+    shutil.copy2(bc_ckpt, bc_step60k)
+
+    outputs_root = tmp_path / "outputs"
+    run_1 = allocate_run_work_dir(outputs_root, "demos", run_label="cw10k grip0")
+    assert run_1.parent == outputs_root / "demos" / "runs"
+    assert run_1.name.endswith("_cw10k_grip0")
+
+    agent_cfg, algo_cfg = _small_cfgs()
+    s1 = EpisodeServer(host="127.0.0.1", port=0, broadcast_port=0)
+    l1 = LearnerEngine(
+        dataset_dir=demo_dir,
+        bc_ckpt_path=bc_ckpt,
+        agent_cfg=agent_cfg,
+        algo_cfg=algo_cfg,
+        server=s1,
+        work_dir=run_1,
+        embed_fn=_mock_dino_embed,
+        use_offline_cache=True,
+    )
+    try:
+        assert l1.offline_cache_hit is False
+        assert l1.offline_cache_path is not None
+        assert l1.offline_cache_path.parent == outputs_root / ".offline_rb_cache"
+        meta = json.loads((run_1 / "run_meta.json").read_text(encoding="utf-8"))
+        assert meta["bc_ckpt_name"] == "bc_policy.pt"
+        assert meta["dataset_name"] == "demos"
+        assert meta["mask_gripper_residual"] is True
+        cache_path_1 = l1.offline_cache_path
+    finally:
+        s1.stop()
+
+    # Second nested run directory must hit outputs/.offline_rb_cache without rebuilding
+    run_2 = allocate_run_work_dir(outputs_root, "demos", run_label="cw10k grip0")
+    assert run_2 != run_1
+    assert run_2.parent == outputs_root / "demos" / "runs"
+
+    def _fail_rebuild(*args, **kwargs):
+        raise AssertionError("Nested run directory must reuse outputs/.offline_rb_cache")
+
+    monkeypatch.setattr(le_mod, "populate_offline_buffer", _fail_rebuild)
+    monkeypatch.setattr(LaNERewardShaper, "precompute_buffer_dino", _fail_rebuild)
+    s2 = EpisodeServer(host="127.0.0.1", port=0, broadcast_port=0)
+    l2 = LearnerEngine(
+        dataset_dir=demo_dir,
+        bc_ckpt_path=bc_step60k,
+        agent_cfg=agent_cfg,
+        algo_cfg=algo_cfg,
+        server=s2,
+        work_dir=run_2,
+        embed_fn=_mock_dino_embed,
+        use_offline_cache=True,
+    )
+    try:
+        assert l2.offline_cache_hit is True
+        assert l2.offline_cache_path == cache_path_1
+    finally:
+        s2.stop()
+
+    # Resuming run_1 with a mismatched bc_ckpt records a clear warning
+    s_res = EpisodeServer(host="127.0.0.1", port=0, broadcast_port=0)
+    l_res = LearnerEngine(
+        dataset_dir=demo_dir,
+        bc_ckpt_path=bc_step60k,
+        agent_cfg=agent_cfg,
+        algo_cfg=algo_cfg,
+        server=s_res,
+        work_dir=run_1,
+        resume=True,
+        embed_fn=_mock_dino_embed,
+        use_offline_cache=True,
+    )
+    try:
+        assert len(l_res.resume_warnings) == 1
+        assert "bc_ckpt mismatch" in l_res.resume_warnings[0]
+        status = l_res.get_status_dict()
+        assert status["work_dir"] == str(run_1)
+        assert status["resume_warnings"] == l_res.resume_warnings
+    finally:
+        s_res.stop()

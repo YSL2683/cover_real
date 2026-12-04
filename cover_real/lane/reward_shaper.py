@@ -74,7 +74,7 @@ class LaNERewardShaper:
         w_w: float = 0.7,
         gamma: float = 0.99,
         e2c_mode: str = "decoupled",
-        ref_horizon: float = 30.0,
+        ref_horizon: float = 60.0,
         z_dim: int = 8,
         main_cam_key: str = MAIN_CAM_KEY,
         wrist_cam_key: str = WRIST_CAM_KEY,

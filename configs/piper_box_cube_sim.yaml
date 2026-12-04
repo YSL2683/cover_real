@@ -77,6 +77,7 @@ agent:
   critic_target_tau: 0.005
   actor:
     action_scale: 0.1
+    mask_gripper_residual: true
     actor_last_layer_init_scale: 0.0
     action_l2_reg_weight: 5.0e-5
   critic:
@@ -109,6 +110,7 @@ algo:
   e2c_mode: decoupled
   z_dim: 8
   freeze_e2c: true
+  ref_horizon: 60.0
   weight_publish_interval: 50
   checkpoint_interval: 500
   pause_update_during_episode: false

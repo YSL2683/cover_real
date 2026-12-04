@@ -15,6 +15,7 @@ from cover_real.data.hf_hub import download_dataset_from_hub, upload_dataset_to_
 from cover_real.lane import resolve_e2c_weights_dir
 from cover_real.rl.config import VALID_PROGRESSIVE_GRANULARITIES, VALID_WARMUP_MODES
 from cover_real.runtime.ipc import EpisodeClient
+from cover_real.runtime.learner_engine import allocate_run_work_dir, find_latest_run_work_dir, has_rl_run_artifacts
 from cover_real.runtime.wandb_utils import resolve_wandb_settings
 
 _BC_LOG_RE = re.compile(r"\[BC\]\s+step=(\d+)/(\d+)\s+loss=([0-9eE.+\-]+)")
@@ -121,6 +122,83 @@ class ComputeJobManager:
         except ValueError:
             return str(p)
 
+    def _normalize_recorded_rel_path(self, raw: Any) -> str:
+        s = str(raw or "").strip()
+        if not s:
+            return ""
+        p = Path(s)
+        if p.is_absolute():
+            try:
+                return str(p.relative_to(self.repo_root))
+            except ValueError:
+                if s.startswith("/workspace/"):
+                    return s[len("/workspace/"):]
+        return s
+
+    def _inspect_run_dir(self, run_dir: Path, *, task_name: str, is_legacy: bool) -> dict[str, Any]:
+        meta: dict[str, Any] = {}
+        meta_path = run_dir / "run_meta.json"
+        if meta_path.is_file():
+            try:
+                loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    meta = loaded
+            except Exception:
+                pass
+
+        ep_dir = run_dir / "online_episodes"
+        num_online_eps = sum(1 for _ in ep_dir.glob("online_ep_*.npz")) if ep_dir.is_dir() else 0
+
+        hist_path = run_dir / "metrics_history.jsonl"
+        hist_count = 0
+        last_hist: dict[str, Any] = {}
+        if hist_path.is_file():
+            try:
+                for raw_line in hist_path.read_text(encoding="utf-8").splitlines():
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    try:
+                        last_hist = json.loads(line)
+                        hist_count += 1
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+
+        has_latest_ckpt = (run_dir / "checkpoints" / "agent_latest.pt").is_file()
+        has_best_actor = (run_dir / "checkpoints" / "best_actor.pt").is_file()
+
+        bc_ckpt_rel = self._normalize_recorded_rel_path(meta.get("bc_ckpt"))
+        bc_ckpt_name = str(meta.get("bc_ckpt_name") or (Path(bc_ckpt_rel).name if bc_ckpt_rel else ""))
+        ds_dir_rel = self._normalize_recorded_rel_path(meta.get("dataset_dir"))
+        ds_name = str(meta.get("dataset_name") or (Path(ds_dir_rel).name if ds_dir_rel else task_name))
+        e2c_dir_rel = self._normalize_recorded_rel_path(meta.get("e2c_dir"))
+        cfg_rel = self._normalize_recorded_rel_path(meta.get("config_path"))
+
+        return {
+            "path": self._rel_path(run_dir),
+            "name": run_dir.name,
+            "task_name": task_name,
+            "is_legacy": is_legacy,
+            "has_artifacts": has_rl_run_artifacts(run_dir),
+            "has_latest_ckpt": has_latest_ckpt,
+            "has_best_actor": has_best_actor,
+            "online_episodes": num_online_eps if num_online_eps > 0 else hist_count,
+            "online_steps": int(last_hist.get("online_steps", 0)),
+            "grad_steps": int(last_hist.get("grad_steps", 0)),
+            "moving_avg_sr": float(last_hist.get("moving_avg_sr", 0.0)),
+            "best_ma_sr": float(last_hist.get("best_ma_sr", 0.0)),
+            "dataset_dir": ds_dir_rel,
+            "dataset_name": ds_name,
+            "bc_ckpt": bc_ckpt_rel,
+            "bc_ckpt_name": bc_ckpt_name,
+            "e2c_dir": e2c_dir_rel,
+            "config_path": cfg_rel,
+            "created_at": str(meta.get("created_at", "")),
+            "updated_at": str(meta.get("updated_at", "")),
+        }
+
     def set_config(self, config_path: str) -> dict[str, Any]:
         cfg_path = self._resolve_config_path(config_path)
         if not cfg_path.is_file():
@@ -193,10 +271,26 @@ class ComputeJobManager:
             bc_save_dirs.add(f"checkpoints/{ds_name}/base")
 
         work_dirs: list[str] = []
+        available_runs: list[dict[str, Any]] = []
         out_root = self.repo_root / "outputs"
         if out_root.exists():
             for child in sorted(out_root.iterdir()):
-                if child.is_dir():
+                if not child.is_dir() or child.name.startswith("."):
+                    continue
+                runs_dir = child / "runs"
+                if runs_dir.is_dir():
+                    run_subdirs = sorted(
+                        [p for p in runs_dir.iterdir() if p.is_dir() and not p.name.startswith(".")],
+                        key=lambda p: p.name,
+                        reverse=True,
+                    )
+                    for rd in run_subdirs:
+                        work_dirs.append(self._rel_path(rd))
+                        available_runs.append(self._inspect_run_dir(rd, task_name=child.name, is_legacy=False))
+                if has_rl_run_artifacts(child):
+                    work_dirs.append(self._rel_path(child))
+                    available_runs.append(self._inspect_run_dir(child, task_name=child.name, is_legacy=True))
+                elif not runs_dir.is_dir() and not (child / "eval_videos").is_dir():
                     work_dirs.append(self._rel_path(child))
 
         base_ckpt = self.checkpoints_dir / "base" / "bc_policy.pt"
@@ -210,6 +304,7 @@ class ComputeJobManager:
             "available_bc_ckpts": bc_ckpts,
             "available_e2c_dirs": sorted(e2c_dirs),
             "available_work_dirs": work_dirs,
+            "available_runs": available_runs,
             "defaults": {
                 "config_path": self._rel_path(self.config_path),
                 "dataset_dir": self._rel_path(self.dataset_dir),
@@ -217,6 +312,7 @@ class ComputeJobManager:
                 "bc_save_dir": self._rel_path(self.checkpoints_dir / "base"),
                 "bc_ckpt": self._rel_path(default_bc_ckpt),
                 "work_dir": self._rel_path(self.work_dir),
+                "runs_root": self._rel_path(self.work_dir / "runs"),
             },
         }
 
@@ -253,15 +349,17 @@ class ComputeJobManager:
         e2c_unified_dir = resolve_e2c_weights_dir(e2c_dir, mode="unified")
         bc_ckpt = self.checkpoints_dir / "base" / "bc_policy.pt"
         legacy_bc_ckpt = self.checkpoints_dir / "bc_policy.pt"
-        best_actor = self.work_dir / "checkpoints" / "best_actor.pt"
-        latest_agent = self.work_dir / "checkpoints" / "agent_latest.pt"
+        latest_run = find_latest_run_work_dir(self.repo_root / "outputs", self.task_name)
+        check_dir = self._active_work_dir if has_rl_run_artifacts(self._active_work_dir) else (latest_run or self.work_dir)
+        best_actor = check_dir / "checkpoints" / "best_actor.pt"
+        latest_agent = check_dir / "checkpoints" / "agent_latest.pt"
         info: dict[str, Any] = {
             "dataset": ds_info,
             "e2c_decoupled_ready": e2c_decoupled_dir is not None,
             "e2c_unified_ready": e2c_unified_dir is not None,
             "bc_ready": bc_ckpt.exists() or legacy_bc_ckpt.exists(),
             "best_actor_ready": best_actor.exists(),
-            "resume_ready": latest_agent.exists() or any((self.work_dir / "online_episodes").glob("online_ep_*.npz")),
+            "resume_ready": has_rl_run_artifacts(check_dir) or latest_agent.exists(),
         }
         info.update(self._scan_available_artifacts())
         return info
@@ -562,6 +660,9 @@ class ComputeJobManager:
         self,
         *,
         resume: bool = False,
+        run_mode: str | None = None,
+        run_label: str | None = None,
+        force_overwrite: bool = False,
         warmup_mode: str = "hybrid",
         warmup_pure_base_episodes: int = 3,
         noise_scale: float = 0.04,
@@ -585,6 +686,8 @@ class ComputeJobManager:
     ) -> dict[str, Any]:
         if warmup_mode not in VALID_WARMUP_MODES:
             return {"ok": False, "error": f"Invalid warmup_mode {warmup_mode!r}"}
+        if run_mode is not None and run_mode not in ("new", "resume"):
+            return {"ok": False, "error": f"Invalid run_mode {run_mode!r}; expected 'new' or 'resume'"}
         if (
             progressive_exploration_granularity is not None
             and progressive_exploration_granularity not in VALID_PROGRESSIVE_GRANULARITIES
@@ -605,11 +708,72 @@ class ComputeJobManager:
             legacy_bc = self.repo_root / "checkpoints" / ds_dir.name / "bc_policy.pt"
             bc_path = legacy_bc if (not base_bc.exists() and legacy_bc.exists()) else base_bc
         e2c_path = self._resolve_path(e2c_dir, self.repo_root / "checkpoints" / ds_dir.name / "e2c")
-        w_dir = self._resolve_path(work_dir, self.repo_root / "outputs" / ds_dir.name)
         if not (ds_dir / "meta.json").exists():
             return {"ok": False, "error": f"Dataset missing at {ds_dir}"}
         if not bc_path.exists():
             return {"ok": False, "error": f"Diffusion BC checkpoint missing at {bc_path}"}
+
+        effective_is_resume = (run_mode == "resume") if run_mode in ("new", "resume") else bool(resume)
+        default_task_container = self.repo_root / "outputs" / ds_dir.name
+        raw_work = str(work_dir).strip() if work_dir is not None else ""
+        if effective_is_resume:
+            if raw_work:
+                w_dir = self._resolve_path(raw_work, default_task_container)
+            else:
+                w_dir = find_latest_run_work_dir(self.repo_root / "outputs", ds_dir.name) or default_task_container
+            if not has_rl_run_artifacts(w_dir):
+                return {"ok": False, "error": f"No resumable RL run found at {self._rel_path(w_dir)}"}
+            meta_path = w_dir / "run_meta.json"
+            if meta_path.is_file() and not force_overwrite:
+                try:
+                    prev_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                except Exception:
+                    prev_meta = {}
+                if isinstance(prev_meta, dict):
+                    rec_ds = prev_meta.get("dataset_name") or (
+                        Path(str(prev_meta["dataset_dir"])).name if prev_meta.get("dataset_dir") else ""
+                    )
+                    if rec_ds and rec_ds != ds_dir.name:
+                        return {
+                            "ok": False,
+                            "error": f"--resume dataset mismatch: run recorded '{rec_ds}', selected '{ds_dir.name}'",
+                        }
+                    rec_bc_rel = self._normalize_recorded_rel_path(prev_meta.get("bc_ckpt"))
+                    cur_bc_rel = self._rel_path(bc_path)
+                    rec_bc_name = str(
+                        prev_meta.get("bc_ckpt_name") or (Path(rec_bc_rel).name if rec_bc_rel else "")
+                    )
+                    if rec_bc_rel and cur_bc_rel and not Path(cur_bc_rel).is_absolute() and not Path(rec_bc_rel).is_absolute():
+                        if rec_bc_rel != cur_bc_rel:
+                            return {
+                                "ok": False,
+                                "error": f"--resume bc_ckpt mismatch: run recorded '{rec_bc_rel}', selected '{cur_bc_rel}'",
+                            }
+                    elif rec_bc_name and rec_bc_name != bc_path.name:
+                        return {
+                            "ok": False,
+                            "error": f"--resume bc_ckpt mismatch: run recorded '{rec_bc_name}', selected '{bc_path.name}'",
+                        }
+        else:
+            if not raw_work or (
+                run_mode == "new" and self._resolve_path(raw_work, default_task_container) == default_task_container
+            ):
+                w_dir = allocate_run_work_dir(
+                    self.repo_root / "outputs",
+                    ds_dir.name,
+                    run_label=run_label or wandb_name,
+                )
+            else:
+                w_dir = self._resolve_path(raw_work, default_task_container)
+                if has_rl_run_artifacts(w_dir) and not force_overwrite:
+                    return {
+                        "ok": False,
+                        "error": f"Work directory already contains RL run data: {self._rel_path(w_dir)}",
+                    }
+
+        effective_wb_name = wandb_name
+        if (not effective_wb_name or not str(effective_wb_name).strip()) and w_dir.parent.name == "runs":
+            effective_wb_name = w_dir.name
 
         with self._lock:
             if self._learner_proc is not None and self._learner_proc.poll() is None:
@@ -649,12 +813,14 @@ class ComputeJobManager:
                     cfg_dict,
                     "residual",
                     wandb_project=wandb_project,
-                    wandb_name=wandb_name,
+                    wandb_name=effective_wb_name,
                     wandb_enable=wandb_enable,
                 ),
             ]
-            if resume:
+            if effective_is_resume:
                 cmd.append("--resume")
+            if run_label and str(run_label).strip():
+                cmd.extend(["--run-label", str(run_label).strip()])
             if progressive_exploration_enable is not None:
                 cmd.append(
                     "--progressive-exploration" if progressive_exploration_enable else "--no-progressive-exploration"
@@ -684,7 +850,7 @@ class ComputeJobManager:
 
         self._learner_thread = threading.Thread(target=_read_learner, daemon=True)
         self._learner_thread.start()
-        return {"ok": True, "pid": proc.pid}
+        return {"ok": True, "pid": proc.pid, "work_dir": self._rel_path(w_dir), "resume": effective_is_resume}
 
     def learner_stop(self) -> dict[str, Any]:
         with self._lock:
@@ -754,6 +920,7 @@ class ComputeJobManager:
             resp["connected"] = True
             resp["process_running"] = proc_running
             resp["logs"] = logs
+            resp["work_dir"] = self._rel_path(Path(resp["work_dir"])) if resp.get("work_dir") else self._rel_path(self._active_work_dir)
             return resp
         except Exception as e:
             hist = self._read_disk_history_tail(50)
@@ -762,6 +929,7 @@ class ComputeJobManager:
                 "ok": False,
                 "connected": False,
                 "process_running": proc_running,
+                "work_dir": self._rel_path(self._active_work_dir),
                 "error": str(e),
                 "logs": logs,
                 "episode_history": hist,

@@ -33,6 +33,7 @@ from cover_real.runtime import (
     init_wandb_run,
     make_wandb_histogram,
 )
+from cover_real.runtime.learner_engine import allocate_run_work_dir, find_latest_run_work_dir
 from cover_real.runtime.wandb_utils import default_run_name
 
 
@@ -115,6 +116,12 @@ def main():
     parser.add_argument("--bc-ckpt", type=str, default=None)
     parser.add_argument("--e2c-dir", type=str, default=None)
     parser.add_argument("--work-dir", type=str, default=None)
+    parser.add_argument(
+        "--run-label",
+        type=str,
+        default=None,
+        help="Optional label appended to new outputs/<dataset>/runs/<timestamp>_<label> folder",
+    )
     parser.add_argument("--host", type=str, default=None, help="Bind IP (default: ipc.bind_host or 0.0.0.0)")
     parser.add_argument("--port", type=int, default=None, help="ZMQ ROUTER port (default: ipc.port or 6120)")
     parser.add_argument("--broadcast-port", type=int, default=None, help="ZMQ PUB weight port (default: port+1)")
@@ -168,7 +175,16 @@ def main():
         if not bc_ckpt.exists() and legacy_bc.exists():
             bc_ckpt = legacy_bc
     e2c_dir = Path(args.e2c_dir or (REPO_ROOT / "checkpoints" / ds_name / "e2c"))
-    work_dir = Path(args.work_dir or (REPO_ROOT / "outputs" / ds_name))
+    if args.work_dir:
+        work_dir = Path(args.work_dir)
+    elif args.resume:
+        work_dir = find_latest_run_work_dir(REPO_ROOT / "outputs", ds_name) or (REPO_ROOT / "outputs" / ds_name)
+    else:
+        work_dir = allocate_run_work_dir(
+            REPO_ROOT / "outputs",
+            ds_name,
+            run_label=args.run_label or args.wandb_name,
+        )
 
     agent_cfg, algo_cfg = build_rl_configs(cfg, device=args.device)
     if args.warmup_mode is not None:
@@ -227,6 +243,13 @@ def main():
         e2c_dir=resolved_e2c_dir,
         ddim_steps=cfg.get("bc", {}).get("ddim_steps"),
         resume=args.resume,
+        run_meta_extra={"config_path": str(args.config), "wandb_name": args.wandb_name},
+    )
+
+    wb_default_name = (
+        work_dir.name
+        if work_dir.parent.name == "runs"
+        else default_run_name(f"{ds_name}_residual_{algo_cfg.warmup_mode}_utd{algo_cfg.target_utd:g}")
     )
 
     wb, wb_run = init_wandb_run(
@@ -245,7 +268,11 @@ def main():
             "progressive_exploration_granularity": algo_cfg.progressive_exploration_granularity,
             "target_utd": algo_cfg.target_utd,
             "learning_starts": algo_cfg.learning_starts,
+            "critic_warmup_steps": algo_cfg.critic_warmup_steps,
+            "actor_lr_warmup_steps": algo_cfg.actor_lr_warmup_steps,
+            "mask_gripper_residual": agent_cfg.actor.mask_gripper_residual,
             "e2c_mode": algo_cfg.e2c_mode,
+            "ref_horizon": algo_cfg.ref_horizon,
             "device": args.device,
             "resume": args.resume,
         },
@@ -254,7 +281,7 @@ def main():
         entity=args.wandb_entity,
         mode=args.wandb_mode,
         disabled=args.no_wandb,
-        default_name=default_run_name(f"{ds_name}_residual_{algo_cfg.warmup_mode}_utd{algo_cfg.target_utd:g}"),
+        default_name=wb_default_name,
         tags=["residual_rl", algo_cfg.e2c_mode, ds_name],
     )
     if wb is not None:

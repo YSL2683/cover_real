@@ -5,6 +5,7 @@ let _pollInFlight = false;
 let _pollTimer = null;
 let _baseEvalHistSeq = 0;
 let _lastAppliedHistSeq = 0;
+let _availableRuns = [];
 
 function scheduleNextPoll(delayMs = 600) {
   if (_pollTimer) clearTimeout(_pollTimer);
@@ -229,6 +230,125 @@ function onBcDatasetChange() {
   syncSavePathFromDataset("bc-dataset-dir", "bc-output-path", "base");
 }
 
+function updateNewRunPreview() {
+  const prevEl = document.getElementById("rl-new-run-preview");
+  if (!prevEl) return;
+  const dsName = extractDatasetName(getSelectedPath("rl-dataset-dir")) || "piper_task";
+  const rawLabel = (document.getElementById("rl-run-label")?.value || "").trim();
+  const safeLabel = rawLabel
+    .replace(/[^A-Za-z0-9._-]+/g, "_")
+    .replace(/^[._-]+|[._-]+$/g, "")
+    .slice(0, 48);
+  const suffix = safeLabel ? `_${safeLabel}` : "";
+  prevEl.textContent = `생성 경로: outputs/${dsName}/runs/<YYYYMMDD_HHMMSS>${suffix}`;
+}
+
+function _formatRunOptionLabel(run) {
+  const eps = run.online_episodes ?? 0;
+  const steps = Number(run.online_steps ?? 0).toLocaleString();
+  const srPct = Math.round((run.best_ma_sr ?? 0) * 100);
+  const bcStr = run.bc_ckpt_name ? ` · ${run.bc_ckpt_name}` : "";
+  const legacyTag = run.is_legacy ? " [legacy]" : "";
+  return `${run.task_name}/${run.name}${legacyTag} (${eps} eps · ${steps} steps · best SR ${srPct}%${bcStr})`;
+}
+
+function _syncRlResumeRunSelect(runs, workDirs, defaultWorkDir) {
+  const sel = document.getElementById("rl-work-dir");
+  if (!sel) return;
+  const options = [];
+  const seen = new Set();
+  (runs || []).forEach((run) => {
+    if (!run || !run.path || seen.has(run.path)) return;
+    seen.add(run.path);
+    options.push({ value: run.path, label: _formatRunOptionLabel(run) });
+  });
+  (workDirs || []).forEach((w) => {
+    if (!w || seen.has(w)) return;
+    seen.add(w);
+    options.push({ value: w, label: w });
+  });
+  const pinnedVal = sel.dataset.pinnedValue || "";
+  if (pinnedVal && !seen.has(pinnedVal)) {
+    options.unshift({ value: pinnedVal, label: pinnedVal });
+    seen.add(pinnedVal);
+  }
+  if (!options.length && defaultWorkDir) {
+    options.push({ value: defaultWorkDir, label: `${defaultWorkDir} (기본값)` });
+  }
+  options.push({ value: _CUSTOM_PATH_SENTINEL, label: "직접 입력..." });
+
+  const sig = JSON.stringify(options);
+  if (sel.dataset.optionsSig === sig) {
+    onRlResumeRunChange({ autoSyncDeps: false });
+    return;
+  }
+  const prev = sel.value;
+  sel.dataset.optionsSig = sig;
+  sel.innerHTML = options
+    .map((o) => `<option value="${o.value.replace(/"/g, "&quot;")}">${o.label}</option>`)
+    .join("");
+  if (prev && (seen.has(prev) || prev === _CUSTOM_PATH_SENTINEL)) {
+    sel.value = prev;
+  } else if (options.length > 1) {
+    sel.value = options[0].value;
+  }
+  onPathSelectChange("rl-work-dir");
+  onRlResumeRunChange({ autoSyncDeps: false });
+}
+
+function onRlRunModeChange() {
+  const modeEl = document.getElementById("rl-run-mode");
+  const newBox = document.getElementById("rl-new-run-box");
+  const resBox = document.getElementById("rl-resume-run-box");
+  const isResume = Boolean(modeEl && modeEl.value === "resume");
+  if (newBox) newBox.classList.toggle("hidden", isResume);
+  if (resBox) resBox.classList.toggle("hidden", !isResume);
+  if (isResume) {
+    onRlResumeRunChange({ autoSyncDeps: true });
+  } else {
+    updateNewRunPreview();
+  }
+}
+
+function onRlResumeRunChange(opts = {}) {
+  const autoSyncDeps = opts.autoSyncDeps !== undefined ? Boolean(opts.autoSyncDeps) : true;
+  onPathSelectChange("rl-work-dir");
+  const box = document.getElementById("rl-resume-meta-box");
+  const selectedPath = getSelectedPath("rl-work-dir");
+  const run = (_availableRuns || []).find((r) => r && r.path === selectedPath);
+  if (!run) {
+    if (box) {
+      box.textContent = selectedPath
+        ? `선택 경로: ${selectedPath} (run_meta.json 없음)`
+        : "이어할 기존 실험 폴더를 선택하세요.";
+      box.style.color = "";
+    }
+    return;
+  }
+  if (autoSyncDeps) {
+    if (run.dataset_dir) setSelectOrInsert("rl-dataset-dir", run.dataset_dir);
+    if (run.e2c_dir) setSelectOrInsert("rl-e2c-dir", run.e2c_dir);
+    if (run.bc_ckpt) setSelectOrInsert("rl-bc-ckpt", run.bc_ckpt);
+  }
+  if (box) {
+    const curBc = getSelectedPath("rl-bc-ckpt") || "";
+    const curBcName = extractDatasetName(curBc);
+    const curDsName = extractDatasetName(getSelectedPath("rl-dataset-dir"));
+    const warns = [];
+    if (run.bc_ckpt_name && curBcName && run.bc_ckpt_name !== curBcName) {
+      warns.push(`BC 체크포인트 불일치 (기록=${run.bc_ckpt_name}, 선택=${curBcName})`);
+    }
+    if (run.dataset_name && curDsName && run.dataset_name !== curDsName) {
+      warns.push(`Dataset 불일치 (기록=${run.dataset_name}, 선택=${curDsName})`);
+    }
+    const summary =
+      `기록 정보: dataset=${run.dataset_name || "-"} · bc=${run.bc_ckpt_name || "-"} · ` +
+      `e2c=${run.e2c_dir || "-"} · ${run.online_episodes} eps (${run.online_steps} steps)`;
+    box.textContent = warns.length ? `${summary} · 경고: ${warns.join(" / ")}` : summary;
+    box.style.color = warns.length ? "#f87171" : "";
+  }
+}
+
 function onRlDatasetChange() {
   onPathSelectChange("rl-dataset-dir");
   const dsName = extractDatasetName(getSelectedPath("rl-dataset-dir"));
@@ -240,7 +360,7 @@ function onRlDatasetChange() {
   const hasLegacy = bcSel && Array.from(bcSel.options).some((o) => o.value === legacyPt);
   const hasBase = bcSel && Array.from(bcSel.options).some((o) => o.value === basePt);
   setSelectOrInsert("rl-bc-ckpt", !hasBase && hasLegacy ? legacyPt : basePt);
-  setSelectOrInsert("rl-work-dir", `outputs/${dsName}`);
+  updateNewRunPreview();
 }
 
 function applyConfigFieldsToForm(cfgObj) {
@@ -354,10 +474,17 @@ function startBcTrain() {
   });
 }
 
-function startLearner() {
-  apiPost("/api/compute/learner_start", {
+async function startLearner() {
+  const runModeEl = document.getElementById("rl-run-mode");
+  const runMode = runModeEl ? runModeEl.value : "new";
+  const isResume = runMode === "resume";
+  const runLabel = !isResume ? _optInput("rl-run-label") : undefined;
+  const workDir = isResume ? getSelectedPath("rl-work-dir") : undefined;
+  const res = await apiPost("/api/compute/learner_start", {
     config_path: getSelectedPath("train-config-path"),
-    resume: document.getElementById("rl-resume").checked,
+    run_mode: runMode,
+    resume: isResume,
+    run_label: runLabel,
     warmup_mode: document.getElementById("rl-warmup-mode").value,
     warmup_pure_base_episodes: Number(document.getElementById("rl-pure-eps").value),
     random_action_noise_scale: Number(document.getElementById("rl-noise-scale").value),
@@ -372,10 +499,13 @@ function startLearner() {
     dataset_dir: getSelectedPath("rl-dataset-dir"),
     bc_ckpt: getSelectedPath("rl-bc-ckpt"),
     e2c_dir: getSelectedPath("rl-e2c-dir"),
-    work_dir: getSelectedPath("rl-work-dir"),
+    work_dir: workDir,
     wandb_project: _optInput("rl-wandb-project"),
     wandb_name: _optInput("rl-wandb-name"),
   });
+  if (res && res.ok && res.work_dir) {
+    setAlert(`Learner 시작 (${isResume ? "이어하기" : "새 실험"}): ${res.work_dir}`);
+  }
 }
 
 function applyLiveWarmup(forceFinish) {
@@ -815,6 +945,11 @@ async function pollState({ force = false } = {}) {
     if (trainCfgBadge) trainCfgBadge.textContent = `적용 중: ${activeCfgPath}`;
     const rlCfgBadge = document.getElementById("rl-config-badge");
     if (rlCfgBadge) rlCfgBadge.textContent = activeCfgPath;
+    const rlWorkBadge = document.getElementById("rl-active-work-dir");
+    if (rlWorkBadge) {
+      const wStr = lr.work_dir || (c.artifacts && c.artifacts.defaults && c.artifacts.defaults.work_dir) || "-";
+      rlWorkBadge.textContent = wStr;
+    }
 
     if (c.artifacts) {
       const ds = c.artifacts.dataset || {};
@@ -824,13 +959,14 @@ async function pollState({ force = false } = {}) {
       const avBc = c.artifacts.available_bc_ckpts || [];
       const avE2c = c.artifacts.available_e2c_dirs || [];
       const avWork = c.artifacts.available_work_dirs || [];
+      _availableRuns = c.artifacts.available_runs || [];
       document.getElementById("server-artifacts-box").textContent =
         `Server 기본 데이터셋: ${ds.exists ? `${ds.num_episodes} eps (${ds.total_frames} frames)` : "없음"}\n` +
         `LaNE(decoupled): ${c.artifacts.e2c_decoupled_ready ? "Ready" : "-"} | ` +
         `LaNE(unified): ${c.artifacts.e2c_unified_ready ? "Ready" : "-"} | ` +
         `Diffusion BC: ${c.artifacts.bc_ready ? "Ready" : "-"} | ` +
         `best_actor: ${c.artifacts.best_actor_ready ? "Ready" : "-"}\n` +
-        `탐지된 리소스: Dataset ${avDs.length}개 · BC ckpt ${avBc.length}개 · E2C ${avE2c.length}개 · Work ${avWork.length}개`;
+        `탐지된 리소스: Dataset ${avDs.length}개 · BC ckpt ${avBc.length}개 · E2C ${avE2c.length}개 · Runs ${_availableRuns.length}개`;
 
       const def = Object.assign({}, fallbackDefaults, c.artifacts.defaults || {});
       _syncPathSelect("train-config-path", avCfg, def.config_path);
@@ -841,7 +977,8 @@ async function pollState({ force = false } = {}) {
       _syncPathSelect("rl-dataset-dir", avDs, def.dataset_dir);
       _syncPathSelect("rl-bc-ckpt", avBc, def.bc_ckpt);
       _syncPathSelect("rl-e2c-dir", avE2c, def.e2c_dir);
-      _syncPathSelect("rl-work-dir", avWork, def.work_dir);
+      _syncRlResumeRunSelect(_availableRuns, avWork, def.work_dir);
+      updateNewRunPreview();
 
       const localBeCkpts = (r && r.base_eval && r.base_eval.available_local_ckpts) || [];
       const mergedBeCkpts = Array.from(new Set([...(avBc || []), ...localBeCkpts])).sort();
@@ -871,7 +1008,9 @@ async function pollState({ force = false } = {}) {
       _syncPathSelect("rl-dataset-dir", [], fallbackDefaults.dataset_dir);
       _syncPathSelect("rl-bc-ckpt", [], fallbackDefaults.bc_ckpt);
       _syncPathSelect("rl-e2c-dir", [], fallbackDefaults.e2c_dir);
-      _syncPathSelect("rl-work-dir", [], fallbackDefaults.work_dir);
+      _availableRuns = [];
+      _syncRlResumeRunSelect([], [], fallbackDefaults.work_dir);
+      updateNewRunPreview();
       const localBeCkpts = (r && r.base_eval && r.base_eval.available_local_ckpts) || [];
       _syncPathSelect("base-eval-ckpt", localBeCkpts, fallbackDefaults.bc_ckpt);
 

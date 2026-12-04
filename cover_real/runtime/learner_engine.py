@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import re
 import shutil
 import threading
 import time
@@ -29,44 +32,94 @@ from cover_real.rl.utils import schedule
 from cover_real.runtime.ipc import EpisodeServer
 
 
+def _sanitize_path_component(raw: str, *, max_len: int = 48, fallback: str = "run") -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", str(raw or "").strip()).strip("._-")
+    return cleaned[:max_len] if cleaned else fallback
+
+
+def _resolve_shared_offline_cache_root(work_dir: str | Path) -> Path:
+    resolved = Path(work_dir).resolve()
+    for cand in (resolved, *resolved.parents):
+        if cand.name == "outputs":
+            return cand / ".offline_rb_cache"
+    return resolved.parent / ".offline_rb_cache"
+
+
+def has_rl_run_artifacts(work_dir: str | Path) -> bool:
+    d = Path(work_dir)
+    if not d.exists() or not d.is_dir():
+        return False
+    if (d / "checkpoints" / "agent_latest.pt").is_file() or (d / "metrics_history.jsonl").is_file():
+        return True
+    ep_dir = d / "online_episodes"
+    return ep_dir.is_dir() and any(ep_dir.glob("online_ep_*.npz"))
+
+
+def allocate_run_work_dir(
+    outputs_root: str | Path,
+    task_or_ds_name: str,
+    run_label: str | None = None,
+) -> Path:
+    safe_task = _sanitize_path_component(task_or_ds_name, max_len=64, fallback="piper_task")
+    runs_dir = Path(outputs_root) / safe_task / "runs"
+    ts = time.strftime("%Y%m%d_%H%M%S")
+    safe_label = _sanitize_path_component(run_label, max_len=48, fallback="") if run_label and str(run_label).strip() else ""
+    base_name = f"{ts}_{safe_label}" if safe_label else ts
+    cand = runs_dir / base_name
+    suffix = 1
+    while cand.exists():
+        cand = runs_dir / f"{base_name}_{suffix:02d}"
+        suffix += 1
+    return cand
+
+
+def find_latest_run_work_dir(outputs_root: str | Path, task_or_ds_name: str) -> Path | None:
+    root = Path(outputs_root)
+    base = root / task_or_ds_name
+    runs_dir = base / "runs"
+    if runs_dir.is_dir():
+        candidates = sorted(
+            [p for p in runs_dir.iterdir() if p.is_dir() and not p.name.startswith(".") and has_rl_run_artifacts(p)],
+            key=lambda p: p.name,
+            reverse=True,
+        )
+        if candidates:
+            return candidates[0]
+    if has_rl_run_artifacts(base):
+        return base
+    return None
+
+
 def _build_offline_cache_fingerprint(
     *,
     dataset_dir: str | Path,
     dataset: EpisodeDataset,
     num_offline_episodes: int | None,
-    bc_ckpt_path: str | Path,
-    ddim_steps: int | None,
     algo_cfg: RLAlgoConfig,
     action_scale: float,
     embed_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None,
+    bc_ckpt_path: str | Path | None = None,
+    ddim_steps: int | None = None,
 ) -> dict[str, Any]:
+    del bc_ckpt_path, ddim_steps
     ds_dir_resolved = Path(dataset_dir).resolve()
     meta_path = ds_dir_resolved / "meta.json"
-    bc_path = Path(bc_ckpt_path).resolve()
     try:
-        meta_st = meta_path.stat()
-        meta_size, meta_mtime_ns = int(meta_st.st_size), int(meta_st.st_mtime_ns)
+        meta_bytes = meta_path.read_bytes() if meta_path.is_file() else None
     except OSError:
-        meta_size, meta_mtime_ns = 0, 0
-    try:
-        bc_st = bc_path.stat()
-        bc_size, bc_mtime_ns = int(bc_st.st_size), int(bc_st.st_mtime_ns)
-    except OSError:
-        bc_size, bc_mtime_ns = 0, 0
+        meta_bytes = None
+    meta_size = len(meta_bytes) if meta_bytes is not None else 0
+    meta_sha256 = hashlib.sha256(meta_bytes).hexdigest() if meta_bytes is not None else None
 
     ep_lengths = [int(ep["state"].shape[0]) for ep in dataset.episodes]
     return {
-        "version": 1,
-        "dataset_dir": str(ds_dir_resolved),
+        "version": 2,
+        "dataset_name": ds_dir_resolved.name,
         "num_episodes": int(dataset.num_episodes),
         "num_offline_episodes": int(num_offline_episodes) if num_offline_episodes is not None else None,
         "episode_lengths": ep_lengths,
         "meta_size": meta_size,
-        "meta_mtime_ns": meta_mtime_ns,
-        "bc_ckpt": str(bc_path),
-        "bc_size": bc_size,
-        "bc_mtime_ns": bc_mtime_ns,
-        "ddim_steps": int(ddim_steps) if ddim_steps is not None else None,
+        "meta_sha256": meta_sha256,
         "n_step": int(algo_cfg.n_step),
         "gamma": float(algo_cfg.gamma),
         "action_scale": float(action_scale),
@@ -75,6 +128,37 @@ def _build_offline_cache_fingerprint(
             getattr(embed_fn, "__name__", type(embed_fn).__name__) if embed_fn is not None else None
         ),
     }
+
+
+def _offline_cache_key(fingerprint: dict[str, Any]) -> str:
+    raw_name = str(fingerprint.get("dataset_name") or "dataset")
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_name).strip("._") or "dataset"
+    digest = hashlib.sha256(json.dumps(fingerprint, sort_keys=True).encode("utf-8")).hexdigest()[:12]
+    return f"{safe_name}_{digest}"
+
+
+def _offline_cache_matches(stored_meta: dict[str, Any], fingerprint: dict[str, Any]) -> bool:
+    if not isinstance(stored_meta, dict):
+        return False
+    shared_keys = (
+        "num_episodes",
+        "num_offline_episodes",
+        "episode_lengths",
+        "meta_size",
+        "n_step",
+        "gamma",
+        "action_scale",
+        "has_dino",
+        "embed_fn_name",
+    )
+    if any(stored_meta.get(k) != fingerprint.get(k) for k in shared_keys):
+        return False
+    if stored_meta.get("version") == 2 or "meta_sha256" in stored_meta:
+        return (
+            stored_meta.get("dataset_name") == fingerprint.get("dataset_name")
+            and stored_meta.get("meta_sha256") == fingerprint.get("meta_sha256")
+        )
+    return Path(str(stored_meta.get("dataset_dir", ""))).name == fingerprint.get("dataset_name")
 
 
 class LearnerEngine:
@@ -101,6 +185,7 @@ class LearnerEngine:
         resume: bool = False,
         embed_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
         use_offline_cache: bool = True,
+        run_meta_extra: dict[str, Any] | None = None,
     ):
         self.agent_cfg = agent_cfg
         self.algo_cfg = algo_cfg
@@ -150,26 +235,36 @@ class LearnerEngine:
             scratch_dir=offline_scratch,
         )
 
-        offline_cache_dir = self.work_dir / "offline_rb_cache"
-        offline_cache_meta = self.work_dir / "offline_rb_cache_meta.json"
+        shared_cache_root = _resolve_shared_offline_cache_root(self.work_dir)
         fingerprint = _build_offline_cache_fingerprint(
             dataset_dir=dataset_dir,
             dataset=dataset,
             num_offline_episodes=num_offline_episodes,
-            bc_ckpt_path=bc_ckpt_path,
-            ddim_steps=ddim_steps,
             algo_cfg=algo_cfg,
             action_scale=agent_cfg.actor.action_scale,
             embed_fn=embed_fn,
         )
+        cache_key = _offline_cache_key(fingerprint)
+        shared_cache_dir = shared_cache_root / cache_key
+        shared_cache_meta = shared_cache_root / f"{cache_key}.meta.json"
+        legacy_cache_dir = self.work_dir / "offline_rb_cache"
+        legacy_cache_meta = self.work_dir / "offline_rb_cache_meta.json"
         has_dino = bool(fingerprint["has_dino"])
         self.offline_cache_hit = False
+        self.offline_cache_path: Path | None = None
 
-        if use_offline_cache and expected_offline_len > 0 and offline_cache_meta.is_file() and offline_cache_dir.is_dir():
-            try:
-                stored_meta = json.loads(offline_cache_meta.read_text(encoding="utf-8"))
-                if stored_meta == fingerprint:
-                    cached_td = TensorDict.load_memmap(str(offline_cache_dir))
+        if use_offline_cache and expected_offline_len > 0:
+            for cand_dir, cand_meta in (
+                (shared_cache_dir, shared_cache_meta),
+                (legacy_cache_dir, legacy_cache_meta),
+            ):
+                if not (cand_meta.is_file() and cand_dir.is_dir()):
+                    continue
+                try:
+                    stored_meta = json.loads(cand_meta.read_text(encoding="utf-8"))
+                    if not _offline_cache_matches(stored_meta, fingerprint):
+                        continue
+                    cached_td = TensorDict.load_memmap(str(cand_dir))
                     if len(cached_td) == expected_offline_len and (
                         not has_dino
                         or ("dino" in cached_td.keys() and ("next", "dino") in cached_td.keys(include_nested=True))
@@ -181,23 +276,25 @@ class LearnerEngine:
                         )
                         if len(self.offline_rb) == expected_offline_len and has_stored_dino:
                             self.offline_cache_hit = True
+                            self.offline_cache_path = cand_dir
                             print(
                                 f"[Learner] Loaded cached offline buffer ({len(self.offline_rb)} steps) "
-                                f"from {offline_cache_dir}",
+                                f"for dataset '{fingerprint['dataset_name']}' from {cand_dir}",
                                 flush=True,
                             )
-            except Exception as exc:
-                print(
-                    f"[Learner] Warning: failed to load offline buffer cache ({exc}); rebuilding...",
-                    flush=True,
-                )
-                self.offline_cache_hit = False
-                shutil.rmtree(offline_scratch, ignore_errors=True)
-                self.offline_rb = make_replay_buffer(
-                    max_size=est_offline,
-                    batch_size=max(1, self.offline_batch_size),
-                    scratch_dir=offline_scratch,
-                )
+                            break
+                except Exception as exc:
+                    print(
+                        f"[Learner] Warning: failed to load offline buffer cache ({exc}); rebuilding...",
+                        flush=True,
+                    )
+                    self.offline_cache_hit = False
+                    shutil.rmtree(offline_scratch, ignore_errors=True)
+                    self.offline_rb = make_replay_buffer(
+                        max_size=est_offline,
+                        batch_size=max(1, self.offline_batch_size),
+                        scratch_dir=offline_scratch,
+                    )
 
         if not self.offline_cache_hit:
             base_policy = load_policy_from_payload(bc_payload_cpu, device=self.device, ddim_steps=ddim_steps)
@@ -253,17 +350,20 @@ class LearnerEngine:
         if not self.offline_cache_hit:
             self.lane_shaper.precompute_buffer_dino(self.offline_rb)
             if use_offline_cache and len(self.offline_rb) > 0:
-                tmp_cache = self.work_dir / ".offline_rb_cache.tmp"
-                tmp_meta = self.work_dir / ".offline_rb_cache_meta.json.tmp"
+                shared_cache_root.mkdir(parents=True, exist_ok=True)
+                tmp_cache = shared_cache_root / f".{cache_key}.tmp.{os.getpid()}"
+                tmp_meta = shared_cache_root / f".{cache_key}.meta.tmp.{os.getpid()}"
                 try:
                     shutil.rmtree(tmp_cache, ignore_errors=True)
                     self.offline_rb[: len(self.offline_rb)].memmap(str(tmp_cache), copy_existing=True)
-                    shutil.rmtree(offline_cache_dir, ignore_errors=True)
-                    tmp_cache.replace(offline_cache_dir)
-                    tmp_meta.write_text(json.dumps(fingerprint, sort_keys=True), encoding="utf-8")
-                    tmp_meta.replace(offline_cache_meta)
+                    shutil.rmtree(shared_cache_dir, ignore_errors=True)
+                    tmp_cache.replace(shared_cache_dir)
+                    meta_payload = {**fingerprint, "built_with_bc_ckpt": Path(bc_ckpt_path).name}
+                    tmp_meta.write_text(json.dumps(meta_payload, sort_keys=True), encoding="utf-8")
+                    tmp_meta.replace(shared_cache_meta)
+                    self.offline_cache_path = shared_cache_dir
                     print(
-                        f"[Learner] Saved offline buffer cache ({len(self.offline_rb)} steps) -> {offline_cache_dir}",
+                        f"[Learner] Saved shared offline buffer cache ({len(self.offline_rb)} steps) -> {shared_cache_dir}",
                         flush=True,
                     )
                 except Exception as exc:
@@ -303,8 +403,51 @@ class LearnerEngine:
         self._weight_seq = 0
         self._latest_weights_payload: dict[str, Any] = {}
 
+        self.run_meta_path = self.work_dir / "run_meta.json"
+        self.resume_warnings: list[str] = []
+        prev_run_meta: dict[str, Any] = {}
+        if resume and self.run_meta_path.is_file():
+            try:
+                loaded_meta = json.loads(self.run_meta_path.read_text(encoding="utf-8"))
+                if isinstance(loaded_meta, dict):
+                    prev_run_meta = loaded_meta
+            except Exception as exc:
+                self.resume_warnings.append(f"Failed to read previous run_meta.json: {exc}")
+
+        if resume and prev_run_meta:
+            prev_bc = prev_run_meta.get("bc_ckpt_name") or (
+                Path(str(prev_run_meta["bc_ckpt"])).name if prev_run_meta.get("bc_ckpt") else None
+            )
+            cur_bc = Path(bc_ckpt_path).name
+            if prev_bc and prev_bc != cur_bc:
+                msg = (
+                    f"--resume bc_ckpt mismatch: previous run used '{prev_bc}', "
+                    f"current start passed '{cur_bc}'."
+                )
+                self.resume_warnings.append(msg)
+                print(f"[Learner] WARNING: {msg}", flush=True)
+            prev_ds = prev_run_meta.get("dataset_name") or (
+                Path(str(prev_run_meta["dataset_dir"])).name if prev_run_meta.get("dataset_dir") else None
+            )
+            cur_ds = Path(dataset_dir).resolve().name
+            if prev_ds and prev_ds != cur_ds:
+                msg = (
+                    f"--resume dataset_dir mismatch: previous run used '{prev_ds}', "
+                    f"current start passed '{cur_ds}'."
+                )
+                self.resume_warnings.append(msg)
+                print(f"[Learner] WARNING: {msg}", flush=True)
+
         if resume:
             self._restore_state()
+
+        self._write_run_meta(
+            dataset_dir=dataset_dir,
+            bc_ckpt_path=bc_ckpt_path,
+            e2c_dir=e2c_dir,
+            prev_meta=prev_run_meta,
+            extra=run_meta_extra,
+        )
 
         self._publish_weights()
 
@@ -312,6 +455,47 @@ class LearnerEngine:
         self.server.set_rpc_handler("get_weights", self._rpc_get_weights)
         self.server.set_rpc_handler("get_status", self._rpc_get_status)
         self.server.set_rpc_handler("set_warmup", self._rpc_set_warmup)
+
+    def _write_run_meta(
+        self,
+        *,
+        dataset_dir: str | Path,
+        bc_ckpt_path: str | Path,
+        e2c_dir: str | Path | None,
+        prev_meta: dict[str, Any] | None = None,
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        now_iso = time.strftime("%Y-%m-%dT%H:%M:%S")
+        prev = prev_meta if isinstance(prev_meta, dict) else {}
+        payload: dict[str, Any] = {
+            "version": 1,
+            "created_at": prev.get("created_at") or now_iso,
+            "updated_at": now_iso,
+            "run_name": self.work_dir.name,
+            "dataset_dir": str(Path(dataset_dir)),
+            "dataset_name": Path(dataset_dir).resolve().name,
+            "bc_ckpt": str(Path(bc_ckpt_path)),
+            "bc_ckpt_name": Path(bc_ckpt_path).name,
+            "e2c_dir": str(Path(e2c_dir)) if e2c_dir is not None else None,
+            "e2c_mode": str(self.algo_cfg.e2c_mode),
+            "warmup_mode": str(self.algo_cfg.warmup_mode),
+            "target_utd": float(self.algo_cfg.target_utd),
+            "critic_warmup_steps": int(self.algo_cfg.critic_warmup_steps),
+            "actor_lr_warmup_steps": int(self.algo_cfg.actor_lr_warmup_steps),
+            "mask_gripper_residual": bool(self.agent_cfg.actor.mask_gripper_residual),
+            "ref_horizon": float(self.algo_cfg.ref_horizon),
+        }
+        if extra:
+            for k, v in extra.items():
+                if v is not None:
+                    payload[k] = v
+        tmp = self.run_meta_path.with_suffix(".json.tmp")
+        try:
+            tmp.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+            tmp.replace(self.run_meta_path)
+        except Exception as exc:
+            print(f"[Learner] Warning: failed to write run_meta.json: {exc}", flush=True)
+            tmp.unlink(missing_ok=True)
 
     @property
     def is_warmup_done(self) -> bool:
@@ -524,6 +708,8 @@ class LearnerEngine:
 
         return {
             "ok": True,
+            "work_dir": str(self.work_dir),
+            "resume_warnings": list(self.resume_warnings),
             "online_steps": self.online_steps,
             "online_episodes": self.online_episodes,
             "online_successes": self.online_successes,
@@ -548,6 +734,7 @@ class LearnerEngine:
             "progressive_exploration_granularity": self.algo_cfg.progressive_exploration_granularity,
             "progressive_epsilon": float(self.progressive_epsilon),
             "stddev_schedule": self.stddev_schedule,
+            "mask_gripper_residual": bool(self.agent_cfg.actor.mask_gripper_residual),
             "learning_starts": self.algo_cfg.learning_starts,
             "critic_warmup_steps": self.algo_cfg.critic_warmup_steps,
             "target_utd": self.algo_cfg.target_utd,
@@ -590,6 +777,7 @@ class LearnerEngine:
                 "progressive_exploration_granularity": self.algo_cfg.progressive_exploration_granularity,
                 "progressive_epsilon": float(self.progressive_epsilon),
                 "stddev_schedule": self.stddev_schedule,
+                "mask_gripper_residual": bool(self.agent_cfg.actor.mask_gripper_residual),
                 "moving_avg_sr": self.moving_avg_sr,
                 "best_ma_sr": self.best_ma_sr,
             }
@@ -670,6 +858,7 @@ class LearnerEngine:
                 "progressive_exploration_granularity": self.algo_cfg.progressive_exploration_granularity,
                 "progressive_epsilon": float(self.progressive_epsilon),
                 "stddev_schedule": self.stddev_schedule,
+                "mask_gripper_residual": bool(self.agent_cfg.actor.mask_gripper_residual),
                 "moving_avg_sr": self.moving_avg_sr,
                 "best_ma_sr": self.best_ma_sr,
             }
@@ -806,10 +995,23 @@ class LearnerEngine:
         return torch.cat([on_b, off_b], dim=0)
 
     def _run_critic_warmup(self) -> None:
-        for _ in range(self.algo_cfg.critic_warmup_steps):
+        total = int(self.algo_cfg.critic_warmup_steps)
+        if total <= 0:
+            self.critic_warmed_up = True
+            return
+        log_every = max(1, min(500, total // 10))
+        print(f"[Learner] Running critic warmup ({total} critic-only steps)...", flush=True)
+        for step_idx in range(1, total + 1):
             batch = self._sample_mixed_batch()
             self.lane_shaper.shape_reward(batch, step=0)
-            self.agent.update(batch, stddev=0.0, update_actor=False)
+            metrics = self.agent.update(batch, stddev=0.0, update_actor=False)
+            if step_idx == 1 or step_idx == total or step_idx % log_every == 0:
+                print(
+                    f"[Learner] Critic warmup {step_idx}/{total} | "
+                    f"critic_qt={metrics['train/critic_qt']:.4f} | "
+                    f"critic_loss={metrics['train/critic_loss']:.5f}",
+                    flush=True,
+                )
         self.critic_warmed_up = True
         self.save_checkpoint(self.ckpt_dir / "agent_latest.pt")
         self._publish_weights()
