@@ -149,6 +149,30 @@ def find_latest_run_work_dir(outputs_root: str | Path, task_or_ds_name: str) -> 
     return None
 
 
+def _hash_bc_ckpt_fast(path: Path | None) -> tuple[int, str | None]:
+    """Return (file_size, hex_sha256) quickly even for large checkpoints (>4 MB hashes head+tail+size)."""
+    if path is None or not path.is_file():
+        return 0, None
+    try:
+        size = int(path.stat().st_size)
+    except OSError:
+        return 0, None
+    h = hashlib.sha256()
+    chunk = 2 * 1024 * 1024
+    try:
+        with open(path, "rb") as fp:
+            if size <= 4 * 1024 * 1024:
+                h.update(fp.read())
+            else:
+                h.update(fp.read(chunk))
+                fp.seek(size - chunk)
+                h.update(fp.read(chunk))
+                h.update(str(size).encode("utf-8"))
+    except OSError:
+        return size, None
+    return size, h.hexdigest()
+
+
 def _build_offline_cache_fingerprint(
     *,
     dataset_dir: str | Path,
@@ -160,7 +184,6 @@ def _build_offline_cache_fingerprint(
     bc_ckpt_path: str | Path | None = None,
     ddim_steps: int | None = None,
 ) -> dict[str, Any]:
-    del bc_ckpt_path, ddim_steps
     ds_dir_resolved = Path(dataset_dir).resolve()
     meta_path = ds_dir_resolved / "meta.json"
     try:
@@ -170,15 +193,23 @@ def _build_offline_cache_fingerprint(
     meta_size = len(meta_bytes) if meta_bytes is not None else 0
     meta_sha256 = hashlib.sha256(meta_bytes).hexdigest() if meta_bytes is not None else None
 
+    bc_p = Path(bc_ckpt_path).resolve() if bc_ckpt_path is not None else None
+    bc_name = Path(bc_ckpt_path).name if bc_ckpt_path is not None else None
+    bc_size, bc_sha256 = _hash_bc_ckpt_fast(bc_p)
+
     ep_lengths = [int(ep["state"].shape[0]) for ep in dataset.episodes]
     return {
-        "version": 2,
+        "version": 3,
         "dataset_name": ds_dir_resolved.name,
         "num_episodes": int(dataset.num_episodes),
         "num_offline_episodes": int(num_offline_episodes) if num_offline_episodes is not None else None,
         "episode_lengths": ep_lengths,
         "meta_size": meta_size,
         "meta_sha256": meta_sha256,
+        "bc_ckpt_name": bc_name,
+        "bc_size": int(bc_size),
+        "bc_sha256": bc_sha256,
+        "ddim_steps": int(ddim_steps) if ddim_steps is not None else None,
         "n_step": int(algo_cfg.n_step),
         "gamma": float(algo_cfg.gamma),
         "action_scale": float(action_scale),
@@ -212,12 +243,19 @@ def _offline_cache_matches(stored_meta: dict[str, Any], fingerprint: dict[str, A
     )
     if any(stored_meta.get(k) != fingerprint.get(k) for k in shared_keys):
         return False
-    if stored_meta.get("version") == 2 or "meta_sha256" in stored_meta:
-        return (
-            stored_meta.get("dataset_name") == fingerprint.get("dataset_name")
-            and stored_meta.get("meta_sha256") == fingerprint.get("meta_sha256")
-        )
-    return Path(str(stored_meta.get("dataset_dir", ""))).name == fingerprint.get("dataset_name")
+    if stored_meta.get("version", 1) == 1 and "meta_sha256" not in stored_meta:
+        return Path(str(stored_meta.get("dataset_dir", ""))).name == fingerprint.get("dataset_name")
+    if stored_meta.get("version") != 3:
+        return False
+    v3_keys = (
+        "dataset_name",
+        "meta_sha256",
+        "bc_ckpt_name",
+        "bc_size",
+        "bc_sha256",
+        "ddim_steps",
+    )
+    return all(stored_meta.get(k) == fingerprint.get(k) for k in v3_keys)
 
 
 class LearnerEngine:
@@ -290,6 +328,7 @@ class LearnerEngine:
             "robot_type": dataset.robot_type,
             "state_dim": self.state_dim,
             "action_dim": self.action_dim,
+            "action_scale": float(agent_cfg.actor.action_scale),
             "ddim_steps": ddim_steps,
         }
 
@@ -317,6 +356,8 @@ class LearnerEngine:
             algo_cfg=algo_cfg,
             action_scale=agent_cfg.actor.action_scale,
             embed_fn=embed_fn,
+            bc_ckpt_path=bc_ckpt_path,
+            ddim_steps=ddim_steps,
         )
         cache_key = _offline_cache_key(fingerprint)
         shared_cache_dir = shared_cache_root / cache_key

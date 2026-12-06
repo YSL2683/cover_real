@@ -104,8 +104,8 @@ class RLAlgoConfig:
 
     warmup_mode: str = "noisy_base"  # "hybrid" (W1) | "noisy_base" (W2) | "pure_base" (W3)
     warmup_pure_base_episodes: int = 3
-    random_action_noise_scale: float = 0.04
-    action_noise_space: str = "joint"  # "joint" | "ee_ik"
+    random_action_noise_scale: float = 0.2
+    action_noise_space: str = "ee_ik"  # "joint" | "ee_ik"
     # Unified ~/cover OSC_POSE EE scales (1.0 == 0.05 m translation, 0.5 rad == 28.6479 deg rotation)
     # Warmup noise uses random_action_noise_scale * scale; RL explore & TD3 smoothing use stddev * scale.
     ee_pos_scale_m: float = 0.05
@@ -114,8 +114,8 @@ class RLAlgoConfig:
     ee_noise_clip_sigma: float = 3.0
     ee_ik_damping: float = 0.05
     ee_ik_max_joint_delta_deg: float = 12.0
-    stddev_max: float = 0.01
-    stddev_min: float = 0.01
+    stddev_max: float = 0.05
+    stddev_min: float = 0.05
     stddev_step: int = 100_000
     progressive_clipping_steps: int = 0
     progressive_exploration_enable: bool = False

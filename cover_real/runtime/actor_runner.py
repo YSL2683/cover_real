@@ -143,6 +143,9 @@ class ActorRunner:
             eff_ddim = int(boot_ddim)
         else:
             eff_ddim = ddim_steps
+        boot_action_scale = boot.get("action_scale")
+        if boot_action_scale is not None:
+            agent_cfg.actor.action_scale = float(boot_action_scale)
         base_policy = load_policy_from_payload(boot["bc_payload"], device=device, ddim_steps=eff_ddim)
         scaler = ActionScaler.from_dataset_stats(stats["action"], action_scale=agent_cfg.actor.action_scale)
         stdizer = StateStandardizer.from_dataset_stats(stats[STATE_KEY])

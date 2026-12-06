@@ -1450,7 +1450,7 @@ def test_web_gui_main_pose_guide_overlay_and_auto_randomize(tmp_path: Path):
         _, st = _http_json(f"{base}/api/state", "GET")
         pg = st["robot"]["pose_guide"]
         assert pg["enabled"] is True
-        assert pg["cx"] == 100.0 and pg["cy"] == 100.0
+        assert pg["cx"] == 100.0 and pg["cy"] == 75.0
         assert pg["length"] == 20.0 and pg["width"] == 10.0
         assert pg["alpha"] == 0.5
         assert 0.0 <= float(pg["angle_deg"]) < 360.0

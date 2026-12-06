@@ -341,8 +341,11 @@ def test_policy_decorator_progressive_exploration_schedule_and_eval_determinism(
     assert default_algo.actor_lr_warmup_steps == 25_000
     assert default_algo.progressive_exploration_end_steps == 20_000
     assert default_algo.progressive_exploration_granularity == "episode"
-    assert default_algo.stddev_max == 0.01
-    assert default_algo.stddev_min == 0.01
+    assert default_algo.action_noise_space == "ee_ik"
+    assert default_algo.warmup_mode == "noisy_base"
+    assert default_algo.random_action_noise_scale == 0.2
+    assert default_algo.stddev_max == 0.05
+    assert default_algo.stddev_min == 0.05
     assert ActorConfig().mask_gripper_residual is True
 
     assert compute_progressive_epsilon(0, 1500, 10000) == 0.0
@@ -353,6 +356,7 @@ def test_policy_decorator_progressive_exploration_schedule_and_eval_determinism(
 
     demo_dir, bc_ckpt = _build_demo_and_diffusion(tmp_path)
     agent_cfg, algo_cfg = _small_cfgs(
+        action_noise_space="joint",
         warmup_mode="pure_base",
         learning_starts=4,
         critic_warmup_steps=1,
@@ -487,14 +491,16 @@ def test_learner_offline_buffer_disk_cache_hit_and_invalidation(tmp_path, monkey
         meta_files = list(shared_root.glob("*.meta.json"))
         assert len(meta_files) == 1
         saved_meta = json.loads(meta_files[0].read_text(encoding="utf-8"))
-        assert saved_meta["version"] == 2
+        assert saved_meta["version"] == 3
         assert saved_meta["built_with_bc_ckpt"] == bc_ckpt.name
+        assert saved_meta["bc_ckpt_name"] == bc_ckpt.name
+        assert saved_meta["bc_sha256"] is not None
         expected_len = len(l1.offline_rb)
         expected_dino = l1.offline_rb[:expected_len]["dino"].clone()
     finally:
         s1.stop()
 
-    # 2) Warm start in different work_dir, different bc_ckpt, and different ddim_steps -> MUST reuse shared cache
+    # 2) Warm start in different work_dir with same bc_ckpt and ddim_steps -> MUST reuse shared cache
     def _fail_rebuild(*args, **kwargs):
         raise AssertionError("Cache hit must not rebuild offline buffer or recompute DINO embeddings")
 
@@ -504,12 +510,12 @@ def test_learner_offline_buffer_disk_cache_hit_and_invalidation(tmp_path, monkey
     s2 = EpisodeServer(host="127.0.0.1", port=0, broadcast_port=0)
     l2 = LearnerEngine(
         dataset_dir=demo_dir,
-        bc_ckpt_path=bc_ckpt_alt,
+        bc_ckpt_path=bc_ckpt,
         agent_cfg=agent_cfg,
         algo_cfg=algo_cfg,
         server=s2,
         work_dir=work_dir_2,
-        ddim_steps=4,
+        ddim_steps=2,
         embed_fn=_mock_dino_embed,
         use_offline_cache=True,
     )
@@ -567,8 +573,28 @@ def test_learner_offline_buffer_disk_cache_hit_and_invalidation(tmp_path, monkey
     finally:
         s_leg.stop()
 
-    # 4) Cache invalidation when dataset changes (meta.json modified) -> rebuilds cleanly
+    # 4) Cache invalidation when bc_ckpt changes -> misses cache and rebuilds with new ckpt
     monkeypatch.undo()
+    s_alt = EpisodeServer(host="127.0.0.1", port=0, broadcast_port=0)
+    l_alt = LearnerEngine(
+        dataset_dir=demo_dir,
+        bc_ckpt_path=bc_ckpt_alt,
+        agent_cfg=agent_cfg,
+        algo_cfg=algo_cfg,
+        server=s_alt,
+        work_dir=outputs_root / "alt_ckpt_work",
+        ddim_steps=2,
+        embed_fn=_mock_dino_embed,
+        use_offline_cache=True,
+    )
+    try:
+        assert l_alt.offline_cache_hit is False
+        assert l_alt.offline_cache_path != l1.offline_cache_path
+        assert len(l_alt.offline_rb) == expected_len
+    finally:
+        s_alt.stop()
+
+    # 5) Cache invalidation when dataset changes (meta.json modified) -> rebuilds cleanly
     meta_path = demo_dir / "meta.json"
     meta_obj = json.loads(meta_path.read_text(encoding="utf-8"))
     meta_obj["dataset_rev"] = 2
@@ -595,6 +621,7 @@ def test_learner_offline_buffer_disk_cache_hit_and_invalidation(tmp_path, monkey
 def test_gripper_residual_mask_syncs_and_delegates_to_base_policy(tmp_path):
     demo_dir, bc_ckpt = _build_demo_and_diffusion(tmp_path)
     agent_cfg, algo_cfg = _small_cfgs(
+        action_noise_space="joint",
         warmup_mode="noisy_base",
         learning_starts=100,
         critic_warmup_steps=2,
@@ -721,7 +748,7 @@ def test_nested_run_dir_uses_shared_outputs_cache_and_warns_on_resume_mismatch(t
     s2 = EpisodeServer(host="127.0.0.1", port=0, broadcast_port=0)
     l2 = LearnerEngine(
         dataset_dir=demo_dir,
-        bc_ckpt_path=bc_step60k,
+        bc_ckpt_path=bc_ckpt,
         agent_cfg=agent_cfg,
         algo_cfg=algo_cfg,
         server=s2,
@@ -735,7 +762,8 @@ def test_nested_run_dir_uses_shared_outputs_cache_and_warns_on_resume_mismatch(t
     finally:
         s2.stop()
 
-    # Resuming run_1 with a mismatched bc_ckpt records a clear warning
+    # Resuming run_1 with a mismatched bc_ckpt misses the prior checkpoint cache and records a warning
+    monkeypatch.undo()
     s_res = EpisodeServer(host="127.0.0.1", port=0, broadcast_port=0)
     l_res = LearnerEngine(
         dataset_dir=demo_dir,

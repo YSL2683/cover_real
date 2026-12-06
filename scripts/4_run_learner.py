@@ -125,6 +125,7 @@ def main():
     parser.add_argument("--host", type=str, default=None, help="Bind IP (default: ipc.bind_host or 0.0.0.0)")
     parser.add_argument("--port", type=int, default=None, help="ZMQ ROUTER port (default: ipc.port or 6120)")
     parser.add_argument("--broadcast-port", type=int, default=None, help="ZMQ PUB weight port (default: port+1)")
+    parser.add_argument("--action-scale", type=float, default=None, help="Residual actor action scale (default from config)")
     parser.add_argument("--warmup-mode", type=str, default=None, choices=list(VALID_WARMUP_MODES))
     parser.add_argument("--warmup-pure-base-episodes", type=int, default=None)
     parser.add_argument("--noise-scale", type=float, default=None)
@@ -200,6 +201,8 @@ def main():
         )
 
     agent_cfg, algo_cfg = build_rl_configs(cfg, device=args.device)
+    if args.action_scale is not None:
+        agent_cfg.actor.action_scale = max(1e-4, float(args.action_scale))
     if args.warmup_mode is not None:
         algo_cfg.warmup_mode = args.warmup_mode
     if args.warmup_pure_base_episodes is not None:
@@ -309,6 +312,7 @@ def main():
             "learning_starts": algo_cfg.learning_starts,
             "critic_warmup_steps": algo_cfg.critic_warmup_steps,
             "actor_lr_warmup_steps": algo_cfg.actor_lr_warmup_steps,
+            "action_scale": agent_cfg.actor.action_scale,
             "mask_gripper_residual": agent_cfg.actor.mask_gripper_residual,
             "e2c_mode": algo_cfg.e2c_mode,
             "ref_horizon": algo_cfg.ref_horizon,

@@ -112,7 +112,7 @@ agent:
   critic_lr: 1.0e-4
   critic_target_tau: 0.005
   actor:
-    action_scale: 0.1
+    action_scale: 0.03
     mask_gripper_residual: true
     actor_last_layer_init_scale: 0.0
     action_l2_reg_weight: 5.0e-5
@@ -133,8 +133,8 @@ algo:
   offline_fraction: 0.5
   warmup_mode: noisy_base          # "hybrid" (W1) | "noisy_base" (W2) | "pure_base" (W3)
   warmup_pure_base_episodes: 3
-  random_action_noise_scale: 0.04
-  action_noise_space: joint        # "joint" | "ee_ik" (apply noise in 6D EE space via URDF DLS IK)
+  random_action_noise_scale: 0.2
+  action_noise_space: ee_ik        # "joint" | "ee_ik" (apply noise in 6D EE space via URDF DLS IK)
   ee_pos_scale_m: 0.05             # Unified ~/cover OSC_POSE scale: noise_scale/stddev * 0.05 m
   ee_rot_scale_deg: 28.6479        # Unified ~/cover OSC_POSE scale: noise_scale/stddev * 0.5 rad
   ee_noise_include_rotation: true  # Whether EE noise includes 3D rotation (pos-only when false)
@@ -145,8 +145,8 @@ algo:
   progressive_exploration_start_steps: 3000
   progressive_exploration_end_steps: 20000
   progressive_exploration_granularity: episode
-  stddev_max: 0.01
-  stddev_min: 0.01
+  stddev_max: 0.05
+  stddev_min: 0.05
   moving_avg_window: 50
   reward_type: reward_pbrs_no_mask_nstep_weighted_time
   p_reward: 0.1

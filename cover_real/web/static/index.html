@@ -45,7 +45,7 @@
       <div class="pose-guide-bar">
         <label class="pg-toggle"><input id="pg-enabled" type="checkbox" checked onchange="updatePoseGuide()" /> 가이드</label>
         <label>X <input id="pg-cx" type="number" min="0" max="128" step="1" value="100" onchange="updatePoseGuide()" /></label>
-        <label>Y <input id="pg-cy" type="number" min="0" max="128" step="1" value="100" onchange="updatePoseGuide()" /></label>
+        <label>Y <input id="pg-cy" type="number" min="0" max="128" step="1" value="75" onchange="updatePoseGuide()" /></label>
         <label>L <input id="pg-length" type="number" min="2" max="128" step="1" value="20" onchange="updatePoseGuide()" /></label>
         <label>W <input id="pg-width" type="number" min="2" max="128" step="1" value="10" onchange="updatePoseGuide()" /></label>
         <button class="btn btn-secondary btn-xs" onclick="randomizePoseGuide()">방향 랜덤</button>
@@ -365,20 +365,20 @@
             </div>
             <div>
               <label>Warmup Noise Scale</label>
-              <input id="rl-noise-scale" type="number" step="0.01" min="0" value="0.04" oninput="updateEeNoisePreview()" />
+              <input id="rl-noise-scale" type="number" step="0.01" min="0" value="0.2" oninput="updateEeNoisePreview()" />
             </div>
             <div>
               <label>RL 탐색 Noise (stddev)</label>
-              <input id="rl-stddev" type="number" step="0.01" min="0" value="0.01" oninput="updateEeNoisePreview()" />
+              <input id="rl-stddev" type="number" step="0.01" min="0" value="0.05" oninput="updateEeNoisePreview()" />
             </div>
             <div>
               <label>액션 노이즈 공간 (Action Noise)</label>
               <select id="rl-noise-space" onchange="onNoiseSpaceChange()">
-                <option value="joint" selected>Joint Space (기존 관절 노이즈)</option>
-                <option value="ee_ik">EE Pose + URDF IK (End-Effector 6D)</option>
+                <option value="joint">Joint Space (기존 관절 노이즈)</option>
+                <option value="ee_ik" selected>EE Pose + URDF IK (End-Effector 6D)</option>
               </select>
             </div>
-            <div class="ee-noise-field hidden" style="grid-column: 1 / -1;">
+            <div class="ee-noise-field" style="grid-column: 1 / -1;">
               <label style="display:flex;align-items:center;gap:6px;">
                 <input id="rl-ee-include-rot" type="checkbox" checked onchange="updateEeNoisePreview()" style="width:auto;" />
                 EE 노이즈에 회전 포함 (해제 시 위치 3D만)

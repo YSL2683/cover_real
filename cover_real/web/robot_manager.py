@@ -101,7 +101,7 @@ def _draw_pose_guide(bgr: np.ndarray, pose_guide: dict[str, Any] | None) -> np.n
     scale = side / float(IMAGE_SIZE[0])
 
     cx = gx0 + float(pose_guide.get("cx", 100.0)) * scale
-    cy = gy0 + float(pose_guide.get("cy", 100.0)) * scale
+    cy = gy0 + float(pose_guide.get("cy", 75.0)) * scale
     length_px = max(2.0, float(pose_guide.get("length", 20.0)) * scale)
     width_px = max(2.0, float(pose_guide.get("width", 10.0)) * scale)
     angle_deg = float(pose_guide.get("angle_deg", 0.0)) % 360.0
@@ -440,7 +440,7 @@ class RobotSessionManager:
         self._pose_guide: dict[str, Any] = {
             "enabled": True,
             "cx": 100.0,
-            "cy": 100.0,
+            "cy": 75.0,
             "length": 20.0,
             "width": 10.0,
             "angle_deg": round(float(self._pose_guide_rng.uniform(0.0, 360.0)), 1),
@@ -2853,7 +2853,7 @@ class RobotSessionManager:
             "warmup_done": self._actor.warmup_done if self._actor is not None else False,
             "warmup_mode": self._actor.warmup_mode if self._actor is not None else self.cfg.get("algo", {}).get("warmup_mode", "noisy_base"),
             "warmup_pure_base_episodes": self._actor.warmup_pure_base_episodes if self._actor is not None else self.cfg.get("algo", {}).get("warmup_pure_base_episodes", 3),
-            "random_action_noise_scale": self._actor.random_action_noise_scale if self._actor is not None else self.cfg.get("algo", {}).get("random_action_noise_scale", 0.04),
+            "random_action_noise_scale": self._actor.random_action_noise_scale if self._actor is not None else self.cfg.get("algo", {}).get("random_action_noise_scale", 0.2),
             "learner_online_steps": self._actor.learner_online_steps if self._actor is not None else 0,
             "learner_online_episodes": self._actor.learner_online_episodes if self._actor is not None else 0,
             "learner_grad_steps": self._actor.learner_grad_steps if self._actor is not None else 0,

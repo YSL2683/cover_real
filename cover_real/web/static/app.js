@@ -536,8 +536,8 @@ async function startLearner() {
     warmup_mode: document.getElementById("rl-warmup-mode").value,
     warmup_pure_base_episodes: Number(document.getElementById("rl-pure-eps").value),
     random_action_noise_scale: Number(document.getElementById("rl-noise-scale").value),
-    action_noise_space: document.getElementById("rl-noise-space")?.value || "joint",
-    stddev: Number(document.getElementById("rl-stddev")?.value || 0.01),
+    action_noise_space: document.getElementById("rl-noise-space")?.value || "ee_ik",
+    stddev: Number(document.getElementById("rl-stddev")?.value || 0.05),
     ee_noise_include_rotation: Boolean(document.getElementById("rl-ee-include-rot")?.checked),
     learning_starts: Number(document.getElementById("rl-learning-starts").value),
     target_utd: Number(document.getElementById("rl-utd").value),
@@ -564,8 +564,8 @@ function applyLiveWarmup(forceFinish) {
     warmup_mode: document.getElementById("rl-warmup-mode").value,
     warmup_pure_base_episodes: Number(document.getElementById("rl-pure-eps").value),
     random_action_noise_scale: Number(document.getElementById("rl-noise-scale").value),
-    action_noise_space: document.getElementById("rl-noise-space")?.value || "joint",
-    stddev: Number(document.getElementById("rl-stddev")?.value || 0.01),
+    action_noise_space: document.getElementById("rl-noise-space")?.value || "ee_ik",
+    stddev: Number(document.getElementById("rl-stddev")?.value || 0.05),
     ee_noise_include_rotation: Boolean(document.getElementById("rl-ee-include-rot")?.checked),
     progressive_exploration_enable: document.getElementById("rl-prog-enable").value === "true",
     progressive_exploration_start_steps: Number(document.getElementById("rl-prog-start").value),
@@ -1296,7 +1296,7 @@ async function updatePoseGuide() {
   const res = await apiPost("/api/robot/pose_guide_set", {
     enabled: enEl ? Boolean(enEl.checked) : true,
     cx: cxEl ? Number(cxEl.value) : 100,
-    cy: cyEl ? Number(cyEl.value) : 100,
+    cy: cyEl ? Number(cyEl.value) : 75,
     length: lenEl ? Number(lenEl.value) : 20,
     width: widEl ? Number(widEl.value) : 10,
   });
@@ -2872,4 +2872,5 @@ document.addEventListener("keydown", (e) => {
   else if (keyLower === "x") judgeEpisode("discarded");
 });
 
+onNoiseSpaceChange();
 pollState();
