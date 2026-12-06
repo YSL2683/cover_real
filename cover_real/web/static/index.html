@@ -462,13 +462,13 @@
           </div>
           <p class="muted">가중치는 에피소드 종료/리셋 경계(`IDLE_READY`)에서만 무지연 스왑됩니다 (ResFiT + AgentLace 하이브리드).</p>
           <div class="list-box rl-sync-box" id="rl-sync-box" style="margin-top:10px">
-            <div class="card-head" style="margin-bottom:8px">
+            <div class="card-head">
               <span>비동기 Learner · 1-슬롯 가중치 버퍼 상태</span>
               <span id="rl-learner-state-badge" class="rl-status-badge">Learner 미연결</span>
             </div>
             <div class="progress-track"><div id="rl-utd-bar" class="progress-fill"></div></div>
             <div id="rl-utd-text" class="rl-sync-line">UTD 예산: 0 / 0 grad steps (주기: 50 step마다 publish)</div>
-            <div id="rl-weight-sync-text" class="rl-sync-line" style="margin-top:6px">
+            <div id="rl-weight-sync-text" class="rl-sync-line" style="margin-top:2px">
               Actor 적용: #- | 1-슬롯 버퍼: 비어있음 | Learner 발행: #-
             </div>
           </div>
