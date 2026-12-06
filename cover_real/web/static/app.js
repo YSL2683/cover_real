@@ -1875,6 +1875,250 @@ async function pollState({ force = false } = {}) {
       detailEl.textContent = detail;
     }
 
+    function _evalStddevSchedule(schdl, step, fallback) {
+      if (schdl == null) return Number(fallback || 0);
+      const asNum = Number(schdl);
+      if (Number.isFinite(asNum)) return asNum;
+      const m = String(schdl).match(/^linear\((.+),(.+),(.+)\)$/);
+      if (m) {
+        const init = Number(m[1]);
+        const fin = Number(m[2]);
+        const dur = Math.max(1.0, Number(m[3]));
+        const mix = Math.min(1.0, Math.max(0.0, Number(step || 0) / dur));
+        if (Number.isFinite(init) && Number.isFinite(fin)) {
+          return (1.0 - mix) * init + mix * fin;
+        }
+      }
+      return Number(fallback || 0);
+    }
+
+    function _formatNoiseSpaceText(noiseSpace, includeRot, maskGrip) {
+      const gripNote = maskGrip ? " · Gripper 제외" : "";
+      if (noiseSpace === "ee_ik") {
+        return `${includeRot ? "6D EE-IK (위치+회전 → IK)" : "3D EE-IK (위치만 → IK)"}${gripNote}`;
+      }
+      return `Joint Space (정규화 ${maskGrip ? "J1–J6 · Gripper 제외" : "J1–J7"})`;
+    }
+
+    function updateRlNoiseAndPolicyDecoratorBox(lr, r) {
+      const badgeEl = document.getElementById("rl-noise-mode-badge");
+      const spaceEl = document.getElementById("rl-live-noise-space");
+      const levelEl = document.getElementById("rl-live-noise-level");
+      const pdPillEl = document.getElementById("rl-pd-active-pill");
+      const pdDetailEl = document.getElementById("rl-live-pd-detail");
+      if (!badgeEl || !spaceEl || !levelEl || !pdPillEl || !pdDetailEl) return;
+
+      const connected = Boolean(lr && lr.connected);
+      const actorConn = Boolean(r && r.actor && r.actor.connected);
+      const actorStatus = r && r.actor ? r.actor.runtime_status : null;
+      const robotState = r && r.state ? String(r.state) : "";
+      const isActiveEp = robotState === "RL_RUNNING" || robotState === "AWAITING_JUDGMENT";
+
+      const setPill = (el, baseCls, variantCls, text) => {
+        el.className = `${baseCls} ${variantCls}`;
+        el.textContent = text;
+      };
+
+      if (!connected && !actorConn) {
+        setPill(badgeEl, "rl-status-pill", "pill-idle", "미연결");
+        spaceEl.textContent = "-";
+        levelEl.textContent = "-";
+        setPill(pdPillEl, "rl-pd-pill", "pd-idle", "대기");
+        pdDetailEl.textContent = "Learner를 시작하고 Actor를 연결하면 실시간 노이즈 · Policy Decorator 상태가 표시됩니다.";
+        return;
+      }
+
+      if (isActiveEp && actorStatus && actorStatus.active_episode) {
+        const epMode = String(actorStatus.episode_mode || "rl");
+        const nSpace = String(actorStatus.noise_space || "ee_ik");
+        const incRot = Boolean(actorStatus.ee_noise_include_rotation);
+        const maskGrip = actorStatus.mask_gripper_residual != null ? Boolean(actorStatus.mask_gripper_residual) : true;
+        const cfgSpaceLabel = _formatNoiseSpaceText(nSpace, incRot, maskGrip);
+        const modeLabels = {
+          rl: "RL Train",
+          warmup_noisy: "Warmup (Noisy Base)",
+          warmup_pure: "Warmup (Pure Base)",
+          eval: "RL Eval",
+          base_eval: "Base-Only Eval",
+        };
+        const modeLabel = modeLabels[epMode] || epMode;
+        if (robotState === "RL_RUNNING") {
+          setPill(badgeEl, "rl-status-pill", "pill-run", `실행 중 · ${modeLabel}`);
+        } else {
+          setPill(badgeEl, "rl-status-pill", "pill-wait", `판정 대기 · ${modeLabel}`);
+        }
+
+        const nActive = Boolean(actorStatus.noise_active);
+        const nDist = String(actorStatus.noise_distribution || "none");
+        const nScale = Number(actorStatus.noise_scale || 0);
+        const posMm = Number(actorStatus.ee_pos_mm || 0);
+        const rotDeg = Number(actorStatus.ee_rot_deg || 0);
+        const clipSig = Number(actorStatus.ee_noise_clip_sigma != null ? actorStatus.ee_noise_clip_sigma : 3.0);
+
+        if (!nActive) {
+          spaceEl.textContent = `적용 안 함 (무노이즈 · 설정: ${cfgSpaceLabel})`;
+          let reason = "탐색 노이즈 OFF";
+          if (actorStatus.policy_decorator_state === "ep_pure_base") reason = "PD Pure Base 에피소드";
+          else if (epMode === "eval") reason = "Eval 무노이즈";
+          else if (epMode === "warmup_pure") reason = "Warmup Pure Base";
+          else if (epMode === "base_eval") reason = "Base-Only Eval";
+          else if (nScale <= 0) reason = "scale=0";
+          levelEl.textContent = `없음 (0.0 · ${reason})`;
+        } else {
+          spaceEl.textContent = cfgSpaceLabel;
+          if (nDist === "uniform") {
+            levelEl.textContent =
+              nSpace === "ee_ik"
+                ? `Uniform (scale=${nScale.toFixed(2)}) → 위치 ±${posMm.toFixed(1)} mm${incRot ? ` / 회전 ±${rotDeg.toFixed(2)}°` : " (회전 OFF)"}`
+                : `Uniform → ±${nScale.toFixed(3)} (정규화 [-1, 1])`;
+          } else {
+            levelEl.textContent =
+              nSpace === "ee_ik"
+                ? `Truncated Normal (±${clipSig.toFixed(1)}σ, std=${nScale.toFixed(3)}) → 위치 σ=${posMm.toFixed(2)} mm (±${(posMm * clipSig).toFixed(1)} mm)${incRot ? ` / 회전 σ=${rotDeg.toFixed(2)}° (±${(rotDeg * clipSig).toFixed(1)}°)` : " (회전 OFF)"}`
+                : `Truncated Normal (±${clipSig.toFixed(1)}σ) → σ=${nScale.toFixed(3)} (정규화 [-1, 1])`;
+          }
+        }
+
+        const pdState = String(actorStatus.policy_decorator_state || "");
+        const actScale = Number(actorStatus.action_scale != null ? actorStatus.action_scale : 0.03).toFixed(2);
+        const pdEps = Number(actorStatus.policy_decorator_epsilon != null ? actorStatus.policy_decorator_epsilon : 1.0);
+        const pdPct = Math.round(pdEps * 100);
+        if (pdState === "ep_active") {
+          setPill(pdPillEl, "rl-pd-pill", "pd-on", "RESIDUAL ON");
+          pdDetailEl.textContent = `이번 에피소드 Residual 활성 (scale=${actScale}) · Policy Decorator ON (ε=${pdEps.toFixed(2)} / ${pdPct}%, episode 단위)`;
+        } else if (pdState === "ep_pure_base") {
+          setPill(pdPillEl, "rl-pd-pill", "pd-base", "PURE BASE (RES OFF)");
+          pdDetailEl.textContent = `이번 에피소드 Pure Base 선택됨 (Residual 0 · 노이즈 0) · Policy Decorator ON (ε=${pdEps.toFixed(2)} / ${pdPct}%, episode 단위)`;
+        } else if (pdState === "step_stochastic") {
+          const stepResOn = Boolean(actorStatus.last_step_use_residual);
+          const resCnt = Number(actorStatus.step_res_active_count || 0);
+          const totCnt = Number(actorStatus.step_total_count || 0);
+          setPill(
+            pdPillEl,
+            "rl-pd-pill",
+            stepResOn ? "pd-on" : "pd-base",
+            stepResOn ? "RESIDUAL ON (STEP)" : "PURE BASE (STEP)"
+          );
+          pdDetailEl.textContent = `스텝별 확률 적용 (ε=${pdEps.toFixed(2)} / ${pdPct}%, step 단위) · 활성 스텝 ${resCnt}/${totCnt}`;
+        } else if (pdState === "disabled_always_on") {
+          setPill(pdPillEl, "rl-pd-pill", "pd-on", "RESIDUAL ON");
+          pdDetailEl.textContent = `Policy Decorator OFF · Residual 항상 활성 (scale=${actScale})`;
+        } else if (pdState === "eval_always_on") {
+          setPill(pdPillEl, "rl-pd-pill", "pd-on", "EVAL · RESIDUAL ON");
+          pdDetailEl.textContent = `Eval 모드 · Residual 항상 활성 (scale=${actScale} · 탐색 노이즈 0)`;
+        } else if (pdState === "warmup_noisy") {
+          setPill(pdPillEl, "rl-pd-pill", "pd-warmup", "WARMUP (RES OFF)");
+          pdDetailEl.textContent = "Phase 1 Warmup · Residual 미적용 (Base + Warmup 노이즈만 수행)";
+        } else if (pdState === "warmup_pure") {
+          setPill(pdPillEl, "rl-pd-pill", "pd-base", "PURE BASE (RES OFF)");
+          pdDetailEl.textContent = "Phase 1 Pure Base Warmup · Residual 0 · 노이즈 0";
+        } else if (pdState === "bypass_base_eval") {
+          setPill(pdPillEl, "rl-pd-pill", "pd-base", "BASE ONLY (RES OFF)");
+          pdDetailEl.textContent = "Base-Only Eval · Residual 0 · 노이즈 0";
+        } else {
+          setPill(pdPillEl, "rl-pd-pill", "pd-idle", pdState || "대기");
+          pdDetailEl.textContent = `에피소드 상태: ${epMode}`;
+        }
+        return;
+      }
+
+      // Case 2: Idle preview — prefer connected Learner metadata so live parameter updates reflect at once
+      const src = connected ? lr : actorStatus || {};
+      const nSpace = String(src.action_noise_space || src.noise_space || "ee_ik");
+      const incRot = src.ee_noise_include_rotation != null ? Boolean(src.ee_noise_include_rotation) : true;
+      const maskGrip = src.mask_gripper_residual != null ? Boolean(src.mask_gripper_residual) : true;
+      const posScaleM = Number(src.ee_pos_scale_m != null ? src.ee_pos_scale_m : 0.05);
+      const rotScaleDeg = Number(src.ee_rot_scale_deg != null ? src.ee_rot_scale_deg : 28.6479);
+      const clipSig = Number(src.ee_noise_clip_sigma != null ? src.ee_noise_clip_sigma : 3.0);
+      const onlineSteps = Number(src.online_steps != null ? src.online_steps : (actorStatus ? actorStatus.learner_online_steps : 0));
+      const onlineEps = Number(src.online_episodes != null ? src.online_episodes : 0);
+      const warmupDone = Boolean(src.warmup_done);
+      const warmupMode = String(src.warmup_mode || "noisy_base");
+      const pureBaseEps = Number(src.warmup_pure_base_episodes != null ? src.warmup_pure_base_episodes : 3);
+      const pdEnable = Boolean(src.progressive_exploration_enable ?? src.policy_decorator_enable);
+      const pdGran = String(src.progressive_exploration_granularity || src.policy_decorator_granularity || "episode");
+      const pdStart = Number(src.progressive_exploration_start_steps ?? src.policy_decorator_start_steps ?? 3000);
+      const pdEnd = Number(src.progressive_exploration_end_steps ?? src.policy_decorator_end_steps ?? 20000);
+      let pdEps = 1.0;
+      if (pdEnable) {
+        if (src.progressive_epsilon != null) pdEps = Number(src.progressive_epsilon);
+        else if (src.policy_decorator_epsilon != null) pdEps = Number(src.policy_decorator_epsilon);
+        else if (pdEnd <= pdStart || onlineSteps >= pdEnd) pdEps = onlineSteps <= pdStart ? 0.0 : 1.0;
+        else pdEps = Math.max(0.0, Math.min(1.0, (onlineSteps - pdStart) / (pdEnd - pdStart)));
+      }
+      const actScale = Number(
+        src.action_scale != null
+          ? src.action_scale
+          : (actorStatus && actorStatus.action_scale != null ? actorStatus.action_scale : 0.03)
+      ).toFixed(2);
+      const cfgSpaceLabel = _formatNoiseSpaceText(nSpace, incRot, maskGrip);
+
+      const lastEpNote =
+        actorStatus && actorStatus.last_finished_ep_mode
+          ? ` · 직전(${actorStatus.last_finished_ep_mode}): ${actorStatus.last_finished_ep_use_residual ? "Residual ON" : "Pure Base"}`
+          : "";
+
+      setPill(badgeEl, "rl-status-pill", "pill-idle", "대기 중 · 다음 Train 미리보기");
+
+      if (!warmupDone) {
+        const isCriticWarmup = connected && (lr.learner_state === "critic_warmup" || onlineSteps >= Number(lr.learning_starts || 0));
+        const isPure = warmupMode === "pure_base" || (warmupMode === "hybrid" && onlineEps < pureBaseEps);
+        const wScale = Number(src.random_action_noise_scale != null ? src.random_action_noise_scale : 0.2);
+        if (isPure || wScale <= 0) {
+          spaceEl.textContent = `적용 안 함 (무노이즈 · 설정: ${cfgSpaceLabel})`;
+          levelEl.textContent = isPure ? "없음 (0.0 · Warmup Pure Base)" : "없음 (0.0 · scale=0)";
+          setPill(pdPillEl, "rl-pd-pill", "pd-base", "WARMUP (PURE BASE)");
+          pdDetailEl.textContent = `Phase 1 Warmup (${warmupMode}) · Residual 미적용${lastEpNote}`;
+        } else {
+          const wPosMm = wScale * posScaleM * 1000.0;
+          const wRotDeg = incRot ? wScale * rotScaleDeg : 0.0;
+          spaceEl.textContent = cfgSpaceLabel;
+          levelEl.textContent =
+            nSpace === "ee_ik"
+              ? `Uniform (scale=${wScale.toFixed(2)}) → 위치 ±${wPosMm.toFixed(1)} mm${incRot ? ` / 회전 ±${wRotDeg.toFixed(2)}°` : " (회전 OFF)"}`
+              : `Uniform → ±${wScale.toFixed(3)} (정규화 [-1, 1])`;
+          setPill(pdPillEl, "rl-pd-pill", "pd-warmup", isCriticWarmup ? "CRITIC WARMUP 대기" : "WARMUP (RES OFF)");
+          pdDetailEl.textContent = isCriticWarmup
+            ? `Critic Warmup 진행 중 (완료 후 RL 전환 · 그전엔 ${warmupMode} 적용)${lastEpNote}`
+            : `Phase 1 Warmup (${warmupMode}) · Residual 미적용 · Base + Warmup 노이즈 대기${lastEpNote}`;
+        }
+        return;
+      }
+
+      const stdVal = _evalStddevSchedule(src.stddev_schedule, onlineSteps, src.stddev_max != null ? src.stddev_max : 0.05);
+      const posMm = stdVal * posScaleM * 1000.0;
+      const rotDeg = incRot ? stdVal * rotScaleDeg : 0.0;
+      const pdPct = Math.round(pdEps * 100);
+
+      if (pdEnable && pdEps <= 0) {
+        spaceEl.textContent = `적용 안 함 (무노이즈 · 설정: ${cfgSpaceLabel})`;
+        levelEl.textContent = `없음 (0.0 · PD ε=0.00 대기, 설정 std=${stdVal.toFixed(3)})`;
+      } else if (stdVal <= 0) {
+        spaceEl.textContent = `적용 안 함 (무노이즈 · 설정: ${cfgSpaceLabel})`;
+        levelEl.textContent = "없음 (0.0 · stddev=0)";
+      } else {
+        spaceEl.textContent = cfgSpaceLabel;
+        levelEl.textContent =
+          nSpace === "ee_ik"
+            ? `Truncated Normal (±${clipSig.toFixed(1)}σ, std=${stdVal.toFixed(3)}) → 위치 σ=${posMm.toFixed(2)} mm (±${(posMm * clipSig).toFixed(1)} mm)${incRot ? ` / 회전 σ=${rotDeg.toFixed(2)}° (±${(rotDeg * clipSig).toFixed(1)}°)` : " (회전 OFF)"}`
+            : `Truncated Normal (±${clipSig.toFixed(1)}σ) → σ=${stdVal.toFixed(3)} (정규화 [-1, 1])`;
+      }
+
+      if (!pdEnable) {
+        setPill(pdPillEl, "rl-pd-pill", "pd-on", "RESIDUAL ON (예정)");
+        pdDetailEl.textContent = `Policy Decorator OFF · 다음 Train 시 Residual 항상 활성 (scale=${actScale})${lastEpNote}`;
+      } else if (pdEps <= 0) {
+        setPill(pdPillEl, "rl-pd-pill", "pd-base", "PD 대기 (ε=0%)");
+        pdDetailEl.textContent = `Policy Decorator ON (${pdGran} 단위 · ${pdStart}→${pdEnd} steps) · 현재 Pure Base 확률 100%${lastEpNote}`;
+      } else if (pdEps >= 1.0) {
+        setPill(pdPillEl, "rl-pd-pill", "pd-on", "PD 활성 100% (ε=1.00)");
+        pdDetailEl.textContent = `Policy Decorator ON (${pdGran} 단위 · ${pdStart}→${pdEnd} steps 완료) · Residual 항상 활성 (scale=${actScale})${lastEpNote}`;
+      } else {
+        setPill(pdPillEl, "rl-pd-pill", "pd-on", `PD 확률 활성 (ε=${pdPct}%)`);
+        pdDetailEl.textContent = `Policy Decorator ON (${pdGran} 단위 · ${pdStart}→${pdEnd} steps) · 다음 Train 에피소드 Residual 확률 ${pdPct}% (scale=${actScale})${lastEpNote}`;
+      }
+    }
+
     const stateLabels = RL_LEARNER_STATE_LABELS;
     const lrBadgeEl = document.getElementById("rl-learner-state-badge");
     const utdBarEl = document.getElementById("rl-utd-bar");
@@ -1918,6 +2162,7 @@ async function pollState({ force = false } = {}) {
       }
       syncTextEl.textContent = `Actor 적용: ${actorStr} | 1-슬롯 버퍼: ${bufStr} | Learner 발행: ${learnerStr}${syncNote}`;
     }
+    updateRlNoiseAndPolicyDecoratorBox(lr, r);
 
     const hist = lr.episode_history || [];
     drawSuccessChart(hist, refBaselineSr, Number(lr.online_steps || 0), evalRounds);

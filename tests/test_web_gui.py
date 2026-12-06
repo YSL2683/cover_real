@@ -1916,3 +1916,316 @@ def test_web_gui_mid_rl_eval_and_standalone_rl_policy_eval_2pc(tmp_path: Path):
         srv_gui.shutdown()
         cm.shutdown()
         ep_srv.stop()
+
+
+def test_web_gui_rl_noise_and_policy_decorator_status_panel(tmp_path: Path):
+    import yaml
+
+    srv_root = tmp_path / "server"
+    rob_root = tmp_path / "robot"
+    srv_root.mkdir()
+    rob_root.mkdir()
+    (srv_root / "configs").mkdir()
+    (rob_root / "configs").mkdir()
+
+    cfg = load_yaml_config(Path("configs/piper_pico_vr.yaml"))
+    cfg["task_name"] = "rl_noise_panel_task"
+    cfg["control_freq"] = 100.0
+    cfg["max_episode_steps"] = 20
+    cfg.setdefault("safety", {})["reset_before_rl_episode"] = False
+    cfg["agent"] = {
+        "actor_lr": 1e-3,
+        "critic_lr": 1e-3,
+        "vit": {"depth": 1, "embed_dim": 32, "num_heads": 4},
+        "critic": {"hidden_dim": 64, "spatial_emb": 64, "num_q": 4, "num_layers": 1},
+        "actor": {
+            "feature_dim": 32,
+            "hidden_dim": 64,
+            "num_layers": 1,
+            "action_scale": 0.03,
+            "mask_gripper_residual": True,
+            "actor_last_layer_init_scale": 0.0,
+        },
+    }
+    cfg["algo"]["batch_size"] = 4
+    cfg["algo"]["learning_starts"] = 3000
+    cfg["algo"]["critic_warmup_steps"] = 2
+    cfg["algo"]["warmup_mode"] = "noisy_base"
+    cfg["algo"]["random_action_noise_scale"] = 0.2
+    cfg["algo"]["action_noise_space"] = "ee_ik"
+    cfg["algo"]["stddev_max"] = 0.05
+    cfg["algo"]["stddev_min"] = 0.05
+    cfg["algo"]["progressive_exploration_enable"] = True
+    cfg["algo"]["progressive_exploration_start_steps"] = 3000
+    cfg["algo"]["progressive_exploration_end_steps"] = 20000
+    cfg["algo"]["progressive_exploration_granularity"] = "episode"
+
+    cfg_path = srv_root / "configs" / "noise_panel.yaml"
+    cfg_path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+
+    ds_dir = srv_root / "data" / "rl_noise_panel_task"
+    rec = EpisodeRecorder(ds_dir, robot_type="piper", fps=20.0, state_dim=PIPER_ACTION_DIM, action_dim=PIPER_ACTION_DIM)
+    for _ in range(2):
+        for t in range(4):
+            rec.add_step(
+                state=np.full(PIPER_ACTION_DIM, float(t), dtype=np.float32),
+                main_img=np.full((3, *IMAGE_SIZE), 50, dtype=np.uint8),
+                wrist_img=np.full((3, *IMAGE_SIZE), 90, dtype=np.uint8),
+                action=np.full(PIPER_ACTION_DIM, float(t + 0.5), dtype=np.float32),
+            )
+        rec.save_episode()
+
+    ds = EpisodeDataset(ds_dir, n_obs_steps=2, action_horizon=8)
+    bc_cfg = DiffusionConfig(
+        state_dim=PIPER_ACTION_DIM,
+        action_dim=PIPER_ACTION_DIM,
+        n_obs_steps=2,
+        horizon=8,
+        n_action_steps=4,
+        down_dims=(32, 64),
+        diffusion_step_embed_dim=32,
+        spatial_softmax_num_keypoints=8,
+        num_train_timesteps=10,
+        num_inference_steps=2,
+        noise_scheduler_type="DDIM",
+        pretrained_backbone_weights=None,
+    )
+    bc_ckpt = srv_root / "checkpoints" / "rl_noise_panel_task" / "base" / "bc_policy.pt"
+    save_policy(DiffusionPolicy(bc_cfg, ds.stats), bc_ckpt)
+
+    work_dir = srv_root / "outputs" / "rl_noise_panel_task" / "runs" / "20261206_150000_noise"
+    ep_srv = EpisodeServer(host="127.0.0.1", port=0, broadcast_port=0)
+    agent_cfg = QAgentConfig(
+        device="cpu",
+        vit=VitEncoderConfig(depth=1, embed_dim=32, num_heads=4),
+        critic=CriticConfig(hidden_dim=64, spatial_emb=64, num_q=4, num_layers=1),
+        actor=ActorConfig(
+            feature_dim=32,
+            hidden_dim=64,
+            num_layers=1,
+            action_scale=0.03,
+            mask_gripper_residual=True,
+            actor_last_layer_init_scale=0.0,
+        ),
+    )
+    algo_cfg = RLAlgoConfig(
+        batch_size=4,
+        learning_starts=3000,
+        critic_warmup_steps=2,
+        warmup_mode="noisy_base",
+        random_action_noise_scale=0.2,
+        action_noise_space="ee_ik",
+        stddev_max=0.05,
+        stddev_min=0.05,
+        progressive_exploration_enable=True,
+        progressive_exploration_start_steps=3000,
+        progressive_exploration_end_steps=20000,
+        progressive_exploration_granularity="episode",
+    )
+    learner = LearnerEngine(
+        dataset_dir=ds_dir,
+        bc_ckpt_path=bc_ckpt,
+        agent_cfg=agent_cfg,
+        algo_cfg=algo_cfg,
+        server=ep_srv,
+        work_dir=work_dir,
+        ddim_steps=2,
+        embed_fn=_mock_dino_embed,
+    )
+    ep_srv.start()
+    l_host, l_port = ep_srv.address
+    cfg["ipc"]["host"] = l_host
+    cfg["ipc"]["port"] = l_port
+    cfg["ipc"]["broadcast_port"] = ep_srv.broadcast_port
+
+    cm = ComputeJobManager(repo_root=srv_root, config_path=cfg_path, cfg=cfg, device="cpu")
+    srv_gui = WebGuiServer(host="127.0.0.1", port=0, role="server", cfg=cfg, compute_manager=cm)
+    srv_gui.start()
+    srv_url = f"http://127.0.0.1:{srv_gui.address[1]}"
+
+    rm = RobotSessionManager(
+        repo_root=rob_root,
+        cfg=cfg,
+        mock=True,
+        learner_host=l_host,
+        server_url=srv_url,
+        device="cpu",
+    )
+    rob_gui = WebGuiServer(host="127.0.0.1", port=0, role="robot", cfg=cfg, robot_manager=rm, server_url=srv_url)
+    rob_gui.start()
+    rob_url = f"http://127.0.0.1:{rob_gui.address[1]}"
+
+    try:
+        # 1) HTML / CSS / JS asset checks for enlarged sync box and noise + Policy Decorator panel
+        _, html_b = _http_bytes(f"{rob_url}/")
+        html = html_b.decode("utf-8")
+        for marker in (
+            "rl-sync-box",
+            "rl-utd-bar",
+            "rl-weight-sync-text",
+            "rl-noise-pd-box",
+            "rl-noise-mode-badge",
+            "rl-live-noise-space",
+            "rl-live-noise-level",
+            "rl-pd-active-pill",
+            "rl-live-pd-detail",
+        ):
+            assert marker in html
+
+        _, css_b = _http_bytes(f"{rob_url}/static/styles.css")
+        css = css_b.decode("utf-8")
+        for marker in (".rl-sync-line", ".rl-noise-pd-box", ".rl-pd-pill"):
+            assert marker in css
+
+        _, js_b = _http_bytes(f"{rob_url}/static/app.js")
+        assert "updateRlNoiseAndPolicyDecoratorBox" in js_b.decode("utf-8")
+
+        # 2) Compute state exposes learner.action_scale
+        _, comp_st = _http_json(f"{srv_url}/api/compute/state", "GET")
+        assert comp_st["learner"]["ok"] is True
+        assert comp_st["learner"]["connected"] is True
+        assert comp_st["learner"]["action_scale"] == pytest.approx(0.03)
+
+        # Connect robot & actor to Learner
+        code, _ = _http_json(f"{rob_url}/api/robot/connect", "POST", {})
+        assert code == 200
+        code, _ = _http_json(f"{rob_url}/api/robot/rl_connect_learner", "POST", {"host": l_host, "port": l_port})
+        assert code == 200
+
+        # Idle preview during Phase 1 warmup_noisy (6D EE-IK)
+        _, st_idle = _http_json(f"{rob_url}/api/state", "GET")
+        rt_idle = st_idle["robot"]["actor"]["runtime_status"]
+        assert rt_idle["active_episode"] is False
+        assert rt_idle["episode_mode"] == "warmup_noisy"
+        assert rt_idle["policy_decorator_state"] == "idle_preview"
+        assert rt_idle["residual_active"] is False
+        assert rt_idle["noise_active"] is True
+        assert rt_idle["noise_space"] == "ee_ik"
+        assert rt_idle["noise_distribution"] == "uniform"
+        assert rt_idle["ee_pos_mm"] == pytest.approx(10.0)
+        assert rt_idle["ee_rot_deg"] == pytest.approx(5.73, abs=0.02)
+
+        # 3) Active warmup_noisy episode (6D EE-IK -> pos-only 3D EE-IK -> joint)
+        code, _ = _http_json(f"{rob_url}/api/robot/rl_start_episode", "POST", {"rollout_kind": "train"})
+        assert code == 200
+        time.sleep(0.06)
+        _, st_w6 = _http_json(f"{rob_url}/api/state", "GET")
+        rt_w6 = st_w6["robot"]["actor"]["runtime_status"]
+        assert rt_w6["active_episode"] is True
+        assert rt_w6["policy_decorator_state"] == "warmup_noisy"
+        assert rt_w6["residual_active"] is False
+        assert rt_w6["noise_active"] is True
+        assert rt_w6["noise_distribution"] == "uniform"
+        assert rt_w6["ee_pos_mm"] == pytest.approx(10.0)
+        assert rt_w6["ee_rot_deg"] == pytest.approx(5.73, abs=0.02)
+        assert rt_w6["step_total_count"] >= 1
+        assert rt_w6["step_res_active_count"] == 0
+        assert rt_w6["last_step_use_residual"] is False
+
+        _http_json(f"{rob_url}/api/robot/rl_stop_to_judge", "POST", {})
+        _http_json(f"{rob_url}/api/robot/rl_judge", "POST", {"outcome": "success"})
+        deadline = time.time() + 2.0
+        while learner.online_episodes < 1 and time.time() < deadline:
+            learner.drain_incoming()
+            time.sleep(0.02)
+        assert learner.online_episodes == 1
+
+        # Finish Phase 1 warmup with pos-only EE-IK, then check idle + eval + PD episode granularity
+        learner._rpc_set_warmup({"ee_noise_include_rotation": False})
+        assert rm._actor is not None
+        rm._actor.sync_weights(allow_rpc_fallback=True)
+        rt_w3 = rm._actor.get_runtime_noise_status()
+        assert rt_w3["ee_noise_include_rotation"] is False
+        assert rt_w3["ee_pos_mm"] == pytest.approx(10.0)
+        assert rt_w3["ee_rot_deg"] == pytest.approx(0.0)
+        assert rt_w3["last_finished_ep_mode"] == "warmup_noisy"
+        assert rt_w3["last_finished_ep_use_residual"] is False
+
+        # Test joint noise space preview as well
+        learner._rpc_set_warmup({"action_noise_space": "joint"})
+        rm._actor.sync_weights(allow_rpc_fallback=True)
+        rt_j = rm._actor.get_runtime_noise_status()
+        assert rt_j["noise_space"] == "joint"
+        assert rt_j["ee_pos_mm"] == 0.0
+        assert rt_j["noise_scale"] == pytest.approx(0.2)
+
+        # Switch back to 6D EE-IK and force finish warmup -> RL phase
+        learner._rpc_set_warmup({"action_noise_space": "ee_ik", "ee_noise_include_rotation": True, "force_finish_warmup": True})
+        assert learner.is_warmup_done is True
+
+        # 4) Active Eval rollout during RL (eval_always_on, zero exploration noise)
+        code, _ = _http_json(f"{rob_url}/api/robot/rl_start_episode", "POST", {"rollout_kind": "eval"})
+        assert code == 200
+        time.sleep(0.06)
+        _, st_ev = _http_json(f"{rob_url}/api/state", "GET")
+        rt_ev = st_ev["robot"]["actor"]["runtime_status"]
+        assert rt_ev["active_episode"] is True
+        assert rt_ev["episode_mode"] == "eval"
+        assert rt_ev["policy_decorator_state"] == "eval_always_on"
+        assert rt_ev["residual_active"] is True
+        assert rt_ev["noise_active"] is False
+        assert rt_ev["noise_distribution"] == "none"
+        assert rt_ev["ee_pos_mm"] == 0.0
+        assert rt_ev["step_res_active_count"] == rt_ev["step_total_count"] > 0
+        _http_json(f"{rob_url}/api/robot/rl_stop_to_judge", "POST", {})
+        _http_json(f"{rob_url}/api/robot/rl_judge", "POST", {"outcome": "discarded"})
+
+        # 5) RL Policy Decorator episode granularity: ε=0 -> ep_pure_base; ε=1 -> ep_active
+        learner.online_steps = 3000  # == start_steps -> eps=0.0
+        learner._publish_weights()
+        code, _ = _http_json(f"{rob_url}/api/robot/rl_start_episode", "POST", {"rollout_kind": "train"})
+        assert code == 200
+        time.sleep(0.06)
+        _, st_pb = _http_json(f"{rob_url}/api/state", "GET")
+        rt_pb = st_pb["robot"]["actor"]["runtime_status"]
+        assert rt_pb["episode_mode"] == "rl"
+        assert rt_pb["policy_decorator_state"] == "ep_pure_base"
+        assert rt_pb["active_ep_use_residual"] is False
+        assert rt_pb["residual_active"] is False
+        assert rt_pb["noise_active"] is False
+        assert rt_pb["noise_distribution"] == "none"
+        assert rt_pb["ee_pos_mm"] == 0.0
+        _http_json(f"{rob_url}/api/robot/rl_stop_to_judge", "POST", {})
+        _http_json(f"{rob_url}/api/robot/rl_judge", "POST", {"outcome": "discarded"})
+        assert rm._actor.get_runtime_noise_status()["last_finished_ep_use_residual"] is False
+
+        learner.online_steps = 20000  # >= end_steps -> eps=1.0
+        learner._publish_weights()
+        code, _ = _http_json(f"{rob_url}/api/robot/rl_start_episode", "POST", {"rollout_kind": "train"})
+        assert code == 200
+        time.sleep(0.06)
+        _, st_act = _http_json(f"{rob_url}/api/state", "GET")
+        rt_act = st_act["robot"]["actor"]["runtime_status"]
+        assert rt_act["episode_mode"] == "rl"
+        assert rt_act["policy_decorator_state"] == "ep_active"
+        assert rt_act["active_ep_use_residual"] is True
+        assert rt_act["residual_active"] is True
+        assert rt_act["noise_active"] is True
+        assert rt_act["noise_distribution"] == "truncated_normal"
+        assert rt_act["ee_pos_mm"] == pytest.approx(2.5)
+        assert rt_act["ee_rot_deg"] == pytest.approx(1.432, abs=0.01)
+        _http_json(f"{rob_url}/api/robot/rl_stop_to_judge", "POST", {})
+        _http_json(f"{rob_url}/api/robot/rl_judge", "POST", {"outcome": "discarded"})
+        assert rm._actor.get_runtime_noise_status()["last_finished_ep_use_residual"] is True
+
+        # 6) RL Policy Decorator step granularity counters
+        learner._rpc_set_warmup({"progressive_exploration_granularity": "step"})
+        learner.online_steps = 20000
+        learner._publish_weights()
+        code, _ = _http_json(f"{rob_url}/api/robot/rl_start_episode", "POST", {"rollout_kind": "train"})
+        assert code == 200
+        time.sleep(0.06)
+        _, st_step = _http_json(f"{rob_url}/api/state", "GET")
+        rt_step = st_step["robot"]["actor"]["runtime_status"]
+        assert rt_step["policy_decorator_state"] == "step_stochastic"
+        assert rt_step["step_total_count"] >= 1
+        assert rt_step["step_res_active_count"] == rt_step["step_total_count"]
+        assert rt_step["last_step_use_residual"] is True
+        _http_json(f"{rob_url}/api/robot/rl_stop_to_judge", "POST", {})
+        _http_json(f"{rob_url}/api/robot/rl_judge", "POST", {"outcome": "discarded"})
+    finally:
+        rob_gui.shutdown()
+        rm.shutdown()
+        srv_gui.shutdown()
+        cm.shutdown()
+        ep_srv.stop()

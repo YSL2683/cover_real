@@ -2859,6 +2859,7 @@ class RobotSessionManager:
             "learner_grad_steps": self._actor.learner_grad_steps if self._actor is not None else 0,
             "moving_avg_sr": self._actor.moving_avg_sr if self._actor is not None else 0.0,
             "best_ma_sr": self._actor.best_ma_sr if self._actor is not None else 0.0,
+            "runtime_status": self._actor.get_runtime_noise_status() if self._actor is not None else None,
         }
         episodes, total_frames = self._list_saved_episodes()
         demo_info = {

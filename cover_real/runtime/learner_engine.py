@@ -887,6 +887,7 @@ class LearnerEngine:
             "progressive_exploration_granularity": self.algo_cfg.progressive_exploration_granularity,
             "progressive_epsilon": float(self.progressive_epsilon),
             "stddev_schedule": self.stddev_schedule,
+            "action_scale": float(self.agent_cfg.actor.action_scale),
             "mask_gripper_residual": bool(self.agent_cfg.actor.mask_gripper_residual),
             "learning_starts": self.algo_cfg.learning_starts,
             "critic_warmup_steps": self.algo_cfg.critic_warmup_steps,

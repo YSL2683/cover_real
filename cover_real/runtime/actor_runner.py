@@ -85,6 +85,11 @@ class ActorRunner:
         self.progressive_exploration_end_steps: int = int(self.algo_cfg.progressive_exploration_end_steps)
         self.progressive_exploration_granularity: str = str(self.algo_cfg.progressive_exploration_granularity)
         self._active_ep_use_residual: bool = True
+        self._last_step_use_residual: bool | None = None
+        self._active_ep_res_steps: int = 0
+        self._active_ep_total_steps: int = 0
+        self._last_finished_ep_mode: str | None = None
+        self._last_finished_ep_use_residual: bool | None = None
         self.moving_avg_sr: float = 0.0
         self.best_ma_sr: float = 0.0
         self.stddev_schedule = f"linear({self.algo_cfg.stddev_max},{self.algo_cfg.stddev_min},{self.algo_cfg.stddev_step})"
@@ -292,12 +297,153 @@ class ActorRunner:
     def _get_joint_limits_deg(self) -> tuple[np.ndarray, np.ndarray] | None:
         return getattr(getattr(self.env, "env", None), "joint_limits_deg", None)
 
+    def _record_step_residual_active(self, active: bool) -> None:
+        self._last_step_use_residual = bool(active)
+        if self._active_ep is not None:
+            self._active_ep_total_steps += 1
+            if active:
+                self._active_ep_res_steps += 1
+
+    def get_runtime_noise_status(self) -> dict[str, Any]:
+        """Return thread-safe ground-truth snapshot of active noise space/level and Policy Decorator status."""
+        ep = self._active_ep
+        active_episode = ep is not None
+        ep_steps = len(ep["actions"]) if ep is not None else 0
+        live_steps = self.learner_online_steps + ep_steps
+        pd_enable = bool(self.progressive_exploration_enable)
+        pd_gran = str(self.progressive_exploration_granularity)
+        pd_start = int(self.progressive_exploration_start_steps)
+        pd_end = int(self.progressive_exploration_end_steps)
+        pd_eps = compute_progressive_epsilon(live_steps, pd_start, pd_end) if pd_enable else 1.0
+
+        episode_mode = str(ep["episode_mode"]) if ep is not None else self._resolve_episode_mode("train")
+        rollout_kind = str(ep["rollout_kind"]) if ep is not None else "train"
+        noise_space = str(self.action_noise_space)
+
+        if not active_episode:
+            policy_decorator_state = "idle_preview"
+            if episode_mode == "warmup_noisy":
+                residual_active = False
+                noise_scale = float(self.random_action_noise_scale)
+                noise_active = noise_scale > 0.0
+                noise_distribution = "uniform" if noise_active else "none"
+            elif episode_mode == "warmup_pure":
+                residual_active = False
+                noise_scale = 0.0
+                noise_active = False
+                noise_distribution = "none"
+            else:
+                eff_std = float(schedule(self.stddev_schedule, self.learner_online_steps))
+                residual_active = (not pd_enable) or (pd_eps > 0.0)
+                noise_scale = eff_std
+                noise_active = (eff_std > 0.0) and residual_active
+                noise_distribution = "truncated_normal" if noise_active else "none"
+        elif episode_mode == "base_eval":
+            policy_decorator_state = "bypass_base_eval"
+            residual_active = False
+            noise_scale = 0.0
+            noise_active = False
+            noise_distribution = "none"
+        elif episode_mode == "warmup_pure":
+            policy_decorator_state = "warmup_pure"
+            residual_active = False
+            noise_scale = 0.0
+            noise_active = False
+            noise_distribution = "none"
+        elif episode_mode == "warmup_noisy":
+            policy_decorator_state = "warmup_noisy"
+            residual_active = False
+            noise_scale = float(self.random_action_noise_scale)
+            noise_active = noise_scale > 0.0
+            noise_distribution = "uniform" if noise_active else "none"
+        elif episode_mode == "eval":
+            policy_decorator_state = "eval_always_on"
+            residual_active = True
+            noise_scale = 0.0
+            noise_active = False
+            noise_distribution = "none"
+        else:
+            eff_std = float(schedule(self.stddev_schedule, self.learner_online_steps))
+            if not pd_enable:
+                policy_decorator_state = "disabled_always_on"
+                residual_active = True
+                noise_scale = eff_std
+                noise_active = eff_std > 0.0
+                noise_distribution = "truncated_normal" if noise_active else "none"
+            elif pd_gran == "episode":
+                if self._active_ep_use_residual:
+                    policy_decorator_state = "ep_active"
+                    residual_active = True
+                    noise_scale = eff_std
+                    noise_active = eff_std > 0.0
+                    noise_distribution = "truncated_normal" if noise_active else "none"
+                else:
+                    policy_decorator_state = "ep_pure_base"
+                    residual_active = False
+                    noise_scale = 0.0
+                    noise_active = False
+                    noise_distribution = "none"
+            else:
+                policy_decorator_state = "step_stochastic"
+                last_step = self._last_step_use_residual
+                residual_active = bool(last_step) if last_step is not None else (pd_eps > 0.0)
+                noise_scale = eff_std
+                noise_active = (eff_std > 0.0) and (pd_eps > 0.0)
+                noise_distribution = "truncated_normal" if noise_active else "none"
+
+        if noise_space == "ee_ik" and noise_active and noise_scale > 0.0:
+            pos_m, rot_deg = compute_ee_noise_magnitudes(
+                noise_scale,
+                pos_scale_m=self.ee_pos_scale_m,
+                rot_scale_deg=self.ee_rot_scale_deg,
+                include_rotation=self.ee_noise_include_rotation,
+            )
+            ee_pos_mm = round(pos_m * 1000.0, 3)
+            ee_rot_deg = round(rot_deg, 3)
+        else:
+            ee_pos_mm = 0.0
+            ee_rot_deg = 0.0
+
+        return {
+            "active_episode": active_episode,
+            "episode_mode": episode_mode,
+            "rollout_kind": rollout_kind,
+            "action_scale": float(self.agent_cfg.actor.action_scale),
+            "mask_gripper_residual": bool(self.mask_gripper_residual),
+            "residual_active": bool(residual_active),
+            "policy_decorator_enable": pd_enable,
+            "policy_decorator_granularity": pd_gran,
+            "policy_decorator_epsilon": float(pd_eps),
+            "policy_decorator_start_steps": pd_start,
+            "policy_decorator_end_steps": pd_end,
+            "policy_decorator_state": policy_decorator_state,
+            "active_ep_use_residual": bool(self._active_ep_use_residual) if active_episode else None,
+            "last_step_use_residual": self._last_step_use_residual,
+            "step_res_active_count": int(self._active_ep_res_steps),
+            "step_total_count": int(self._active_ep_total_steps),
+            "last_finished_ep_mode": self._last_finished_ep_mode,
+            "last_finished_ep_use_residual": self._last_finished_ep_use_residual,
+            "noise_active": bool(noise_active),
+            "noise_space": noise_space,
+            "noise_distribution": noise_distribution,
+            "noise_scale": float(noise_scale),
+            "ee_pos_mm": ee_pos_mm,
+            "ee_rot_deg": ee_rot_deg,
+            "ee_noise_include_rotation": bool(self.ee_noise_include_rotation),
+            "ee_noise_clip_sigma": float(self.ee_noise_clip_sigma),
+            "ee_pos_scale_m": float(self.ee_pos_scale_m),
+            "ee_rot_scale_deg": float(self.ee_rot_scale_deg),
+        }
+
     def _select_residual_action(self, obs: dict[str, torch.Tensor], *, episode_mode: str) -> torch.Tensor:
         if episode_mode in ("base_eval", "warmup_pure"):
+            self._record_step_residual_active(False)
             return torch.zeros(self.action_dim, dtype=torch.float32)
         if episode_mode == "eval":
+            self._record_step_residual_active(True)
             return self.infer_agent.act(obs, eval_mode=True, stddev=0.0, cpu=True)
         if episode_mode == "warmup_noisy":
+            self._record_step_residual_active(False)
             if self.action_noise_space == "ee_ik" and self.action_dim >= 6:
                 w_pos_m, w_rot_deg = compute_ee_noise_magnitudes(
                     self.random_action_noise_scale,
@@ -328,11 +474,15 @@ class ActorRunner:
         if self.progressive_exploration_enable:
             if self.progressive_exploration_granularity == "episode":
                 if not self._active_ep_use_residual:
+                    self._record_step_residual_active(False)
                     return torch.zeros(self.action_dim, dtype=torch.float32)
             else:
                 eps = self.current_progressive_epsilon
                 if eps <= 0.0 or (eps < 1.0 and float(torch.rand(1).item()) >= eps):
+                    self._record_step_residual_active(False)
                     return torch.zeros(self.action_dim, dtype=torch.float32)
+
+        self._record_step_residual_active(True)
 
         stddev = schedule(self.stddev_schedule, self.learner_online_steps)
         if self.action_noise_space == "ee_ik" and self.action_dim >= 6:
@@ -394,6 +544,19 @@ class ActorRunner:
             self._active_ep_use_residual = bool(float(torch.rand(1).item()) < eps)
         else:
             self._active_ep_use_residual = True
+        self._active_ep_res_steps = 0
+        self._active_ep_total_steps = 0
+        if episode_mode == "eval":
+            self._last_step_use_residual = True
+        elif episode_mode == "rl":
+            if self.progressive_exploration_enable and self.progressive_exploration_granularity == "step":
+                self._last_step_use_residual = None
+            elif self.progressive_exploration_enable and self.progressive_exploration_granularity == "episode":
+                self._last_step_use_residual = bool(self._active_ep_use_residual)
+            else:
+                self._last_step_use_residual = True
+        else:
+            self._last_step_use_residual = False
         obs, info = self.env.safe_reset(
             open_gripper_first=True,
             move_to_init=move_to_init,
@@ -447,6 +610,18 @@ class ActorRunner:
             raise RuntimeError("No active episode to finalize.")
         ep = self._active_ep
         self._active_ep = None
+        ep_mode = str(ep["episode_mode"])
+        if ep_mode == "eval":
+            used_res = True
+        elif ep_mode == "rl":
+            if not self.progressive_exploration_enable or self.progressive_exploration_granularity == "episode":
+                used_res = bool(self._active_ep_use_residual)
+            else:
+                used_res = self._active_ep_res_steps > 0
+        else:
+            used_res = False
+        self._last_finished_ep_mode = ep_mode
+        self._last_finished_ep_use_residual = used_res
 
         try:
             num_steps = len(ep["actions"])

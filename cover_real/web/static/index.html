@@ -461,15 +461,38 @@
             <button class="btn btn-judge btn-secondary" onclick="apiPost('/api/robot/rl_stop_to_judge')">정지 → 판정대기</button>
           </div>
           <p class="muted">가중치는 에피소드 종료/리셋 경계(`IDLE_READY`)에서만 무지연 스왑됩니다 (ResFiT + AgentLace 하이브리드).</p>
-          <div class="list-box" id="rl-sync-box" style="margin-top:10px">
-            <div class="card-head" style="margin-bottom:6px">
+          <div class="list-box rl-sync-box" id="rl-sync-box" style="margin-top:10px">
+            <div class="card-head" style="margin-bottom:8px">
               <span>비동기 Learner · 1-슬롯 가중치 버퍼 상태</span>
-              <span id="rl-learner-state-badge" class="muted">Learner 미연결</span>
+              <span id="rl-learner-state-badge" class="rl-status-badge">Learner 미연결</span>
             </div>
             <div class="progress-track"><div id="rl-utd-bar" class="progress-fill"></div></div>
-            <div id="rl-utd-text" class="muted">UTD 예산: 0 / 0 grad steps (주기: 50 step마다 publish)</div>
-            <div id="rl-weight-sync-text" class="muted" style="margin-top:4px">
+            <div id="rl-utd-text" class="rl-sync-line">UTD 예산: 0 / 0 grad steps (주기: 50 step마다 publish)</div>
+            <div id="rl-weight-sync-text" class="rl-sync-line" style="margin-top:6px">
               Actor 적용: #- | 1-슬롯 버퍼: 비어있음 | Learner 발행: #-
+            </div>
+          </div>
+          <div class="list-box rl-noise-pd-box" id="rl-noise-pd-box" style="margin-top:10px">
+            <div class="card-head">
+              <span>실시간 노이즈 · Policy Decorator (Residual) 상태</span>
+              <span id="rl-noise-mode-badge" class="rl-status-pill pill-idle">대기 중</span>
+            </div>
+            <div class="rl-telemetry-grid">
+              <div class="rl-telemetry-item">
+                <span class="rl-telemetry-label">노이즈 적용 공간 (Space)</span>
+                <strong id="rl-live-noise-space">-</strong>
+              </div>
+              <div class="rl-telemetry-item">
+                <span class="rl-telemetry-label">현재 노이즈 종류 · 크기 (Level)</span>
+                <strong id="rl-live-noise-level">-</strong>
+              </div>
+              <div class="rl-telemetry-item rl-telemetry-wide">
+                <span class="rl-telemetry-label">Policy Decorator · Residual 활성 여부</span>
+                <div class="rl-pd-row">
+                  <span id="rl-pd-active-pill" class="rl-pd-pill pd-idle">대기</span>
+                  <strong id="rl-live-pd-detail">Learner / Actor 연결 대기 중</strong>
+                </div>
+              </div>
             </div>
           </div>
         </div>
